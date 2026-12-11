@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import jax.tree_util as jtu
 
 from meristax.core._prng import split_for_mode
+from meristax.core.parameters import trainable_mask
 
 from ._reductions import l2_normalize
 from ._typing import Path, PyTree
@@ -470,13 +471,15 @@ def mixout_tree(
     config: MixoutConfig | None = None,
     p: float | None = None,
     inference: bool = False,
+    tagger: Tagger | None = None,
 ) -> PyTree:
-    """Apply Mixout to compatible inexact array leaves in ``tree``."""
+    """Apply Mixout to compatible trainable inexact array leaves in ``tree``."""
 
     leaves, treedef = jtu.tree_flatten(tree)
     anchor_leaves, anchor_treedef = jtu.tree_flatten(anchor)
     if treedef != anchor_treedef:
         raise ValueError("Mixout requires tree and anchor to have the same structure.")
+    trainable_leaves = jtu.tree_leaves(trainable_mask(tree, tagger=tagger))
     keys = iter(split_for_mode(key, len(leaves), inference=inference))
     mixed = [
         mixout_leaf(
@@ -487,9 +490,13 @@ def mixout_tree(
             p=p,
             inference=inference,
         )
-        if eqx.is_inexact_array(leaf) and eqx.is_inexact_array(anchor_leaf)
+        if is_trainable
+        and eqx.is_inexact_array(leaf)
+        and eqx.is_inexact_array(anchor_leaf)
         else leaf
-        for leaf, anchor_leaf in zip(leaves, anchor_leaves, strict=True)
+        for is_trainable, leaf, anchor_leaf in zip(
+            trainable_leaves, leaves, anchor_leaves, strict=True
+        )
     ]
     return jtu.tree_unflatten(treedef, mixed)
 

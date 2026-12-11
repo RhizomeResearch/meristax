@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import cast
+from typing import ClassVar, cast
 
 import equinox as eqx
 import jax
@@ -12,6 +12,7 @@ import jax.random as jr
 import jax.tree_util as jtu
 
 from meristax.core._prng import split_optional_key
+from meristax.core._quantize import logical_weight_dtype
 from meristax.core.layers._apply import _apply_module_last_dim
 from meristax.core.layers.attention import _check_cudnn_dropout, _fused_attention
 from meristax.core.layers.rotary import RotaryFactors, apply_rotary_qk
@@ -40,6 +41,7 @@ class PrefixConfig:
 class PrefixTunedModel(eqx.Module):
     """Store trainable prefix parameters next to a prefix-wrapped base model."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: PyTree
     prefixes: tuple[jax.Array, ...]
     prefix_projections: tuple[PrefixProjection | None, ...]
@@ -111,6 +113,7 @@ class PrefixTunedModel(eqx.Module):
 class PrefixAttention(eqx.Module):
     """Attention wrapper that prepends trainable K/V prefix states."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: eqx.Module
     state: jax.Array
     num_heads: int = eqx.field(static=True)
@@ -401,7 +404,7 @@ def _init_prefix(
         jr.normal(
             key,
             (num_tokens, module.qkv.in_features),
-            dtype=module.qkv.weight.dtype,
+            dtype=logical_weight_dtype(module.qkv.weight),
         )
         * init_std
     )

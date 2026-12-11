@@ -245,12 +245,12 @@ Defined in `meristax.finetune.regularization`.
 ## `mixout_tree`
 
 ```python
-meristax.finetune.mixout_tree(tree: 'PyTree', anchor: 'PyTree', *, key: 'jax.Array', config: 'MixoutConfig | None' = None, p: 'float | None' = None, inference: 'bool' = False) -> 'PyTree'
+meristax.finetune.mixout_tree(tree: 'PyTree', anchor: 'PyTree', *, key: 'jax.Array', config: 'MixoutConfig | None' = None, p: 'float | None' = None, inference: 'bool' = False, tagger: 'Tagger | None' = None) -> 'PyTree'
 ```
 
 Defined in `meristax.finetune.regularization`.
 
-> Apply Mixout to compatible inexact array leaves in `tree`.
+> Apply Mixout to compatible trainable inexact array leaves in `tree`.
 
 <!-- meristax.finetune:MixoutConfig -->
 

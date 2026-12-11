@@ -62,6 +62,7 @@ class TrainableSpec:
     train_head: bool = True
     train_norm: bool = False
     train_bias: bool = False
+    train_quant_scales: bool = False
     depth_range: tuple[int, int] | None = None
     method_name: str | None = None
     expected_logical_ids: tuple[str, ...] | None = None

@@ -18,8 +18,9 @@ import json
 import os
 import tempfile
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import partial
+from math import prod
 from pathlib import Path
 from types import NoneType
 from typing import Any, overload
@@ -44,6 +45,7 @@ from meristax._io import (
     parse_json_object,
     preview,
     read_verified,
+    require_fields,
     require_replaceable,
     validate_sha256,
 )
@@ -51,6 +53,7 @@ from meristax._safetensors import (
     DEFAULT_MAX_SHARD_BYTES,
     SafetensorsHeader,
     TensorEntry,
+    _host_array,
     plan_shards,
     read_safetensors_header,
     read_tensors,
@@ -58,6 +61,14 @@ from meristax._safetensors import (
     require_within_limits,
     tensor_bytes,
     write_safetensors,
+)
+from meristax.core._quantize import (
+    has_peft_wrappers,
+    has_quantized_nodes,
+    is_fake_quantized,
+    is_qarray,
+    iter_qarray_children,
+    require_unpacked_qarray,
 )
 from meristax.core.factory import DEFAULT_SEED
 from meristax.core.paths import (
@@ -134,6 +145,7 @@ class CheckpointInfo:
     meristax_version: str
     weight_files: tuple[str, ...]
     total_weight_bytes: int
+    quantization: dict[str, Any] | None = None
 
 
 def save_model(
@@ -195,31 +207,39 @@ def save_model(
         )
     if state is not None and not state_paths:
         raise ValueError("The model holds no eqx.nn.StateIndex leaves; omit state=.")
+    quantized = has_quantized_nodes(model)
+    if quantized:
+        _validate_quantized_model_for_save(model)
     tensors = named_arrays(model)
     state_tensors = None if state is None else state_arrays(state_paths, state)
-    _require_storable(tensors | (state_tensors or {}))
+    _require_concrete_unaliased(tensors | (state_tensors or {}))
+    if quantized:
+        wire_tensors, quant_config = _prepare_quantized_save(model, tensors)
+    else:
+        wire_tensors, quant_config = tensors, None
+    _require_storable_dtypes(wire_tensors | (state_tensors or {}))
     key = registered_key(type(model))
     architecture, modality = key if key is not None else (None, None)
-    config_bytes = canonical_json(
-        {
-            "format": _FORMAT,
-            "format_version": _FORMAT_VERSION,
-            "architecture": architecture,
-            "modality": modality,
-            "variant": variant,
-            "has_state": state_tensors is not None,
-            "model_config": model_config,
-            "input_spec": input_spec or {},
-            "provenance": provenance or {},
-            "meristax_version": __version__,
-            "jax_version": jax.__version__,
-            "equinox_version": eqx.__version__,
-        },
-        label="Checkpoint config",
-    )
+    config_payload: dict[str, Any] = {
+        "format": _FORMAT,
+        "format_version": _FORMAT_VERSION,
+        "architecture": architecture,
+        "modality": modality,
+        "variant": variant,
+        "has_state": state_tensors is not None,
+        "model_config": model_config,
+        "input_spec": input_spec or {},
+        "provenance": provenance or {},
+        "meristax_version": __version__,
+        "jax_version": jax.__version__,
+        "equinox_version": eqx.__version__,
+    }
+    if quant_config is not None:
+        config_payload["quantization"] = quant_config
+    config_bytes = canonical_json(config_payload, label="Checkpoint config")
     config_sha256 = hashlib.sha256(config_bytes).hexdigest()
-    metadata = _weights_metadata(tensors, config_sha256, architecture)
-    shards = plan_shards(tensors, max_shard_bytes)
+    metadata = _weights_metadata(wire_tensors, config_sha256, architecture)
+    shards = plan_shards(wire_tensors, max_shard_bytes)
     names = _hub.tensor_file_names(_WEIGHTS_STEM, len(shards))
     sharded = len(shards) > 1
 
@@ -230,7 +250,7 @@ def save_model(
             write_safetensors(staging / name, shard, metadata | numbering)
         if sharded:
             index_payload = {
-                "metadata": {"total_size": tensor_bytes(tensors)},
+                "metadata": {"total_size": tensor_bytes(wire_tensors)},
                 "weight_map": {
                     tensor: name
                     for name, shard in zip(names, shards, strict=True)
@@ -537,17 +557,17 @@ def inspect_checkpoint(
             raise ValueError("Pass the model that state= belongs to as model=.")
         require_state(state)
     directory = _hub.local_source(Path(path))
-    checkpoint = _open(directory, str(directory), {}, resolve_limits(limits))
+    resolved_limits = resolve_limits(limits)
+    checkpoint = _open(directory, str(directory), {}, resolved_limits)
     _require_model_config(checkpoint, expected_config)
     if model is not None:
         _check_architecture(checkpoint, model)
-        _match(
+        _match_model_template(
             checkpoint,
-            named_arrays(model),
-            checkpoint.tensors,
+            model,
             strict=True,
             ignore_mismatched_head=False,
-            tagger=None,
+            limits=resolved_limits,
         )
         if state is not None:
             _match_state(checkpoint, model, state)
@@ -570,6 +590,7 @@ def inspect_checkpoint(
                 *([_STATE] if checkpoint.config["has_state"] else []),
             ],
         ),
+        quantization=checkpoint.config.get("quantization"),
     )
 
 
@@ -674,6 +695,7 @@ class _Checkpoint:
     tensors: dict[str, TensorEntry]
     state_header: SafetensorsHeader | None
     digests: Mapping[str, str]
+    quant_manifest: Any | None = None
 
     def read(
         self,
@@ -708,6 +730,8 @@ class _Placement:
 
     dtype: DTypeLike | None
     device: Placement | None
+    codecs: Mapping[str, _QuantChildCodec] = field(default_factory=dict)
+    skip_dtype_cast: frozenset[str] = frozenset()
 
     @classmethod
     def of(cls, dtype: DTypeLike | None, device: Placement | None) -> _Placement:
@@ -718,11 +742,25 @@ class _Placement:
             )
         return cls(dtype, device)
 
-    def put(self, array: np.ndarray | jax.Array) -> jax.Array:
+    def with_quantization(
+        self,
+        codecs: Mapping[str, _QuantChildCodec],
+        skip_dtype_cast: frozenset[str],
+    ) -> _Placement:
+        return _Placement(self.dtype, self.device, codecs, skip_dtype_cast)
+
+    def put(self, name: str, array: np.ndarray | jax.Array) -> jax.Array:
+        codec = self.codecs.get(name)
+        if codec is not None and isinstance(array, np.ndarray):
+            array = _decode_quant_host(name, array, codec)
         # Arrays read from files are owned by the loader alone, so the device
         # may keep them instead of copying.
         placed = jax.device_put(array, self.device, may_alias=True)
-        if self.dtype is not None and jnp.issubdtype(placed.dtype, jnp.floating):
+        if (
+            self.dtype is not None
+            and name not in self.skip_dtype_cast
+            and jnp.issubdtype(placed.dtype, jnp.floating)
+        ):
             placed = placed.astype(self.dtype)
         return placed
 
@@ -854,7 +892,7 @@ def _open(
         max_bytes=limits.max_metadata_bytes,
         label=f"{label}: {_CONFIG}",
     )
-    config = _parse_config(config_bytes, label=label)
+    config, quant_manifest = _parse_config(config_bytes, label=label)
     config_sha256 = hashlib.sha256(config_bytes).hexdigest()
 
     files, weight_map = _weight_files(directory, digests, limits, label)
@@ -867,6 +905,8 @@ def _open(
     tensors = _check_weight_headers(
         headers, weight_map, config, config_sha256, limits, label
     )
+    if quant_manifest is not None:
+        _validate_quantization_headers(quant_manifest, tensors, limits, label=label)
 
     state_path = directory / _STATE
     if config["has_state"] != state_path.is_file():
@@ -885,7 +925,14 @@ def _open(
             label=f"{label}: {_STATE}",
         )
     return _Checkpoint(
-        directory, label, config, headers, tensors, state_header, digests
+        directory,
+        label,
+        config,
+        headers,
+        tensors,
+        state_header,
+        digests,
+        quant_manifest,
     )
 
 
@@ -1128,27 +1175,40 @@ def _restore(
         )
     _check_architecture(checkpoint, template)
     state_paths = None if state is None else _match_state(checkpoint, template, state)
-    expected = named_arrays(template)
-    names_to_load, names_to_keep = _match(
+    template, expected, codecs, names_to_load, names_to_keep = _match_model_template(
         checkpoint,
-        expected,
-        checkpoint.tensors,
+        template,
         strict=options.strict,
         ignore_mismatched_head=options.ignore_mismatched_head,
-        tagger=resolve_tagger(template),
+        limits=options.limits,
     )
 
+    kept_qarray_names = _qarray_leaf_names(template)
+    load_placement = (
+        options.placement.with_quantization(codecs, kept_qarray_names)
+        if codecs or kept_qarray_names
+        else options.placement
+    )
+    keep_placement = (
+        options.placement.with_quantization({}, kept_qarray_names)
+        if kept_qarray_names
+        else options.placement
+    )
     values: dict[str, jax.Array] = {}
     for file, header in checkpoint.headers.items():
         names = header.tensors.keys() & names_to_load
         if names:
-            values |= checkpoint.read(file, header, names, options.placement)
-    values |= _kept_values(expected, names_to_keep, initialize, options.placement)
+            values |= checkpoint.read(file, header, names, load_placement)
+    values |= _kept_values(expected, names_to_keep, initialize, keep_placement)
     model = jtu.tree_map_with_path(
         lambda key_path, leaf: values.get(tensor_name(key_path), leaf),
         template,
         is_leaf=is_state_index,
     )
+    if options.placement.dtype is not None and kept_qarray_names:
+        import lignax
+
+        model = lignax.with_compute_dtype(model, options.placement.dtype)
     model = eqx.nn.inference_mode(model, options.inference_mode)
     if state is None or state_paths is None:
         return model, None
@@ -1207,6 +1267,9 @@ def _match(
     ignore_mismatched_head: bool,
     tagger: Tagger | None,
     what: str = "model",
+    exact_dtype_names: Collection[str] = (),
+    logical_parents: Mapping[str, tuple[str, tuple[Any, ...]]] | None = None,
+    forced_mismatches: Collection[str] = (),
 ) -> tuple[list[str], list[str]]:
     """Match template leaves to stored tensors by name.
 
@@ -1217,16 +1280,27 @@ def _match(
         ValueError: Listing every mismatch the options do not allow.
     """
 
+    exact_set = frozenset(exact_dtype_names)
+    forced_set = frozenset(forced_mismatches)
+    parents = logical_parents or {}
     missing = sorted(expected.keys() - stored.keys())
     unexpected = sorted(stored.keys() - expected.keys())
     mismatched = sorted(
         name
         for name in expected.keys() & stored.keys()
-        if not _fits(stored[name], expected[name])
+        if name in forced_set
+        or not _fits(stored[name], expected[name], exact_dtype=(name in exact_set))
     )
     tag = tagger or canonical_tags_for_path
 
     def is_head(name: str) -> bool:
+        if name in parents:
+            parent_path, parent_leaves = parents[name]
+            parent_tuple = str_to_path(parent_path)
+            if any(
+                "head" in tag(parent_tuple, candidate) for candidate in parent_leaves
+            ):
+                return True
         leaf = expected.get(name)
         if leaf is None:
             entry = stored[name]
@@ -1296,7 +1370,7 @@ def _kept_values(
                 "which initializes them."
             )
         values |= _initialize_only(initialize, abstract)
-    return {name: placement.put(value) for name, value in values.items()}
+    return {name: placement.put(name, value) for name, value in values.items()}
 
 
 def _initialize_only(
@@ -1357,8 +1431,8 @@ def _require_model_config(
         )
 
 
-def _require_storable(arrays: Mapping[str, Any]) -> None:
-    """Check that each named array can be stored, and stored on its own."""
+def _require_concrete_unaliased(arrays: Mapping[str, Any]) -> None:
+    """Check that each named array is concrete (not abstract) and unaliased."""
 
     owners: dict[int, str] = {}
     for name, array in arrays.items():
@@ -1374,18 +1448,25 @@ def _require_storable(arrays: Mapping[str, Any]) -> None:
                 "would load as two independent copies; store it in one leaf."
             )
         owners[id(array)] = name
+
+
+def _require_storable_dtypes(arrays: Mapping[str, Any]) -> None:
+    """Check that every wire tensor has a dtype ``safetensors`` can store."""
+
+    for name, array in arrays.items():
         require_storable_dtype(array.dtype, label=f"Leaf {name!r}")
 
 
-def _fits(entry: TensorEntry, leaf: Any) -> bool:
+def _fits(entry: TensorEntry, leaf: Any, *, exact_dtype: bool = False) -> bool:
     """Whether a stored tensor can fill *leaf*: same shape, and same dtype
-    unless both are floating, since floating leaves keep their stored dtype."""
+    unless both are floating and *exact_dtype* is false."""
 
     dtype = jnp.dtype(leaf.dtype)
     return entry.shape == tuple(leaf.shape) and (
         entry.dtype == dtype
         or (
-            jnp.issubdtype(entry.dtype, jnp.floating)
+            not exact_dtype
+            and jnp.issubdtype(entry.dtype, jnp.floating)
             and jnp.issubdtype(dtype, jnp.floating)
         )
     )
@@ -1402,12 +1483,15 @@ def _signature(tensors: Mapping[str, Any]) -> str:
     return f"sha256:{hashlib.sha256(payload.encode()).hexdigest()}"
 
 
-def _parse_config(data: bytes | bytearray, *, label: str) -> dict[str, Any]:
+def _parse_config(
+    data: bytes | bytearray, *, label: str
+) -> tuple[dict[str, Any], Any | None]:
     config = parse_document(
         data,
         format=_FORMAT,
         version=_FORMAT_VERSION,
         fields=_CONFIG_FIELDS,
+        optional_fields=("quantization",),
         artifact="Meristax checkpoint",
         label=f"{label}: {_CONFIG}",
     )
@@ -1416,4 +1500,625 @@ def _parse_config(data: bytes | bytearray, *, label: str) -> dict[str, Any]:
         # bool is an int subclass; has_state alone must be a bool.
         if not isinstance(value, types) or (type(value) is bool) != (types == (bool,)):
             raise ValueError(f"{label}: {_CONFIG} field {name!r} has the wrong type.")
-    return config
+    if "quantization" in config:
+        manifest = _validate_quantization_config(
+            config["quantization"], label=f"{label}: {_CONFIG}"
+        )
+        return config, manifest
+    return config, None
+
+
+@dataclass(frozen=True)
+class _QuantChildCodec:
+    """Host codec descriptor for one physical ``QArray`` child tensor."""
+
+    kind: str
+    fmt: Any
+    pad_last: int = 0
+
+
+@dataclass(frozen=True)
+class _PackedValuesProxy:
+    """Host-streamed writer proxy packing sub-byte ``QArray.values`` on demand."""
+
+    array: Any
+    fmt: Any
+    shape: tuple[int, ...]
+    dtype: np.dtype[Any] = field(default_factory=lambda: np.dtype(np.uint8))
+
+    def to_host_array(self) -> np.ndarray:
+        import lignax.packing
+
+        raw = _host_array(self.array)
+        packed, did_pack, _ = lignax.packing.pack_values_host(raw, self.fmt)
+        if not did_pack:
+            raise ValueError(
+                f"Expected sub-byte packing for format {self.fmt.name!r}, got unpacked array."
+            )
+        return packed
+
+
+@dataclass(frozen=True)
+class _WidenedZeroPointProxy:
+    """Host-streamed writer proxy widening sub-byte ``QArray.zero_point`` to int8/uint8."""
+
+    array: Any
+    shape: tuple[int, ...]
+    dtype: np.dtype[Any]
+
+    def to_host_array(self) -> np.ndarray:
+        raw = _host_array(self.array)
+        widened = raw.astype(self.dtype)
+        return widened if widened.ndim == 0 else np.ascontiguousarray(widened)
+
+
+def _zero_point_wire_dtype(fmt: Any) -> np.dtype[Any]:
+    import lignax
+
+    if fmt.bits <= 4:
+        if not isinstance(fmt, lignax.IntFormat):
+            raise ValueError(
+                f"Sub-byte zero_point requires IntFormat, got {fmt.name!r}."
+            )
+        return np.dtype(np.int8 if fmt.signed else np.uint8)
+    return np.dtype(jnp.dtype(fmt.native_dtype))
+
+
+def _aligned_cast(array: np.ndarray, target_dtype: np.dtype[Any]) -> np.ndarray:
+    casted = np.asarray(array, dtype=target_dtype)
+    orig_shape = casted.shape
+    if casted.ndim > 0:
+        casted = np.ascontiguousarray(casted)
+    nbytes = casted.nbytes
+    if nbytes == 0:
+        return casted
+    padded = np.empty(nbytes + 64, dtype=np.uint8)
+    start = -padded.ctypes.data % 64
+    window = padded[start : start + nbytes]
+    window[:] = casted.view(np.uint8).reshape(-1)
+    return window.view(target_dtype).reshape(orig_shape)
+
+
+def _decode_quant_host(
+    name: str, array: np.ndarray, codec: _QuantChildCodec
+) -> np.ndarray:
+    if codec.kind == "passthrough":
+        return array
+    import lignax.packing
+
+    if codec.kind == "packed_values":
+        return lignax.packing.unpack_values_host(
+            packed_values=array,
+            fmt=codec.fmt,
+            pad_last=codec.pad_last,
+            align_bytes=64,
+        )
+    if codec.kind == "widened_zero_point":
+        qmin = int(codec.fmt.qmin)
+        qmax = int(codec.fmt.qmax)
+        if array.size > 0 and bool(np.any((array < qmin) | (array > qmax))):
+            raise ValueError(
+                f"Quantized zero_point {name!r} contains values outside "
+                f"[{qmin}, {qmax}] for format {codec.fmt.name!r}."
+            )
+        return _aligned_cast(array, np.dtype(jnp.dtype(codec.fmt.native_dtype)))
+    if codec.kind == "validated_codes":
+        lignax.packing.validate_codes_host(array, codec.fmt)
+        return array
+    raise ValueError(f"Unknown quantization host codec {codec.kind!r} for {name!r}.")
+
+
+def _reject_fake_quantized(tree: Any, *, context: str) -> None:
+    for key_path, leaf in jtu.tree_leaves_with_path(tree, is_leaf=is_fake_quantized):
+        if is_fake_quantized(leaf):
+            loc = f" at {tensor_name(key_path)!r}" if key_path else ""
+            raise ValueError(
+                f"FakeQuantized node{loc} is not supported when {context}; "
+                "call lignax.convert(model) first."
+            )
+
+
+def _validate_quantized_model_for_save(model: Any) -> None:
+    import lignax
+    import lignax.paths
+
+    _reject_fake_quantized(model, context="saving a checkpoint")
+    require_unpacked_qarray(model)
+    if has_peft_wrappers(model):
+        raise ValueError(
+            "Cannot save a quantized model holding PEFT wrappers via save_model; "
+            "strip wrappers (e.g. meristax.finetune.strip_lora) before save_model "
+            "and save the adapter with meristax.finetune.save_delta."
+        )
+    for key_path, lignax_path, leaf, _ancestors in lignax.paths.iter_tree_leaves(model):
+        if isinstance(leaf, lignax.QArray):
+            meristax_path = tensor_name(key_path)
+            if meristax_path != lignax_path:
+                raise ValueError(
+                    f"Key-path mismatch between Meristax ({meristax_path!r}) and "
+                    f"Lignax ({lignax_path!r}); cannot save quantized checkpoint."
+                )
+            if leaf.encoding.format.bits <= 4 and len(leaf.logical_shape) == 0:
+                raise ValueError(
+                    f"Cannot save 0D sub-byte QArray at {meristax_path!r} "
+                    f"({leaf.encoding.format.name!r})."
+                )
+
+
+def _prepare_quantized_save(
+    model: Any, tensors: Mapping[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    import lignax
+
+    manifest = lignax.extract_manifest(model)
+    if not manifest.entries:
+        raise ValueError("Quantized model produced an empty PlanManifest.")
+    wire_tensors: dict[str, Any] = dict(tensors)
+    for path, entry in manifest.entries.items():
+        fmt = entry.encoding.format
+        if fmt.bits <= 4:
+            packed_layout = entry.encoding.layout(
+                entry.logical_shape, entry.compute_dtype, packed=True, path=path
+            )
+            val_name = f"{path}.values"
+            wire_tensors[val_name] = _PackedValuesProxy(
+                array=tensors[val_name],
+                fmt=fmt,
+                shape=tuple(packed_layout.values.shape),
+            )
+            if packed_layout.zero_point is not None:
+                zp_name = f"{path}.zero_point"
+                wire_tensors[zp_name] = _WidenedZeroPointProxy(
+                    array=tensors[zp_name],
+                    shape=tuple(tensors[zp_name].shape),
+                    dtype=_zero_point_wire_dtype(fmt),
+                )
+    quant_config = {
+        "schema_version": 1,
+        "weights": manifest.to_dict(),
+        "fingerprint": manifest.fingerprint(),
+    }
+    return wire_tensors, quant_config
+
+
+def _validate_quantization_config(payload: Any, *, label: str) -> Any:
+    import lignax
+
+    if not isinstance(payload, dict):
+        raise ValueError(
+            f"{label} field 'quantization' must be a JSON object, got {type(payload).__name__}."
+        )
+    require_fields(
+        payload,
+        ("schema_version", "weights", "fingerprint"),
+        label=f"{label} quantization",
+    )
+    schema_version = payload["schema_version"]
+    if type(schema_version) is not int or schema_version != 1:
+        raise ValueError(
+            f"{label} quantization uses unsupported schema_version {schema_version!r}."
+        )
+    fingerprint = payload["fingerprint"]
+    if type(fingerprint) is not str:
+        raise ValueError(f"{label} quantization fingerprint must be a string.")
+    weights = payload["weights"]
+    if not isinstance(weights, dict):
+        raise ValueError(f"{label} quantization weights must be a JSON object.")
+    manifest = lignax.PlanManifest.from_dict(weights)
+    if not manifest.entries:
+        raise ValueError(f"{label} quantization manifest has no entries.")
+    expected_fp = manifest.fingerprint()
+    if fingerprint != expected_fp:
+        raise ValueError(
+            f"{label} quantization fingerprint mismatch: recorded {fingerprint!r}, "
+            f"computed {expected_fp!r}."
+        )
+    return manifest
+
+
+def _entry_child_specs(
+    path: str, entry: Any, *, label: str
+) -> tuple[
+    dict[str, jax.ShapeDtypeStruct],
+    dict[str, tuple[tuple[int, ...], np.dtype[Any]]],
+    dict[str, _QuantChildCodec],
+]:
+    fmt = entry.encoding.format
+    if fmt.bits <= 4 and len(entry.logical_shape) == 0:
+        raise ValueError(
+            f"{label}: quantized entry {path!r} is 0D with sub-byte format "
+            f"{fmt.name!r}, which cannot be stored packed."
+        )
+    unpacked = entry.encoding.layout(
+        entry.logical_shape, entry.compute_dtype, packed=False, path=path
+    )
+    packed = entry.encoding.layout(
+        entry.logical_shape,
+        entry.compute_dtype,
+        packed=(fmt.bits <= 4),
+        path=path,
+    )
+    unpacked_children: dict[str, jax.ShapeDtypeStruct] = {
+        f"{path}.values": unpacked.values,
+        f"{path}.scale": unpacked.scale,
+    }
+    wire_children: dict[str, tuple[tuple[int, ...], np.dtype[Any]]] = {
+        f"{path}.values": (tuple(packed.values.shape), np.dtype(packed.values.dtype)),
+        f"{path}.scale": (tuple(unpacked.scale.shape), np.dtype(unpacked.scale.dtype)),
+    }
+    codecs: dict[str, _QuantChildCodec] = {
+        f"{path}.values": (
+            _QuantChildCodec("packed_values", fmt, pad_last=packed.pad_last)
+            if fmt.bits <= 4
+            else _QuantChildCodec("validated_codes", fmt)
+        ),
+        f"{path}.scale": _QuantChildCodec("passthrough", fmt),
+    }
+    if unpacked.zero_point is not None:
+        zp_name = f"{path}.zero_point"
+        unpacked_children[zp_name] = unpacked.zero_point
+        wire_children[zp_name] = (
+            tuple(unpacked.zero_point.shape),
+            _zero_point_wire_dtype(fmt),
+        )
+        codecs[zp_name] = (
+            _QuantChildCodec("widened_zero_point", fmt)
+            if fmt.bits <= 4
+            else _QuantChildCodec("validated_codes", fmt)
+        )
+    if unpacked.global_scale is not None:
+        gs_name = f"{path}.global_scale"
+        unpacked_children[gs_name] = unpacked.global_scale
+        wire_children[gs_name] = (
+            tuple(unpacked.global_scale.shape),
+            np.dtype(unpacked.global_scale.dtype),
+        )
+        codecs[gs_name] = _QuantChildCodec("passthrough", fmt)
+    return unpacked_children, wire_children, codecs
+
+
+def _require_unpacked_within_limits(
+    tensors: Mapping[str, Any], limits: CheckpointLimits, *, label: str
+) -> None:
+    if len(tensors) > limits.max_tensor_count:
+        raise limit_error(
+            label, "max_tensor_count", len(tensors), limits.max_tensor_count
+        )
+    total_bytes = 0
+    for name, leaf in tensors.items():
+        where = f"{label} tensor {name!r}"
+        shape = tuple(int(dim) for dim in leaf.shape)
+        if len(shape) > limits.max_tensor_rank:
+            raise limit_error(
+                where, "max_tensor_rank", len(shape), limits.max_tensor_rank
+            )
+        if max(shape, default=0) > limits.max_tensor_dimension:
+            raise limit_error(
+                where,
+                "max_tensor_dimension",
+                max(shape),
+                limits.max_tensor_dimension,
+            )
+        nbytes = prod(shape) * np.dtype(leaf.dtype).itemsize
+        if nbytes > limits.max_tensor_bytes:
+            raise limit_error(
+                where, "max_tensor_bytes", nbytes, limits.max_tensor_bytes
+            )
+        total_bytes += nbytes
+    if total_bytes > limits.max_total_array_bytes:
+        raise limit_error(
+            label,
+            "max_total_array_bytes",
+            total_bytes,
+            limits.max_total_array_bytes,
+        )
+
+
+def _validate_quantization_headers(
+    manifest: Any,
+    tensors: Mapping[str, TensorEntry],
+    limits: CheckpointLimits,
+    *,
+    label: str,
+) -> None:
+    if not manifest.entries:
+        raise ValueError(f"{label}: quantization manifest has no entries.")
+    manifest_paths = set(manifest.entries.keys())
+    allowed_children: set[str] = set()
+    unpacked_entries: dict[str, Any] = dict(tensors)
+
+    for path, entry in manifest.entries.items():
+        if path in tensors:
+            raise ValueError(
+                f"{label}: stray bare tensor header {path!r} collides with quantized "
+                "manifest entry."
+            )
+        unpacked_children, wire_children, _ = _entry_child_specs(
+            path, entry, label=label
+        )
+        for child_name, (wire_shape, wire_dtype) in wire_children.items():
+            stored = tensors.get(child_name)
+            if stored is None:
+                raise ValueError(
+                    f"{label}: missing quantized tensor header {child_name!r} "
+                    f"required by manifest entry {path!r}."
+                )
+            if stored.shape != wire_shape or stored.dtype != wire_dtype:
+                raise ValueError(
+                    f"{label}: quantized tensor header {child_name!r} has "
+                    f"shape {list(stored.shape)} dtype {stored.dtype}, expected "
+                    f"packed wire shape {list(wire_shape)} dtype {wire_dtype}."
+                )
+            allowed_children.add(child_name)
+            unpacked_entries[child_name] = unpacked_children[child_name]
+
+    stray: list[str] = []
+    for name in tensors:
+        if name in allowed_children:
+            continue
+        idx = name.rfind(".")
+        while idx != -1:
+            if name[:idx] in manifest_paths:
+                stray.append(name)
+                break
+            idx = name.rfind(".", 0, idx)
+    if stray:
+        raise ValueError(
+            f"{label}: stray tensor headers under quantized manifest paths: "
+            f"{preview(stray)}."
+        )
+    _require_unpacked_within_limits(unpacked_entries, limits, label=label)
+
+
+def _is_state_or_qarray(node: Any) -> bool:
+    return is_state_index(node) or is_qarray(node)
+
+
+def _match_model_template(
+    checkpoint: _Checkpoint,
+    template: Any,
+    *,
+    strict: bool,
+    ignore_mismatched_head: bool,
+    limits: CheckpointLimits,
+) -> tuple[
+    Any,
+    dict[str, Any],
+    dict[str, _QuantChildCodec],
+    list[str],
+    list[str],
+]:
+    """Prepare *template* for *checkpoint*, check unpacked limits, and match tensor headers."""
+
+    tagger = resolve_tagger(template)
+    (
+        prepared,
+        active_manifest,
+        logical_parents,
+        forced_mismatches,
+    ) = _prepare_quantized_template(
+        checkpoint,
+        template,
+        ignore_mismatched_head=ignore_mismatched_head,
+        tagger=tagger,
+    )
+    expected = named_arrays(prepared)
+    if active_manifest is not None or has_quantized_nodes(prepared):
+        _require_unpacked_within_limits(expected, limits, label=checkpoint.label)
+    wire_expected, exact_dtype_names, codecs = _wire_expected(
+        expected, active_manifest, prepared
+    )
+    names_to_load, names_to_keep = _match(
+        checkpoint,
+        wire_expected,
+        checkpoint.tensors,
+        strict=strict,
+        ignore_mismatched_head=ignore_mismatched_head,
+        tagger=tagger,
+        exact_dtype_names=exact_dtype_names,
+        logical_parents=logical_parents,
+        forced_mismatches=forced_mismatches,
+    )
+    return prepared, expected, codecs, names_to_load, names_to_keep
+
+
+def _qarray_leaf_names(tree: Any) -> frozenset[str]:
+    if not has_quantized_nodes(tree):
+        return frozenset()
+    names: set[str] = set()
+    for key_path, leaf in jtu.tree_leaves_with_path(tree, is_leaf=_is_state_or_qarray):
+        if is_qarray(leaf):
+            base = tensor_name(key_path)
+            for child_name, _ in iter_qarray_children(leaf):
+                names.add(f"{base}.{child_name}")
+    return frozenset(names)
+
+
+def _register_qarray_logical_parents(
+    tree: Any,
+    logical_parents: dict[str, tuple[str, tuple[Any, ...]]],
+) -> None:
+    if not has_quantized_nodes(tree):
+        return
+    for key_path, leaf in jtu.tree_leaves_with_path(tree, is_leaf=_is_state_or_qarray):
+        if is_qarray(leaf):
+            base = tensor_name(key_path)
+            sds = jax.ShapeDtypeStruct(
+                leaf.logical_shape, jnp.dtype(leaf.compute_dtype)
+            )
+            for child_name, _ in iter_qarray_children(leaf):
+                logical_parents.setdefault(f"{base}.{child_name}", (base, (sds,)))
+
+
+def _prepare_quantized_template(
+    checkpoint: _Checkpoint,
+    template: Any,
+    *,
+    ignore_mismatched_head: bool,
+    tagger: Tagger | None,
+) -> tuple[Any, Any | None, dict[str, tuple[str, tuple[Any, ...]]], frozenset[str]]:
+    if has_quantized_nodes(template):
+        _reject_fake_quantized(template, context="loading a checkpoint")
+        require_unpacked_qarray(template)
+    manifest = checkpoint.quant_manifest
+    if manifest is None:
+        logical_parents: dict[str, tuple[str, tuple[Any, ...]]] = {}
+        _register_qarray_logical_parents(template, logical_parents)
+        return template, None, logical_parents, frozenset()
+
+    import lignax
+
+    tag = tagger or canonical_tags_for_path
+    template_leaves: dict[str, Any] = {}
+    for key_path, leaf in jtu.tree_leaves_with_path(
+        template, is_leaf=_is_state_or_qarray
+    ):
+        if (
+            is_qarray(leaf)
+            or eqx.is_array(leaf)
+            or isinstance(leaf, jax.ShapeDtypeStruct)
+        ):
+            name = tensor_name(key_path)
+            if name in template_leaves:
+                raise ValueError(f"Two leaves share the tensor name {name!r}.")
+            template_leaves[name] = leaf
+
+    def _logical_candidates(entry: Any, template_leaf: Any) -> tuple[Any, ...]:
+        entry_sds = jax.ShapeDtypeStruct(
+            entry.logical_shape, jnp.dtype(entry.compute_dtype)
+        )
+        if template_leaf is None:
+            return (entry_sds,)
+        if is_qarray(template_leaf):
+            tmpl_sds = jax.ShapeDtypeStruct(
+                template_leaf.logical_shape, jnp.dtype(template_leaf.compute_dtype)
+            )
+            return (entry_sds, tmpl_sds)
+        return (entry_sds, template_leaf)
+
+    logical_parents = {}
+    entry_wire_children: dict[str, tuple[str, ...]] = {}
+    for path, entry in manifest.entries.items():
+        candidates = _logical_candidates(entry, template_leaves.get(path))
+        _, wire_children, _ = _entry_child_specs(path, entry, label=checkpoint.label)
+        child_names = tuple(wire_children)
+        entry_wire_children[path] = child_names
+        for child_name in child_names:
+            logical_parents[child_name] = (path, candidates)
+
+    def _is_entry_head(path: str, template_leaf: Any, entry: Any) -> bool:
+        path_tuple = str_to_path(path)
+        return any(
+            "head" in tag(path_tuple, candidate)
+            for candidate in _logical_candidates(entry, template_leaf)
+        )
+
+    active_entries: dict[str, Any] = {}
+    replacements: dict[str, Any] = {}
+    pruned_head_children: set[str] = set()
+
+    def _mark_pruned(path: str, leaf: Any) -> None:
+        pruned_head_children.update(entry_wire_children[path])
+        if is_qarray(leaf):
+            for child_name, _ in iter_qarray_children(leaf):
+                pruned_head_children.add(f"{path}.{child_name}")
+
+    for path, entry in manifest.entries.items():
+        if path not in template_leaves:
+            continue
+        leaf = template_leaves[path]
+        if is_qarray(leaf):
+            if (leaf.encoding, leaf.logical_shape) != (
+                entry.encoding,
+                entry.logical_shape,
+            ):
+                if ignore_mismatched_head and _is_entry_head(path, leaf, entry):
+                    _mark_pruned(path, leaf)
+                    continue
+                raise ValueError(
+                    f"Quantized template leaf {path!r} has shape {list(leaf.logical_shape)} "
+                    f"and encoding {leaf.encoding}, expected shape "
+                    f"{list(entry.logical_shape)} and encoding {entry.encoding}."
+                )
+            active_entries[path] = entry
+            if leaf.compute_dtype != entry.compute_dtype:
+                replacements[path] = replace(leaf, compute_dtype=entry.compute_dtype)
+            continue
+
+        if not jnp.issubdtype(jnp.dtype(leaf.dtype), jnp.floating):
+            if ignore_mismatched_head and _is_entry_head(path, leaf, entry):
+                _mark_pruned(path, leaf)
+                continue
+            raise ValueError(
+                f"Template leaf {path!r} has non-floating dtype {leaf.dtype}, "
+                "which cannot receive a quantized weight."
+            )
+        if tuple(leaf.shape) != entry.logical_shape:
+            head = _is_entry_head(path, leaf, entry)
+            if ignore_mismatched_head and head:
+                _mark_pruned(path, leaf)
+                continue
+            hint = (
+                " Hint: pass ignore_mismatched_head=True to keep a resized head."
+                if head
+                else ""
+            )
+            raise ValueError(
+                f"Checkpoint does not match the model: quantized weight {path!r} "
+                f"has logical shape {list(entry.logical_shape)}, model has "
+                f"{list(leaf.shape)}.{hint}"
+            )
+        unpacked = entry.encoding.layout(
+            entry.logical_shape, entry.compute_dtype, packed=False, path=path
+        )
+        active_entries[path] = entry
+        replacements[path] = lignax.QArray(
+            values=unpacked.values,
+            scale=unpacked.scale,
+            zero_point=unpacked.zero_point,
+            global_scale=unpacked.global_scale,
+            encoding=entry.encoding,
+            compute_dtype=entry.compute_dtype,
+            packed=False,
+            pad_last=0,
+        )
+
+    if replacements:
+        template = jtu.tree_map_with_path(
+            lambda key_path, leaf: replacements.get(tensor_name(key_path), leaf),
+            template,
+            is_leaf=_is_state_or_qarray,
+        )
+
+    _register_qarray_logical_parents(template, logical_parents)
+
+    active_manifest = (
+        lignax.PlanManifest(
+            entries=active_entries,
+            schema_version=manifest.schema_version,
+            lignax_version=manifest.lignax_version,
+        )
+        if active_entries
+        else None
+    )
+    return template, active_manifest, logical_parents, frozenset(pruned_head_children)
+
+
+def _wire_expected(
+    expected: Mapping[str, Any],
+    active_manifest: Any | None,
+    template: Any,
+) -> tuple[dict[str, Any], frozenset[str], dict[str, _QuantChildCodec]]:
+    wire_expected: dict[str, Any] = dict(expected)
+    codecs: dict[str, _QuantChildCodec] = {}
+    exact_names = set(_qarray_leaf_names(template))
+    if active_manifest is not None:
+        for path, entry in active_manifest.entries.items():
+            _, wire_children, entry_codecs = _entry_child_specs(
+                path, entry, label="Quantized template"
+            )
+            for child_name, (wire_shape, wire_dtype) in wire_children.items():
+                wire_expected[child_name] = jax.ShapeDtypeStruct(wire_shape, wire_dtype)
+                exact_names.add(child_name)
+            codecs |= entry_codecs
+    return wire_expected, frozenset(exact_names), codecs

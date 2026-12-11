@@ -41,14 +41,16 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
 - `Attention`, `AttentionBlock`: imported from `meristax.core.layers.attention` and registered here as `attention` and
   `attentionblock`. `[attention.py:Attention]`, `[attention.py:AttentionBlock]`
 - `MaskedKeyAttention`: core `Attention` whose `_project_qkv(x, *, key=None, inference=None)` zeroes the key slice of
-  the fused qkv bias and accepts leading batch axes. A PEFT wrapper on `qkv` is supported: the key bias is dropped from
-  the innermost linear found through the `base` chain, and the projection goes through `_apply_module_last_dim`, so the
-  wrapper's update and key/inference handling apply as in core `Attention`. When `qkv` is wrapped, the wrapper's
+  the fused qkv bias and accepts leading batch axes. A PEFT wrapper or per-layer quantization resolution wrapper
+  (`_is_resolution_wrapper`) on `qkv` is supported: the key bias is dropped from the innermost linear found through the
+  `base`/`layer` chain, and the projection goes through `_apply_module_last_dim`, so the wrapper's update and
+  key/inference handling apply as in core `Attention`. When `qkv` is wrapped by a non-resolution wrapper, the wrapper's
   response to a zero input (taken with `inference=True`, so no key is needed) is also subtracted from the keys, so keys
   carry no constant term: a scale/shift's shift never reaches them, and `merge_peft` or `merge_scale_shift` keep the
   outputs. For LoRA, DoRA, IA3, VeRA and OFT that response is zero; for other non-affine wrappers it removes their
-  zero-input constant from the keys too. An unwrapped `qkv` skips that extra call. `[attention.py:MaskedKeyAttention]`,
-  `[attention.py:MaskedKeyAttention._project_qkv]`, `[attention.py:_without_key_bias]`
+  zero-input constant from the keys too. An unwrapped `qkv` (or a bare `_ResolvedLayer` wrapping an unwrapped linear)
+  skips that extra call. `[attention.py:MaskedKeyAttention]`, `[attention.py:MaskedKeyAttention._project_qkv]`,
+  `[attention.py:_without_key_bias]`
 - Token-sequence (`[seqlen, dim]`) attention: `WindowedAttention` (Swin-v2 MLP relative position bias), `MMSA` (mixed
   multi-head self-attention with head-mixing projections), `SQA` (single-query attention,
   `__call__(x, q, key, inference)`), `LinearAngularAttention` (Castling-ViT, optional sparse softmax term),

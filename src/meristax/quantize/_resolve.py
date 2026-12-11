@@ -1,0 +1,192 @@
+"""Per-layer weight-rematerialized forward resolution for quantized models."""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Callable
+from typing import Any, ClassVar
+
+import equinox as eqx
+import jax
+import jax.tree_util as jtu
+from jaxtyping import PRNGKeyArray
+
+from meristax.core._quantize import (
+    REMAT_SAVE_NAME,
+    has_quantized_nodes,
+    has_unwrapped_quantized_nodes,
+    is_quantized_weight,
+    is_resolution_wrapper,
+    require_unpacked_qarray,
+    resolve_unwrapped,
+)
+from meristax.core.implicit import DEQBlock, DEQCell
+
+_LEAF_TREEDEF = jtu.tree_structure(0)
+
+
+class _SelectedSlot:
+    """Internal sentinel holding the index of a selected projection node during tree rewrite."""
+
+    __slots__ = ("index",)
+
+    def __init__(self, index: int) -> None:
+        self.index = index
+
+
+class _ResolvedLayer(eqx.Module):
+    """Ephemeral per-layer weight-rematerialization wrapper installed by ``call_resolved``."""
+
+    _is_resolution_wrapper: ClassVar[bool] = True
+    layer: Any
+    quant_key: Any
+    partition_axes: Any = eqx.field(static=True)
+    prefix: str = eqx.field(static=True)
+
+    @property
+    def _needs_key(self) -> bool:
+        return bool(getattr(self.layer, "_needs_key", False))
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        layer = object.__getattribute__(self, "layer")
+        if dataclasses.is_dataclass(layer):
+            for field in dataclasses.fields(layer):
+                if field.name == name and field.metadata.get("static", False):
+                    return getattr(layer, name)
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        dyn, stat = eqx.partition(
+            (self.layer, self.quant_key, args, kwargs), eqx.is_array
+        )
+
+        def _run(d: Any) -> Any:
+            d = jax.lax.optimization_barrier(d)
+            lyr, qk, c_args, c_kwargs = eqx.combine(d, stat)
+            resolved_lyr = resolve_unwrapped(
+                lyr,
+                key=qk,
+                partition_axes=self.partition_axes,
+                prefix=self.prefix,
+            )
+            return resolved_lyr(*c_args, **c_kwargs)
+
+        return jax.checkpoint(
+            _run,
+            policy=jax.checkpoint_policies.save_only_these_names(REMAT_SAVE_NAME),
+        )(dyn)
+
+
+def _should_select_node(node: Any) -> bool:
+    return (
+        bool(getattr(node, "_reads_base_weight", False))
+        or isinstance(node, (eqx.nn.Linear, eqx.nn.Conv))
+    ) and has_unwrapped_quantized_nodes(node)
+
+
+def _stash_selected_projections(
+    tree: Any,
+) -> tuple[Any, list[tuple[str | None, Any]]]:
+    import lignax.errors
+
+    selected: list[tuple[str | None, Any]] = []
+
+    def _rewrite(node: Any, key_path: tuple[Any, ...], *, allow_select: bool) -> Any:
+        if is_resolution_wrapper(node):
+            idx = len(selected)
+            selected.append((None, node))
+            return _SelectedSlot(idx)
+        if node is None or is_quantized_weight(node) or eqx.is_array(node):
+            return node
+        if isinstance(node, (DEQBlock, DEQCell)):
+            allow_select = False
+        elif allow_select and _should_select_node(node):
+            idx = len(selected)
+            selected.append((lignax.errors.format_key_path(key_path), node))
+            return _SelectedSlot(idx)
+        children_with_path, treedef = jtu.tree_flatten_with_path(
+            node, is_leaf=lambda x: x is not node
+        )
+        if treedef == _LEAF_TREEDEF:
+            return node
+        new_children = [
+            _rewrite(child, (*key_path, *sub_kp), allow_select=allow_select)
+            for sub_kp, child in children_with_path
+        ]
+        return jtu.tree_unflatten(treedef, new_children)
+
+    stashed = _rewrite(tree, (), allow_select=True)
+    return stashed, selected
+
+
+def call_resolved[M: eqx.Module, R](
+    model: M,
+    fn: Callable[[M], R],
+    *,
+    key: PRNGKeyArray | None = None,
+    partition_axes: tuple[str, ...]
+    | Callable[[str, Any], tuple[str, ...]]
+    | None = None,
+    checkpoint: bool = False,
+) -> R:
+    """Execute ``fn`` on *model* with quantized weights resolved cleanly.
+
+    Pure-float models pass straight through to ``fn(model)``. With
+    ``checkpoint=False`` (default), all unwrapped quantized weights are
+    materialized via ``lignax.resolve`` before calling ``fn``, while preserving
+    any existing resolution wrappers installed by an outer ``call_resolved``.
+    With ``checkpoint=True``, quantized ``Linear``, ``Conv``, and
+    ``_reads_base_weight`` PEFT wrappers outside ``DEQBlock``/``DEQCell`` are
+    ephemerally wrapped in per-layer rematerializing scopes so dequantized
+    weight matrices are discarded between layers during training without
+    recomputing base matrix multiplications on QLoRA/QDoRA.
+
+    Raises:
+        ValueError: If *model* holds any already-packed ``QArray(packed=True)``.
+    """
+
+    if not has_quantized_nodes(model):
+        return fn(model)
+
+    require_unpacked_qarray(model)
+    if not has_unwrapped_quantized_nodes(model):
+        return fn(model)
+
+    if not checkpoint:
+        return fn(resolve_unwrapped(model, key=key, partition_axes=partition_axes))
+
+    import lignax
+
+    stashed, selected = _stash_selected_projections(model)
+    if has_quantized_nodes(stashed):
+        stashed = lignax.resolve(stashed, key=key, partition_axes=partition_axes)
+
+    if not selected:
+        return fn(stashed)
+
+    def _restore_slot(leaf: Any) -> Any:
+        if not isinstance(leaf, _SelectedSlot):
+            return leaf
+        prefix, node = selected[leaf.index]
+        if prefix is None:
+            return node
+        return _ResolvedLayer(
+            layer=node,
+            quant_key=key,
+            partition_axes=partition_axes,
+            prefix=prefix,
+        )
+
+    wrapped = jtu.tree_map(
+        _restore_slot,
+        stashed,
+        is_leaf=lambda x: isinstance(x, _SelectedSlot),
+    )
+    return fn(wrapped)
+
+
+__all__ = ["_ResolvedLayer", "call_resolved"]

@@ -38,12 +38,16 @@ VPT, P-Tuning v2), and BitFit.
   `is_head_leaf` which head leaves a hash without `include_head` skips): `bundle_get_path` resolves a delta path with
   the stable bundle error, `hash_json` hashes a JSON payload into the `sha256:` fingerprints that plans and bundles
   store, `is_head_path` recognizes classifier-head paths, `is_head_leaf` gives a leaf to the head by its tagger's `head`
-  tag (by `is_head_path` without a tagger), `is_linear_like`, `linear_weight` and `linear_bias` validate linear-like
+  tag (by `is_head_path` without a tagger), `is_linear_like` (accepts dense 2-D arrays and unpacked 2-D
+  `QArray`/`FakeQuantized` weights, rejecting `QArray(packed=True)`), `linear_weight` (dense weights only),
+  `require_dense_linear_weight`, `linear_weight_shape`, `linear_weight_dtype`, and `linear_bias` validate linear-like
   modules, `linear_state` and `linear_from_state` encode and decode the stable Equinox linear-layer state, and
   `validate_logical_parameter_schema` canonicalizes a logical-ID to feature-width schema
   [\_compat.py:hash_inexact_pytree] [\_compat.py:bundle_get_path] [\_compat.py:hash_json] [\_compat.py:is_head_path]
-  [\_compat.py:is_head_leaf] [\_compat.py:is_linear_like] [\_compat.py:linear_weight] [\_compat.py:linear_bias]
-  [\_compat.py:linear_state] [\_compat.py:linear_from_state] [\_compat.py:validate_logical_parameter_schema]
+  [\_compat.py:is_head_leaf] [\_compat.py:is_linear_like] [\_compat.py:linear_weight]
+  [\_compat.py:require_dense_linear_weight] [\_compat.py:linear_weight_shape] [\_compat.py:linear_weight_dtype]
+  [\_compat.py:linear_bias] [\_compat.py:linear_state] [\_compat.py:linear_from_state]
+  [\_compat.py:validate_logical_parameter_schema]
 - Wrapper traversal: `get_path`, `iter_wrappers(model, wrapper_types)` returning `(Path, module)` pairs,
   `map_wrappers(model, wrapper_types, fn)` applying one `eqx.tree_at`, and `map_wrappers_innermost_first`, which also
   maps matched wrappers nested in a match's `base` before the match itself [base.py:iter_wrappers]
@@ -82,8 +86,10 @@ VPT, P-Tuning v2), and BitFit.
 
 ### Other methods
 
-- DoRA: `DoRAConfig`, `DoRALinear`, `DoRAMergedLinear`, `apply_dora`, `merge_dora`, `iter_dora_modules`
-  [dora.py:DoRALinear] [dora.py:apply_dora] [dora.py:merge_dora]
+- DoRA: `DoRAConfig` (`norm_impl="auto" | "dense" | "factored"`; `"auto"` picks `"factored"` row norms on `QArray` or
+  `FakeQuantized` bases and `"dense"` on float bases, tagging `base`, `base_sq`, and `base_cross` with `REMAT_SAVE_NAME`
+  so QDoRA rematerializes dequantization under `call_resolved(..., checkpoint=True)`), `DoRALinear`, `DoRAMergedLinear`,
+  `apply_dora`, `merge_dora`, `iter_dora_modules` [dora.py:DoRALinear] [dora.py:apply_dora] [dora.py:merge_dora]
 - Adapters: `AdapterConfig`, `ParallelAdapterConfig`, `AdaptFormerConfig` (presets `safe_default` and `paper_chen2022`,
   the latter with `activation="relu"`, `scale_init=0.1` and `scale_trainable=False`), `AdapterBankConfig`,
   `AdapterFusionConfig`, `OrthogonalAdapterConfig`; modules `BottleneckAdapter`, `AdaptFormerAdapter`,
@@ -207,6 +213,14 @@ VPT, P-Tuning v2), and BitFit.
   [lora.py:RandLoRALinear] [lora.py:\_projection_segments_for_target] [lora.py:\_mask_projection_segments]
   [\_common.py:qkv_projection_segments] [ia3.py:IA3Linear] [dora.py:apply_dora] [vera.py:apply_vera]
   [adapters.py:apply_orthogonal_adapters]
+- Every PEFT wrapper base class (17 classes across `lora.py`, `dora.py`, `ia3.py`, `vera.py`, `adapters.py`,
+  `scale_shift.py`, `prefix.py`, and `prompts.py`) declares `_is_peft_wrapper: ClassVar[bool] = True` so
+  `meristax.serialization.save_model`, `meristax.quantize.weight_plan`, and `prompts._holds_peft_wrappers` detect PEFT
+  wrappers without circular imports. Folding or merging into a quantized (`QArray` / `FakeQuantized`) base, PiSSA
+  initialization on a quantized base, and loading a PiSSA `base_weight_delta` onto a quantized base raise `ValueError` /
+  `FineTuneBundleError`; `hash_inexact_pytree` hashes unpacked quantized weights via `canonical_quantized_bytes`
+  [\_common.py:require_linear_base] [lora.py:\_pissa_prepare] [dora.py:\_fold_dora] [adapters.py:OrthogonalLinear]
+  [scale_shift.py:\_fold_scale_shift] [\_compat.py:hash_inexact_pytree]
 - Merge contract: `merge` raises `ValueError` if the wrapper is not mergeable or already merged, adds the delta cast to
   the base weight dtype, and sets `merged=True`; `unmerge` of an unmerged wrapper returns it unchanged; a merged wrapper
   returns `base(x)` [lora.py:AdaLoRAModule] [lora.py:\_merge_additive_lora] [adapters.py:OrthogonalLinear]

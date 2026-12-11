@@ -6,7 +6,7 @@ Repository-specific reference for `Meristax` (`meristax`, Python 3.12–3.14 mul
 
 - **Codebase map & invariants:** Read [src/meristax/EGM.md](src/meristax/EGM.md) for package topology (`core`, `vision`,
   `language`, `audio`, `tabular`, `timeseries`, `finetune`, `conversion`), global invariants, and links (directly or
-  through each package's contract) to the other 25 per-directory `EGM.md` contracts. Read the target directory's
+  through each package's contract) to the other 26 per-directory `EGM.md` contracts. Read the target directory's
   `EGM.md` (including its `## Verification` command) before modifying code in it. Note that `models/` holds maintainer
   conversion and reference-generation scripts, not the installed package.
 - **Design specs & references:** Authoritative specs live under [docs/designs/SITEMAP.md](docs/designs/SITEMAP.md).

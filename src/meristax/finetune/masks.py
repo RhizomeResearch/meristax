@@ -15,8 +15,31 @@ from .peft.merge import _MERGEABLE_PEFT_TAGS, _UNMERGEABLE_PEFT_TAGS
 from .selectors import _check_expected_ids, resolve_target
 from .tags import Tagger, iter_param_infos
 
-# Leaves carrying these tags (frozen PEFT bases, buffers) never join a trainable plan.
-NEVER_TRAINABLE_TAGS = frozenset({"peft.metadata", "buffer"})
+# Leaves carrying these tags (frozen PEFT bases, buffers, quantized payloads)
+# never join a trainable plan.
+NEVER_TRAINABLE_TAGS = frozenset({"peft.metadata", "buffer", "quant.frozen"})
+
+
+def quant_scales_trainable_spec(
+    *,
+    train_head: bool = False,
+    train_norm: bool = False,
+    train_bias: bool = False,
+) -> TrainableSpec:
+    """Return a ``TrainableSpec`` for scale-only QAT (EfficientQAT E2E-QP).
+
+    Targets learned quantization scale and zero-point leaves while keeping task
+    heads frozen by default unless ``train_head=True`` is requested.
+    """
+
+    return TrainableSpec(
+        mode="surgical",
+        target=TargetSpec(tags_any=("quant.scale", "quant.zero_point")),
+        train_head=train_head,
+        train_norm=train_norm,
+        train_bias=train_bias,
+        train_quant_scales=False,
+    )
 
 
 def make_trainable_filter(
@@ -137,6 +160,8 @@ def _flag_trainable_paths(
         selected.update(_paths_with_any_tag(infos, {"norm"}))
     if spec.mode not in {"bias", "full"} and spec.train_bias:
         selected.update(_paths_with_any_tag(infos, {"bias"}))
+    if spec.mode not in {"full", "frozen"} and spec.train_quant_scales:
+        selected.update(_paths_with_any_tag(infos, {"quant.scale", "quant.zero_point"}))
 
     return selected
 
@@ -244,5 +269,6 @@ def _is_trainable_base_wrapper(node: Any) -> bool:
 
 __all__ = (
     "make_trainable_filter",
+    "quant_scales_trainable_spec",
     "resolve_trainable_paths",
 )

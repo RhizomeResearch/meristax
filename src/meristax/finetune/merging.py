@@ -12,6 +12,8 @@ import jax.numpy as jnp
 import jax.scipy.linalg as jsl
 import jax.tree_util as jtu
 
+from meristax.core._quantize import has_quantized_nodes
+
 from ._typing import PyTree
 from .calibration import input_covariance_from_artifact
 from .config import CalibrationArtifact, FineTuneBundle, ModelLineage
@@ -142,6 +144,16 @@ class KnOTSConfig:
     require_same_base_hash: bool = True
 
 
+def _reject_quantized(name: str, *trees: PyTree) -> None:
+    if any(has_quantized_nodes(tree) for tree in trees):
+        raise ValueError(
+            f"{name} does not support quantized models or deltas containing "
+            "QArray or FakeQuantized leaves; merge unquantized float models "
+            "first, or keep quantized bases and adapters separate "
+            "(strip_lora + save_model + save_delta)."
+        )
+
+
 def interpolate_models(
     base_model: PyTree,
     tuned_model: PyTree,
@@ -157,6 +169,7 @@ def interpolate_models(
     tags ``head``; without either, those on a ``head`` or ``classifier`` path.
     """
 
+    _reject_quantized("interpolate_models", base_model, tuned_model)
     tagger = resolve_tagger(base_model, tagger)
     strict_shapes = True
     head_policy = "interpolate_compatible" if include_head else "exclude"
@@ -211,6 +224,7 @@ def uniform_soup(
 
     if not models:
         raise ValueError("uniform_soup requires at least one model.")
+    _reject_quantized("uniform_soup", *models)
     tagger = resolve_tagger(models[0], tagger)
     strict_shapes = True
     if config is not None:
@@ -249,6 +263,7 @@ def greedy_soup(
 
     if not models:
         raise ValueError("greedy_soup requires at least one model.")
+    _reject_quantized("greedy_soup", *models)
     min_delta = 0.0 if config is None else config.min_delta
     add_if_improves = True if config is None else config.add_if_improves
     if config is not None:
@@ -309,6 +324,7 @@ def task_vector(
     Apply the vector with the same tagger: its base hashes depend on it.
     """
 
+    _reject_quantized("task_vector", base_model, tuned_model)
     tagger = resolve_tagger(base_model, tagger)
     if config is not None:
         include_head = config.include_head
@@ -359,6 +375,7 @@ def apply_task_vector(
     model declares it.
     """
 
+    _reject_quantized("apply_task_vector", base_model, vector.delta)
     tagger = resolve_tagger(base_model, tagger)
     if config is not None:
         scale = config.scale
@@ -384,6 +401,7 @@ def ties_merge(
 
     if not vectors:
         raise ValueError("ties_merge requires at least one task vector.")
+    _reject_quantized("ties_merge", *(vector.delta for vector in vectors))
     final_scale = 1.0
     density_scope = "global"
     if config is not None:
@@ -440,6 +458,7 @@ def dare_task_vector(
 ) -> TaskVector:
     """Apply a static DARE mask to a task vector."""
 
+    _reject_quantized("dare_task_vector", vector.delta)
     scope = "per_tensor"
     if config is not None:
         drop_rate = config.drop_rate
@@ -493,6 +512,7 @@ def breadcrumbs_task_vector(
 ) -> TaskVector:
     """Remove the smallest and largest task-vector deltas by magnitude."""
 
+    _reject_quantized("breadcrumbs_task_vector", vector.delta)
     if config is not None:
         bottom_fraction = config.bottom_fraction
         top_fraction = config.top_fraction
@@ -528,6 +548,7 @@ def fisher_merge(
 ) -> PyTree:
     """Fisher-weighted merge requiring external Fisher statistics."""
 
+    _reject_quantized("fisher_merge", *models, *(fishers or ()))
     normalize_fisher = True
     if config is not None:
         eps = config.eps
@@ -567,6 +588,7 @@ def regmean_merge(
 ) -> PyTree:
     """RegMean-style merge requiring external covariance statistics."""
 
+    _reject_quantized("regmean_merge", *models)
     non_matrix_policy = "mean"
     solver = "solve"
     if config is not None:
@@ -634,6 +656,7 @@ def knots_task_vector(
 
     if not vectors:
         raise ValueError("knots_task_vector requires at least one task vector.")
+    _reject_quantized("knots_task_vector", *(vector.delta for vector in vectors))
     config = KnOTSConfig() if config is None else config
     if config.rank is not None and config.rank <= 0:
         raise ValueError("KnOTS rank must be positive when provided.")
@@ -666,6 +689,7 @@ def task_vector_bundle(
     The delta keeps its module layout, so ``save_finetune_bundle`` rejects it.
     """
 
+    _reject_quantized("task_vector_bundle", vector.delta)
     merged_metadata = dict(vector.metadata)
     if metadata:
         merged_metadata.update(metadata)

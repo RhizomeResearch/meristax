@@ -9,10 +9,18 @@ from typing import Any
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 import jax.random as jr
 import jax.tree_util as jtu
 import numpy as np
 
+from meristax.core._quantize import (
+    canonical_quantized_bytes,
+    is_quantized_weight,
+    logical_weight_dtype,
+    logical_weight_shape,
+    require_unpacked_qarray,
+)
 from meristax.core.paths import computed_value_settings
 
 from .._typing import Path, PyTree
@@ -34,22 +42,71 @@ def bundle_get_path(model: PyTree, path: Path, *, method_name: str):
         ) from error
 
 
+def require_dense_linear_weight(
+    weight: Any,
+    *,
+    context: str = "This operation",
+) -> jax.Array:
+    """Validate that ``weight`` is a dense 2D inexact array rather than quantized."""
+
+    if is_quantized_weight(weight):
+        raise ValueError(
+            f"{context} requires a dense floating weight array, got "
+            f"{type(weight).__name__}."
+        )
+    if weight is None or not eqx.is_inexact_array(weight) or weight.ndim != 2:
+        raise TypeError(f"{context} requires a 2D dense inexact weight array.")
+    return weight
+
+
 def is_linear_like(module: Any) -> bool:
     """Return whether ``module`` exposes a callable two-dimensional weight."""
 
+    if not callable(module):
+        return False
     weight = getattr(module, "weight", None)
-    return (
-        callable(module)
-        and weight is not None
-        and eqx.is_inexact_array(weight)
-        and weight.ndim == 2
-    )
+    if weight is None:
+        return False
+    if is_quantized_weight(weight):
+        return len(logical_weight_shape(weight)) == 2
+    return eqx.is_inexact_array(weight) and weight.ndim == 2
+
+
+def _validated_linear_weight(module: Any) -> tuple[Any, tuple[int, int]]:
+    weight = getattr(module, "weight", None)
+    if weight is None:
+        raise TypeError(f"{type(module).__name__} is not a linear-like module.")
+    if is_quantized_weight(weight):
+        shape = logical_weight_shape(weight)
+        if len(shape) != 2:
+            raise TypeError(f"{type(module).__name__} is not a linear-like module.")
+        return weight, (shape[0], shape[1])
+    if not eqx.is_inexact_array(weight) or weight.ndim != 2:
+        raise TypeError(f"{type(module).__name__} is not a linear-like module.")
+    return weight, (int(weight.shape[0]), int(weight.shape[1]))
+
+
+def linear_weight_shape(module: Any) -> tuple[int, int]:
+    """Return the logical ``(out_features, in_features)`` shape of a linear-like module."""
+
+    return _validated_linear_weight(module)[1]
+
+
+def linear_weight_dtype(module: Any) -> jnp.dtype:
+    """Return the logical compute dtype of a linear-like module."""
+
+    weight, _ = _validated_linear_weight(module)
+    return logical_weight_dtype(weight)
 
 
 def linear_weight(module: Any) -> jax.Array:
-    """Return a validated linear-like weight array."""
+    """Return a validated dense linear-like weight array."""
 
     weight = getattr(module, "weight", None)
+    if is_quantized_weight(weight):
+        return require_dense_linear_weight(
+            weight, context=f"Dense weight access on {type(module).__name__}"
+        )
     if weight is None or not eqx.is_inexact_array(weight) or weight.ndim != 2:
         raise TypeError(f"{type(module).__name__} is not a linear-like module.")
     return weight
@@ -115,7 +172,24 @@ def hash_inexact_pytree(
     """
 
     digest = hashlib.sha256()
-    for key_path, leaf in jtu.tree_leaves_with_path(model):
+    for key_path, leaf in jtu.tree_leaves_with_path(model, is_leaf=is_quantized_weight):
+        if is_quantized_weight(leaf):
+            require_unpacked_qarray(leaf)
+            path = key_path_to_path(key_path)
+            if not include_head:
+                proxy = jax.ShapeDtypeStruct(
+                    logical_weight_shape(leaf), logical_weight_dtype(leaf)
+                )
+                if is_head_leaf(path, proxy, tagger):
+                    continue
+            digest.update(path_to_str(path).encode())
+            if logical_ids_only:
+                digest.update(b"\0")
+                continue
+            digest.update(
+                canonical_quantized_bytes(leaf, include_values=include_values)
+            )
+            continue
         if not eqx.is_inexact_array(leaf):
             continue
         path = key_path_to_path(key_path)
@@ -207,5 +281,8 @@ __all__ = (
     "linear_from_state",
     "linear_state",
     "linear_weight",
+    "linear_weight_dtype",
+    "linear_weight_shape",
+    "require_dense_linear_weight",
     "validate_logical_parameter_schema",
 )

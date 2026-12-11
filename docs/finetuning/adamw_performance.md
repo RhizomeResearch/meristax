@@ -176,7 +176,9 @@ encoder features from three body-acceleration channels over 128 time samples.
 [UCI Human Activity Recognition Using Smartphones](https://archive.ics.uci.edu/dataset/240/human+activity+recognition+using+smartphones)
 
 For the tabular probe, the external readout maps TabPFN's class logits. The T0 full-training plan updates the
-classification readout and encoder, leaving the unused forecasting decoder out of the optimizer.
+classification readout and encoder, leaving the unused forecasting decoder out of the optimizer. Self-contained Python
+loaders for Fashion-MNIST, UCI Spoken Arabic Digit, UCI SMS Spam Collection, and UCI HAR are shown in
+[Loading datasets across modalities](../quantization.md#loading-datasets-across-modalities).
 
 ### One versus two GPUs
 

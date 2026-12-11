@@ -173,6 +173,7 @@ for name in (
 from meristax import _hub
 assert set(_hub.load_manifest()) == {"schema_version", "models", "tokenizers"}
 assert "huggingface_hub" not in sys.modules
+assert "lignax" not in sys.modules
 """
     subprocess.run(
         [str(python), "-I", "-c", smoke_test, project["version"]],

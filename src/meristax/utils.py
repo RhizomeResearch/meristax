@@ -8,6 +8,13 @@ import jax.random as jr
 import numpy as np
 from jaxtyping import Array, Float
 
+from meristax.core._quantize import (
+    has_quantized_nodes,
+    logical_param_count,
+    require_unpacked_qarray,
+    resolve_unwrapped,
+)
+
 _ArrayLike = np.ndarray | jnp.ndarray
 
 
@@ -292,10 +299,7 @@ def pool_sd(
 def count_params(model: eqx.Module):
     """Return the number of array parameters in a model, in millions."""
 
-    num_params = sum(
-        x.size for x in jax.tree_util.tree_leaves(eqx.filter(model, eqx.is_array))
-    )
-    return num_params / 1_000_000
+    return logical_param_count(model, inexact_only=False) / 1_000_000
 
 
 def cost_analysis(model: t.Any, input_example: Float[Array, "..."]):
@@ -313,13 +317,26 @@ def cost_analysis(model: t.Any, input_example: Float[Array, "..."]):
     Returns:
         A dict containing the relevant information.
     """
-    key = jr.PRNGKey(42)
+    require_unpacked_qarray(model)
+    if has_quantized_nodes(model):
+        dyn, stat = eqx.partition(model, eqx.is_array)
+        fwd_key, quant_key = jr.split(jr.PRNGKey(42))
 
-    @jax.jit
-    def fpass(x):
-        return model(x, inference=True, key=key)
+        @jax.jit
+        def fpass_quant(d, x):
+            return resolve_unwrapped(eqx.combine(d, stat), key=quant_key)(
+                x, inference=True, key=fwd_key
+            )
 
-    analysis = fpass.lower(input_example).compile().cost_analysis() or {}
+        analysis = fpass_quant.lower(dyn, input_example).compile().cost_analysis() or {}
+    else:
+        key = jr.PRNGKey(42)
+
+        @jax.jit
+        def fpass(x):
+            return model(x, inference=True, key=key)
+
+        analysis = fpass.lower(input_example).compile().cost_analysis() or {}
     cost_dict: dict = analysis[0] if isinstance(analysis, list) else analysis
 
     # Memory

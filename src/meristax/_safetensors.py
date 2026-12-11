@@ -191,7 +191,7 @@ def require_storable_dtype(dtype: Any, *, label: str) -> None:
 def read_tensors[T](
     path: Path,
     header: SafetensorsHeader,
-    put: Callable[[np.ndarray], T],
+    put: Callable[[str, np.ndarray], T],
     *,
     label: str,
     names: Collection[str] | None = None,
@@ -229,7 +229,7 @@ def read_tensors[T](
             if digest is not None:
                 digest.update(data)
             if wanted:
-                loaded[name] = put(data.view(entry.dtype).reshape(entry.shape))
+                loaded[name] = put(name, data.view(entry.dtype).reshape(entry.shape))
         require_exhausted(handle, label=label)
     if digest is not None:
         require_sha256(digest.hexdigest(), expected_digest, label=label)
@@ -382,15 +382,30 @@ def _nbytes(leaf: Any) -> int:
     return prod(leaf.shape) * np.dtype(leaf.dtype).itemsize
 
 
+def _as_contiguous_host(array: Any) -> np.ndarray:
+    arr = np.asarray(array)
+    return arr if arr.ndim == 0 else np.ascontiguousarray(arr)
+
+
 def _host_array(tensor: Any) -> np.ndarray:
     """The bytes of *tensor* on the host, as a contiguous array."""
 
+    to_host_array = getattr(tensor, "to_host_array", None)
+    if callable(to_host_array):
+        return _as_contiguous_host(to_host_array())
     if isinstance(tensor, jax.Array) and any(
         device.platform != "cpu" for device in tensor.devices()
     ):
         # NumPy conversion caches an accelerator array's host copy on the
         # array for as long as it lives, which would keep the whole model on
-        # the host after a save; converting a throwaway copy frees it after
-        # this tensor is written. CPU arrays convert without a copy.
-        tensor = jnp.copy(tensor)
-    return np.ascontiguousarray(tensor)
+        # the host after a save; transferring to a CPU device (or a throwaway
+        # copy when no CPU backend is registered) frees it once consumed.
+        try:
+            cpu_devices = jax.devices("cpu")
+        except RuntimeError:
+            cpu_devices = []
+        if cpu_devices:
+            tensor = jax.device_put(tensor, cpu_devices[0])
+        else:
+            tensor = jnp.copy(tensor)
+    return _as_contiguous_host(tensor)

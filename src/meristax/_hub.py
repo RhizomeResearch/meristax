@@ -396,16 +396,36 @@ def render_model_card(
 ) -> str:
     """Return the ``README.md`` of a checkpoint with *config* uploaded to *repo_id*."""
 
-    loader = "from_pretrained_with_state" if config["has_state"] else "from_pretrained"
+    quantized = bool(config.get("quantization"))
+    tags = [config["modality"], *(["quantized"] if quantized else ())]
+    if quantized:
+        if config["has_state"]:
+            snippet = (
+                "import meristax\n"
+                "import meristax.quantize\n\n"
+                f'model, state = meristax.from_pretrained_with_state("{repo_id}")\n'
+                "# out, state = meristax.quantize.call_resolved(model, lambda m: m(x, state))\n"
+            )
+        else:
+            snippet = (
+                "import meristax\n"
+                "import meristax.quantize\n\n"
+                f'loaded = meristax.from_pretrained("{repo_id}")\n'
+                "# out = meristax.quantize.call_resolved(loaded, lambda m: m(x))\n"
+            )
+    else:
+        loader = (
+            "from_pretrained_with_state" if config["has_state"] else "from_pretrained"
+        )
+        snippet = f'import meristax\n\nloaded = meristax.{loader}("{repo_id}")\n'
     return render_card(
         repo_id,
-        tags=[config["modality"]],
+        tags=tags,
         card_metadata=card_metadata,
         body=(
             "A [Meristax](https://pypi.org/project/meristax/) checkpoint.\n\n"
             "```python\n"
-            "import meristax\n\n"
-            f'loaded = meristax.{loader}("{repo_id}")\n'
+            f"{snippet}"
             "```\n"
         ),
     )

@@ -39,6 +39,12 @@ from ._compat import (
 from ._compat import (
     linear_weight as _linear_weight,
 )
+from ._compat import (
+    linear_weight_dtype as _linear_weight_dtype,
+)
+from ._compat import (
+    linear_weight_shape as _linear_weight_shape,
+)
 from .base import get_path, iter_wrappers, map_wrappers
 from .lora import architecture_hash, check_architecture_hash
 
@@ -413,6 +419,7 @@ class AdaptFormerAdapter(eqx.Module):
 class SerialAdapterBlock(eqx.Module):
     """Wrap a block and add residual adapters after the block output."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: eqx.Module
     adapters: tuple[BottleneckAdapter, ...]
     adapter_names: tuple[str, ...] = eqx.field(static=True, default=())
@@ -441,6 +448,7 @@ class SerialAdapterBlock(eqx.Module):
 class OutputAdapterModule(eqx.Module):
     """Wrap a module and add residual adapters after its output."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: eqx.Module
     adapters: tuple[BottleneckAdapter, ...]
     adapter_names: tuple[str, ...] = eqx.field(static=True, default=())
@@ -469,6 +477,7 @@ class OutputAdapterModule(eqx.Module):
 class ParallelAdapterBlock(eqx.Module):
     """Wrap a block and add an adapter branch from the block input."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: eqx.Module
     adapter: BottleneckAdapter
     train_base: bool = eqx.field(static=True, default=False)
@@ -494,6 +503,7 @@ class ParallelAdapterBlock(eqx.Module):
 class AdaptFormerBlock(eqx.Module):
     """Wrap a block with an AdaptFormer-style parallel branch."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: eqx.Module
     adapter: AdaptFormerAdapter
 
@@ -518,6 +528,7 @@ class AdaptFormerBlock(eqx.Module):
 class OrthogonalLinear(eqx.Module):
     """OFT/BOFT-style orthogonal wrapper for a linear-like module."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     _reads_base_weight: ClassVar[bool] = True
     base: eqx.Module
     skew: jax.Array
@@ -546,8 +557,9 @@ class OrthogonalLinear(eqx.Module):
         unmerged_weight: jax.Array | None = None,
         merged: bool = False,
     ):
-        weight = _linear_weight(base)
-        dim = weight.shape[1] if side == "input" else weight.shape[0]
+        weight_shape = _linear_weight_shape(base)
+        weight_dtype = _linear_weight_dtype(base)
+        dim = weight_shape[1] if side == "input" else weight_shape[0]
         if parameterization == "butterfly_cayley" and block_size is None:
             raise ValueError("BOFT butterfly_cayley requires an explicit block_size.")
         if block_size is not None and dim % block_size != 0:
@@ -564,7 +576,7 @@ class OrthogonalLinear(eqx.Module):
                         num_factors if parameterization == "butterfly_cayley" else 1
                     ),
                 ),
-                dtype=weight.dtype,
+                dtype=weight_dtype,
             )
             if skew is None
             else skew
@@ -647,6 +659,7 @@ class OrthogonalLinear(eqx.Module):
             raise ValueError("This orthogonal adapter is not mergeable.")
         if self.merged:
             raise ValueError("Orthogonal adapter is already merged.")
+        _common.require_linear_base(self.base, "Orthogonal")
         base = eqx.tree_at(
             lambda linear: linear.weight,
             self.base,
@@ -663,6 +676,7 @@ class OrthogonalLinear(eqx.Module):
 
         if not self.merged:
             return self
+        _common.require_linear_base(self.base, "Orthogonal")
         if self.unmerged_weight is None:
             R = self.orthogonal_matrix().astype(_linear_weight(self.base).dtype)
             unmerged_weight = (
@@ -1230,11 +1244,8 @@ def _orthogonal_state(adapter: OrthogonalLinear) -> dict[str, Any]:
 
 
 def _orthogonal_serialization_metadata(adapter: OrthogonalLinear) -> dict[str, Any]:
-    dim = (
-        _linear_weight(adapter.base).shape[1]
-        if adapter.side == "input"
-        else _linear_weight(adapter.base).shape[0]
-    )
+    weight_shape = _linear_weight_shape(adapter.base)
+    dim = weight_shape[1] if adapter.side == "input" else weight_shape[0]
     block_size = adapter.block_size
     num_blocks = 1 if block_size is None else dim // block_size
     factor_order = tuple(range(adapter.num_factors))

@@ -10,6 +10,7 @@ import equinox as eqx
 import jax.tree_util as jtu
 
 from meristax.core import parameters
+from meristax.core._quantize import evaluate_tagger
 from meristax.core.tags import (
     CANONICAL_TAGS,
     Tagger,
@@ -111,9 +112,10 @@ def _model_param_info(
     (:func:`meristax.core.tags.resolve_tagger`), else the canonical one.
     """
 
+    resolved = resolve_tagger(tree, tagger) or canonical_tags_for_path
     return partial(
         make_param_info,
-        tagger=resolve_tagger(tree, tagger) or canonical_tags_for_path,
+        tagger=lambda path, leaf: evaluate_tagger(tree, path, leaf, resolved),
         block_depths=vision_block_depths(tree),
         adalora_roles=_adalora_roles(tree),
         module_tags=_module_tags_by_path(tree),
@@ -143,13 +145,14 @@ def infer_role(tags: Iterable[str]) -> str:
 
     tag_set = frozenset(tags)
     for tag, role in (
+        ("quant.scale", "quant.scale"),
+        ("quant.zero_point", "quant.zero_point"),
         ("adalora.P", "adalora.P"),
         ("adalora.singular", "adalora.singular"),
         ("adalora.Q", "adalora.Q"),
         ("lora.factor_A", "lora.factor_A"),
         ("lora.factor_B", "lora.factor_B"),
         ("lora_fa.factor_B", "lora_fa.factor_B"),
-        ("adalora.singular", "adalora.singular"),
         ("fourierft", "fourierft"),
         ("orthogonal", "orthogonal"),
         ("randlora.scale", "randlora.scale"),
@@ -170,6 +173,7 @@ def infer_role(tags: Iterable[str]) -> str:
         ("embedding.mask_token", "embedding.mask_token"),
         ("embedding.token", "embedding.token"),
         ("block", "block"),
+        ("quant.latent", "quant.latent"),
     ):
         if tag in tag_set:
             return role

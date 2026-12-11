@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from dataclasses import asdict
 from typing import Any
@@ -9,7 +10,15 @@ from typing import Any
 import equinox as eqx
 import jax.tree_util as jtu
 
-from ._typing import PyTree
+from meristax.core._quantize import (
+    _try_get_path,
+    extract_quantization_fingerprint,
+    is_fake_quantized,
+    is_qarray,
+    logical_param_count,
+)
+
+from ._typing import Path, PyTree
 from .config import (
     FineTunePlan,
     ParameterReport,
@@ -54,12 +63,13 @@ def make_trainable_report(model: PyTree, param_info: PyTree) -> TrainableReport:
     if set(leaves_by_path) != {info.path for info in infos}:
         raise ValueError("Parameter metadata does not match model floating leaves.")
 
-    total_params = 0
+    total_params = logical_param_count(model, inexact_only=True)
     trainable_params = 0
     adapter_params = 0
     head_params = 0
     trainable_by_label: defaultdict[str, int] = defaultdict(int)
     frozen_by_label: defaultdict[str, int] = defaultdict(int)
+    seen_qarrays: set[Path] = set()
     target_paths: list[str] = []
     estimated_delta_size_bytes = 0
     trainable_infos: list[ParamInfo] = []
@@ -72,7 +82,6 @@ def make_trainable_report(model: PyTree, param_info: PyTree) -> TrainableReport:
         logical_ids.add(info.logical_id)
         leaf = leaves_by_path[info.path]
         count = int(leaf.size)
-        total_params += count
         parameters.append(
             ParameterReport(
                 logical_id=info.logical_id,
@@ -100,25 +109,27 @@ def make_trainable_report(model: PyTree, param_info: PyTree) -> TrainableReport:
             if _is_adapter_leaf(info):
                 adapter_params += count
         else:
-            frozen_by_label[_frozen_label(info)] += count
+            frozen_count = _frozen_param_count(model, info, count, seen_qarrays)
+            if frozen_count:
+                frozen_by_label[_frozen_label(info)] += frozen_count
 
     trainable_fraction = trainable_params / total_params if total_params else 0.0
-    signature = hash_json(
-        [
-            (row.logical_id, row.shape, row.dtype)
-            for row in sorted(parameters, key=lambda row: row.logical_id)
-        ]
+    sorted_parameters = sorted(parameters, key=lambda row: row.logical_id)
+    rows = [(row.logical_id, row.shape, row.dtype) for row in sorted_parameters]
+    qfp = extract_quantization_fingerprint(model, include_compute_dtype=True)
+    signature = (
+        hash_json(rows)
+        if qfp is None
+        else hash_json({"parameters": rows, "quantization_fingerprint": qfp})
     )
-    fingerprint = hash_json(
-        {
-            "schema_version": 1,
-            "model_signature": signature,
-            "parameters": [
-                asdict(row)
-                for row in sorted(parameters, key=lambda row: row.logical_id)
-            ],
-        }
-    )
+    fingerprint_payload: dict[str, Any] = {
+        "schema_version": 1,
+        "model_signature": signature,
+        "parameters": [asdict(row) for row in sorted_parameters],
+    }
+    if qfp is not None:
+        fingerprint_payload["quantization_fingerprint"] = qfp
+    fingerprint = hash_json(fingerprint_payload)
 
     return TrainableReport(
         total_params=total_params,
@@ -211,6 +222,30 @@ def validate_plan(
             or group.weight_decay != row.weight_decay
         ):
             raise ValueError(f"Optimizer group disagrees for {row.logical_id!r}.")
+
+
+def _frozen_param_count(
+    model: PyTree,
+    info: ParamInfo,
+    physical_count: int,
+    seen_qarrays: set[Path],
+) -> int:
+    if "quant.frozen" in info.tags:
+        if len(info.path) >= 1:
+            container_path = info.path[:-1]
+            container = _try_get_path(model, container_path)
+            if is_qarray(container):
+                if container_path in seen_qarrays:
+                    return 0
+                seen_qarrays.add(container_path)
+                return math.prod(container.logical_shape)
+        if (
+            len(info.path) >= 2
+            and info.path[-2] == "quantizer"
+            and is_fake_quantized(_try_get_path(model, info.path[:-2]))
+        ):
+            return 0
+    return physical_count
 
 
 def _frozen_label(info: ParamInfo) -> str:

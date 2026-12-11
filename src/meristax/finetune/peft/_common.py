@@ -13,13 +13,14 @@ import jax.numpy as jnp
 import jax.random as jr
 
 from ...core._prng import split_optional_key
+from ...core._quantize import is_quantized_weight, logical_owner_slot
 from ...core.layers._apply import _apply_module_last_dim, _needs_key
 from .._typing import Path, PyTree
 from ..config import ParamInfo, ProjectionSegment, TargetSpec
 from ..paths import path_to_str
 from ..selectors import _select_target
 from ..tags import Tagger, iter_param_infos
-from ._compat import is_linear_like
+from ._compat import is_linear_like, require_dense_linear_weight
 from .base import get_path
 
 
@@ -60,16 +61,27 @@ def wrapper_keys(
 
 
 def require_linear_base(base: Any, method_name: str) -> None:
-    """Raise ``ValueError`` unless *base* has a linear weight to fold into.
+    """Raise ``ValueError`` unless *base* has a dense linear weight to fold into.
 
     It lacks one when it is another method's wrapper, a stack that only
-    :func:`meristax.finetune.merge_peft` folds, innermost first.
+    :func:`meristax.finetune.merge_peft` folds, innermost first, or when its
+    weight is quantized.
     """
     if not is_linear_like(base):
         raise ValueError(
             f"Cannot merge {method_name} into a {type(base).__name__}, which "
             "has no linear weight; merge_peft folds stacked wrappers of "
             "different methods innermost first."
+        )
+    weight = getattr(base, "weight", None)
+    if is_quantized_weight(weight):
+        require_dense_linear_weight(
+            weight,
+            context=(
+                f"Cannot merge or unmerge {method_name} into quantized "
+                f"{type(base).__name__}; keep adapters separate or strip wrappers "
+                "(e.g. strip_lora) before save_model + save_delta"
+            ),
         )
 
 
@@ -269,12 +281,23 @@ def resolve_module_targets(
     buffers = {info.path for info in infos if "buffer" in info.tags}
 
     def owning_modules(selected: Iterable[ParamInfo]) -> set[Path]:
-        return {
-            info.path[:-1] for info in selected if info.path and info.path[-1] in owners
-        }
+        modules: set[Path] = set()
+        for info in selected:
+            slot = logical_owner_slot(model, info.path, fields=owners)
+            if slot is not None:
+                modules.add(slot[0])
+            elif info.path and info.path[-1] in owners:
+                modules.add(info.path[:-1])
+        return modules
 
     def writable(path: Path) -> bool:
-        return not any((*path, name) in buffers for name in rewrites)
+        module = get_path(model, path)
+        for name in rewrites:
+            if is_quantized_weight(getattr(module, name, None)):
+                continue
+            if (*path, name) in buffers:
+                return False
+        return True
 
     selected = owning_modules(
         _select_target(model, infos, target, allow_empty=allow_empty)

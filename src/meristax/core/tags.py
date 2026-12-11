@@ -97,6 +97,10 @@ CANONICAL_TAGS: tuple[str, ...] = (
     "ssm",
     "buffer",
     "vector",
+    "quant.latent",
+    "quant.scale",
+    "quant.zero_point",
+    "quant.frozen",
 )
 
 
@@ -158,7 +162,10 @@ def canonical_tags_for_path(path: Path, leaf: Any | None = None) -> frozenset[st
     elif last in ("weight", "scale"):
         tags.add("weight")
 
-    if isinstance(leaf, jax.Array | np.ndarray) and leaf.ndim <= 1:
+    if (
+        isinstance(leaf, jax.Array | np.ndarray | jax.ShapeDtypeStruct)
+        and leaf.ndim <= 1
+    ):
         tags.add("vector")
 
     return frozenset(tags)

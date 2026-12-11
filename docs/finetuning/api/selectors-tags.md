@@ -23,6 +23,7 @@ Utilities for locating, describing, labeling, and filtering PyTree leaves.
 - [`make_tag_tree`](#meristax-finetune-make-tag-tree)
 - [`make_trainable_filter`](#meristax-finetune-make-trainable-filter)
 - [`path_to_str`](#meristax-finetune-path-to-str)
+- [`quant_scales_trainable_spec`](#meristax-finetune-quant-scales-trainable-spec)
 - [`resolve_target`](#meristax-finetune-resolve-target)
 - [`resolve_target_paths`](#meristax-finetune-resolve-target-paths)
 - [`str_to_path`](#meristax-finetune-str-to-path)
@@ -34,7 +35,7 @@ Utilities for locating, describing, labeling, and filtering PyTree leaves.
 ## `CANONICAL_TAGS`
 
 ```python
-meristax.finetune.CANONICAL_TAGS = ('embedding', 'embedding.patch', 'embedding.position', 'embedding.class_token', 'embedding.register_token', 'embedding.distillation_token', 'embedding.mask_token', 'embedding.token', 'block', 'block.attention', 'block.attention.qkv', 'block.attention.q', 'block.attention.k', 'block.attention.v', 'block.attention.proj', 'attention', 'attention.qkv', 'attention.q', 'attention.k', 'attention.v', 'attention.proj', 'block.mlp', 'block.mlp.hidden', 'block.mlp.fc1', 'block.mlp.fc2', 'block.norm.pre', 'block.norm.post', 'block.drop_path', 'block.layer_scale', 'mlp', 'mlp.hidden', 'mlp.fc1', 'mlp.fc2', 'stem', 'stage', 'stage.block', 'stage.downsample', 'conv', 'conv.depthwise', 'conv.pointwise', 'norm', 'pool', 'head', 'head.classifier', 'head.projection', 'audio.frontend', 'audio.spectrogram', 'audio.patch_embed', 'audio.frame_encoder', 'audio.transformer.block', 'audio.pooling', 'audio.ctc_head', 'audio.tagging_head', 'text.embedding', 'text.position', 'text.token_type', 'text.block', 'text.attention.qkv', 'text.attention.q', 'text.attention.k', 'text.attention.v', 'text.attention.proj', 'text.mlp.fc1', 'text.mlp.fc2', 'text.pooler', 'text.projection_head', 'tabular.encoder', 'tabular.tokenizer', 'tabular.block', 'tabular.head', 'ssm', 'buffer', 'vector')
+meristax.finetune.CANONICAL_TAGS = ('embedding', 'embedding.patch', 'embedding.position', 'embedding.class_token', 'embedding.register_token', 'embedding.distillation_token', 'embedding.mask_token', 'embedding.token', 'block', 'block.attention', 'block.attention.qkv', 'block.attention.q', 'block.attention.k', 'block.attention.v', 'block.attention.proj', 'attention', 'attention.qkv', 'attention.q', 'attention.k', 'attention.v', 'attention.proj', 'block.mlp', 'block.mlp.hidden', 'block.mlp.fc1', 'block.mlp.fc2', 'block.norm.pre', 'block.norm.post', 'block.drop_path', 'block.layer_scale', 'mlp', 'mlp.hidden', 'mlp.fc1', 'mlp.fc2', 'stem', 'stage', 'stage.block', 'stage.downsample', 'conv', 'conv.depthwise', 'conv.pointwise', 'norm', 'pool', 'head', 'head.classifier', 'head.projection', 'audio.frontend', 'audio.spectrogram', 'audio.patch_embed', 'audio.frame_encoder', 'audio.transformer.block', 'audio.pooling', 'audio.ctc_head', 'audio.tagging_head', 'text.embedding', 'text.position', 'text.token_type', 'text.block', 'text.attention.qkv', 'text.attention.q', 'text.attention.k', 'text.attention.v', 'text.attention.proj', 'text.mlp.fc1', 'text.mlp.fc2', 'text.pooler', 'text.projection_head', 'tabular.encoder', 'tabular.tokenizer', 'tabular.block', 'tabular.head', 'ssm', 'buffer', 'vector', 'quant.latent', 'quant.scale', 'quant.zero_point', 'quant.frozen')
 ```
 
 <!-- meristax.finetune:canonical_tags_for_path -->
@@ -244,6 +245,23 @@ Defined in `meristax.core.paths`.
 >
 > Identifier-like components are written as they are. Dots and backslashes inside string components are escaped, and
 > integer-looking string components get a `\s` prefix so they cannot be confused with sequence indices.
+
+<!-- meristax.finetune:quant_scales_trainable_spec -->
+
+<a id="meristax-finetune-quant-scales-trainable-spec"></a>
+
+## `quant_scales_trainable_spec`
+
+```python
+meristax.finetune.quant_scales_trainable_spec(*, train_head: 'bool' = False, train_norm: 'bool' = False, train_bias: 'bool' = False) -> 'TrainableSpec'
+```
+
+Defined in `meristax.finetune.masks`.
+
+> Return a `TrainableSpec` for scale-only QAT (EfficientQAT E2E-QP).
+>
+> Targets learned quantization scale and zero-point leaves while keeping task heads frozen by default unless
+> `train_head=True` is requested.
 
 <!-- meristax.finetune:resolve_target -->
 

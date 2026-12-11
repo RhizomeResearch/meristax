@@ -61,6 +61,13 @@ from meristax._safetensors import (
     require_within_limits,
     write_safetensors,
 )
+from meristax.core._quantize import (
+    extract_quantization_fingerprint,
+    has_quantized_nodes,
+    is_qarray,
+    iter_qarray_children,
+    logical_param_count,
+)
 from meristax.core.paths import bind_state, state_arrays, state_index_paths
 
 from ._serialization_codecs import (
@@ -101,6 +108,9 @@ from .peft._compat import (
 )
 from .peft._compat import (
     linear_state as _linear_state,
+)
+from .peft._compat import (
+    linear_weight_shape as _linear_weight_shape,
 )
 from .peft.adapters import (
     AdapterConfig,
@@ -389,6 +399,15 @@ def load_delta(
     )
     _check_schema(bundle)
     _check_bundle_lineage_consistency(bundle)
+    expected_quantization = bundle.lineage.quantization_fingerprint
+    actual_quantization = extract_quantization_fingerprint(
+        base_model, include_compute_dtype=False
+    )
+    if expected_quantization != actual_quantization:
+        raise FineTuneBundleError(
+            f"{bundle.method} delta quantization fingerprint mismatch: "
+            f"expected {expected_quantization!r}, got {actual_quantization!r}."
+        )
     checked = _with_checked_entries(bundle)
     # The method's loader checks the architecture first, which reports a
     # mismatch more precisely than the base checkpoint hash below.
@@ -636,7 +655,8 @@ class _Artifact:
         }
 
 
-def _adopt(array: np.ndarray) -> jax.Array:
+def _adopt(name: str, array: np.ndarray) -> jax.Array:
+    del name
     # The buffer belongs to this load alone, so the device may adopt it
     # instead of copying it.
     return jax.device_put(array, may_alias=True)
@@ -1392,7 +1412,7 @@ def _ia3_entry(wrapper: IA3Linear) -> dict[str, Any]:
     return {
         "ia3": wrapper.ia3,
         "mergeable": wrapper.mergeable,
-        "weight_shape": tuple(wrapper.base.weight.shape),
+        "weight_shape": _linear_weight_shape(wrapper.base),
         "projection_segments": segments_to_entries(wrapper.projection_segments),
     }
 
@@ -1412,10 +1432,11 @@ def _build_ia3_wrapper(base: Any, entry: dict[str, Any]) -> Any:
             f"IA3 delta expects linear module at {entry['path']}, "
             f"got {type(base).__name__}."
         )
-    if tuple(base.weight.shape) != tuple(entry["weight_shape"]):
+    actual_shape = _linear_weight_shape(base)
+    if actual_shape != tuple(entry["weight_shape"]):
         raise FineTuneBundleError(
             f"IA3 delta expects path {entry['path']} with shape "
-            f"{entry['weight_shape']}, got {tuple(base.weight.shape)}."
+            f"{entry['weight_shape']}, got {actual_shape}."
         )
     projection_segments = segments_from_entries(entry["projection_segments"])
     try:
@@ -1457,7 +1478,7 @@ def _vera_entry(wrapper: VeRALinear) -> dict[str, Any]:
         "share_scope": wrapper.share_scope,
         "input_scale_axis": "rank",
         "output_scale_axis": "logical_output",
-        "base_weight_shape": tuple(wrapper.base.weight.shape),
+        "base_weight_shape": _linear_weight_shape(wrapper.base),
         "base_bias_shape": None
         if wrapper.base.bias is None
         else tuple(wrapper.base.bias.shape),
@@ -1485,10 +1506,11 @@ def _build_vera_wrapper(base: Any, entry: dict[str, Any]) -> Any:
             f"VeRA delta expects linear module at {entry['path']}, "
             f"got {type(base).__name__}."
         )
-    if tuple(base.weight.shape) != tuple(entry["base_weight_shape"]):
+    actual_shape = _linear_weight_shape(base)
+    if actual_shape != tuple(entry["base_weight_shape"]):
         raise FineTuneBundleError(
             f"VeRA delta expects path {entry['path']} with weight shape "
-            f"{entry['base_weight_shape']}, got {tuple(base.weight.shape)}."
+            f"{entry['base_weight_shape']}, got {actual_shape}."
         )
     expected_bias_shape = entry["base_bias_shape"]
     actual_bias_shape = None if base.bias is None else tuple(base.bias.shape)
@@ -1540,7 +1562,7 @@ def _dora_entry(wrapper: DoRALinear) -> dict[str, Any]:
         "lora_A": wrapper.lora_A,
         "lora_B": wrapper.lora_B,
         "magnitude": wrapper.magnitude,
-        "weight_shape": tuple(wrapper.base.weight.shape),
+        "weight_shape": _linear_weight_shape(wrapper.base),
     }
 
 
@@ -1559,10 +1581,11 @@ def _build_dora_wrapper(base: Any, entry: dict[str, Any]) -> Any:
             f"DoRA delta expects linear module at {entry['path']}, "
             f"got {type(base).__name__}."
         )
-    if tuple(base.weight.shape) != tuple(entry["weight_shape"]):
+    actual_shape = _linear_weight_shape(base)
+    if actual_shape != tuple(entry["weight_shape"]):
         raise FineTuneBundleError(
             f"DoRA delta expects path {entry['path']} with shape "
-            f"{entry['weight_shape']}, got {tuple(base.weight.shape)}."
+            f"{entry['weight_shape']}, got {actual_shape}."
         )
     wrapper_type = (
         DoRAMergedLinear if entry["class"] == "DoRAMergedLinear" else DoRALinear
@@ -1649,7 +1672,9 @@ def _enrich_bundle(
         base_checkpoint_id if base_checkpoint_id else bundle.lineage.base_value_hash
     )
     logical_id_hash = _logical_id_table_hash(bundle)
-    quantization_fingerprint = _bundle_quantization_fingerprint(bundle)
+    quantization_fingerprint = extract_quantization_fingerprint(
+        metadata_model, include_compute_dtype=False
+    )
     calibration_refs = _bundle_calibration_references(bundle)
     model_state_snapshot = bundle.model_state if model_state is None else model_state
     model_state_hash = _model_state_hash(model_state_snapshot)
@@ -1722,7 +1747,7 @@ def _bundle_stats(
         "trainable_fraction": trainable_params / total_params if total_params else 0.0,
         "dtype_summary": _dtype_summary(model),
         "target_paths": _target_paths(bundle),
-        "mergeable": _is_mergeable(bundle),
+        "mergeable": _is_mergeable(bundle, base_model=base_model),
         "merged": _is_merged(bundle),
     }
 
@@ -1740,23 +1765,6 @@ def _logical_id_table_hash(bundle: FineTuneBundle) -> str:
     if not entries:
         entries = tuple({"path": path} for path in _target_paths(bundle))
     return hash_json(entries)
-
-
-def _bundle_quantization_fingerprint(bundle: FineTuneBundle) -> str | None:
-    records = []
-    for entry in bundle.adapter_config.get("entries", ()):
-        metadata = _entry_metadata(entry)
-        fingerprint = metadata.get("quantization_fingerprint")
-        if fingerprint:
-            records.append(
-                {
-                    "path": str(entry.get("path", "")),
-                    "fingerprint": fingerprint,
-                }
-            )
-    if not records:
-        return None
-    return hash_json(records)
 
 
 def _bundle_calibration_references(
@@ -1831,13 +1839,7 @@ def _model_state_hash(model_state: Any | None) -> str | None:
 
 
 def _param_count(tree: PyTree) -> int:
-    return int(
-        sum(
-            leaf.size
-            for leaf in jtu.tree_leaves(eqx.filter(tree, eqx.is_inexact_array))
-            if eqx.is_inexact_array(leaf)
-        )
-    )
+    return logical_param_count(tree, inexact_only=True)
 
 
 def _checkpoint_hash(tree: PyTree) -> str:
@@ -1876,12 +1878,21 @@ def _check_bundle_lineage_consistency(bundle: FineTuneBundle) -> None:
             f"expected {expected_logical}, got {actual_logical}."
         )
     expected_quantization = bundle.lineage.quantization_fingerprint
-    actual_quantization = _bundle_quantization_fingerprint(bundle)
-    if expected_quantization != actual_quantization:
+    if expected_quantization is not None and (
+        not isinstance(expected_quantization, str)
+        or not expected_quantization.startswith("sha256:")
+    ):
         raise FineTuneBundleError(
-            f"{bundle.method} delta quantization fingerprint mismatch: "
-            f"expected {expected_quantization}, got {actual_quantization}."
+            f"{bundle.method} delta quantization fingerprint must be None or a "
+            f"'sha256:' digest, got {expected_quantization!r}."
         )
+    if "quantization_fingerprint" in bundle.metadata:
+        metadata_quantization = bundle.metadata["quantization_fingerprint"]
+        if expected_quantization != metadata_quantization:
+            raise FineTuneBundleError(
+                f"{bundle.method} delta quantization fingerprint mismatch: "
+                f"expected {expected_quantization!r}, got {metadata_quantization!r}."
+            )
 
 
 def _metadata_base_model(model: PyTree, method: str) -> PyTree:
@@ -1936,10 +1947,16 @@ def _delta_param_count(
 
 def _dtype_summary(tree: PyTree) -> dict[str, int]:
     summary: dict[str, int] = {}
-    for leaf in jtu.tree_leaves(eqx.filter(tree, eqx.is_inexact_array)):
+    for leaf in jtu.tree_leaves(tree, is_leaf=is_qarray):
+        if is_qarray(leaf):
+            for _, child in iter_qarray_children(leaf):
+                if eqx.is_array(child):
+                    dtype = str(jnp.dtype(child.dtype))
+                    summary[dtype] = summary.get(dtype, 0) + int(child.size)
+            continue
         if not eqx.is_inexact_array(leaf):
             continue
-        dtype = str(jnp.asarray(leaf).dtype)
+        dtype = str(jnp.dtype(leaf.dtype))
         summary[dtype] = summary.get(dtype, 0) + int(leaf.size)
     return summary
 
@@ -2050,6 +2067,7 @@ def _trainable_spec(spec: Any | None, method: str) -> TrainableSpec:
         train_head=bool(getattr(spec, "train_head", False)),
         train_norm=bool(getattr(spec, "train_norm", False)),
         train_bias=bool(getattr(spec, "train_bias", False)),
+        train_quant_scales=bool(getattr(spec, "train_quant_scales", False)),
     )
 
 
@@ -2110,12 +2128,27 @@ def _capture_trainable_delta(
     )
 
 
+def _unselected_check_leaves(tree: PyTree) -> dict[TreePath, Any]:
+    leaves: dict[TreePath, Any] = {}
+    for key_path, leaf in jtu.tree_leaves_with_path(tree, is_leaf=is_qarray):
+        path = key_path_to_path(key_path)
+        if is_qarray(leaf):
+            for field_name, child in iter_qarray_children(leaf):
+                if eqx.is_array(child):
+                    leaves[(*path, field_name)] = child
+            continue
+        if eqx.is_inexact_array(leaf):
+            leaves[path] = leaf
+    return leaves
+
+
 def _reject_unselected_changes(
     model: PyTree, reference: PyTree, trainable_paths: frozenset[TreePath]
 ) -> None:
-    baseline = dict(iter_param_leaves(reference))
+    baseline = _unselected_check_leaves(reference)
+    current = _unselected_check_leaves(model)
     changed = []
-    for path, leaf in iter_param_leaves(model):
+    for path, leaf in current.items():
         if path in trainable_paths:
             continue
         base_leaf = baseline.get(path)
@@ -2124,9 +2157,14 @@ def _reject_unselected_changes(
             or base_leaf.shape != leaf.shape
             or base_leaf.dtype != leaf.dtype
             or not np.array_equal(
-                np.asarray(leaf), np.asarray(base_leaf), equal_nan=True
+                np.asarray(leaf),
+                np.asarray(base_leaf),
+                equal_nan=jnp.issubdtype(leaf.dtype, jnp.floating),
             )
         ):
+            changed.append(path_to_str(path))
+    for path in baseline:
+        if path not in current and path not in trainable_paths:
             changed.append(path_to_str(path))
     if changed:
         shown = ", ".join(changed[:8])
@@ -2218,7 +2256,9 @@ def _require_base_for_unrepresented_trainables(
     # target that reaches past the adapter parameters needs one.
     if isinstance(spec, TrainableSpec) and (
         spec.mode not in ("peft", "frozen")
-        or any((spec.train_head, spec.train_norm, spec.train_bias))
+        or any(
+            (spec.train_head, spec.train_norm, spec.train_bias, spec.train_quant_scales)
+        )
     ):
         raise ValueError(f"{requires_base}.")
     selected = _selected_trainable_paths(model, spec, method, tagger=tagger)
@@ -2287,7 +2327,9 @@ def _metadata_scalar(value: Any) -> Any:
     return _UNSERIALIZABLE
 
 
-def _is_mergeable(bundle: FineTuneBundle) -> bool:
+def _is_mergeable(bundle: FineTuneBundle, *, base_model: PyTree | None = None) -> bool:
+    if base_model is not None and has_quantized_nodes(base_model):
+        return False
     return _codec_for_load(bundle.method).is_mergeable(bundle)
 
 

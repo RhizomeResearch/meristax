@@ -9,6 +9,7 @@ from einops import rearrange, reduce
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from meristax.core._prng import site_key, split_for_mode
+from meristax.core._quantize import is_resolution_wrapper
 from meristax.core.layers._apply import _apply_linear, _apply_module_last_dim
 from meristax.core.layers._registry import make_get, make_register
 from meristax.core.layers.activation import get_act
@@ -72,7 +73,8 @@ class MaskedKeyAttention(Attention):
     ) -> jax.Array:
         qkv = _without_key_bias(self.qkv, self.dim)
         y = _apply_module_last_dim(qkv, x, key=key, inference=inference)
-        if not hasattr(qkv, "base"):
+        inner = qkv.layer if is_resolution_wrapper(qkv) else qkv
+        if not hasattr(inner, "base"):
             return y
         # Taken in inference mode, the constant needs no key and does not
         # depend on dropout.
@@ -84,6 +86,12 @@ class MaskedKeyAttention(Attention):
 
 
 def _without_key_bias(module: eqx.Module, width: int) -> eqx.Module:
+    if is_resolution_wrapper(module):
+        return eqx.tree_at(
+            lambda wrapper: wrapper.layer,
+            module,
+            _without_key_bias(module.layer, width),
+        )
     # Fine-tuning wrappers keep the projection they replace as ``base``, so
     # masking the innermost linear's bias keeps each wrapper's own update.
     if hasattr(module, "base"):

@@ -181,6 +181,7 @@ print(info.weight_files, info.model_signature)
 | `model_signature`                    | `sha256:` digest of the sorted tensor names and shapes (dtypes excluded)      |
 | `meristax_version`                   | The Meristax version that wrote it                                            |
 | `weight_files`, `total_weight_bytes` | The weight files, and the on-disk size of the weight and state files together |
+| `quantization`                       | Optional `config.json["quantization"]` payload (`None` for float checkpoints) |
 
 ## Expected Digests and Configuration
 
@@ -275,6 +276,21 @@ Loading a checkpoint never executes code from it:
 
 What these checks cannot tell you is whether a checkpoint is the one you meant to load. Pass `expected_sha256` from a
 source you trust, or a pinned `revision=`, when it comes from elsewhere.
+
+## Quantized Checkpoints
+
+Models holding unpacked `lignax.QArray` leaves save through the same `save_model` / `load_weights` / `from_pretrained`
+API under `format_version = 1`. `config.json` gains a `"quantization"` object recording the compiled `PlanManifest` and
+its fingerprint (omitted on float checkpoints, which stay byte-identical), while sub-byte (`bits <= 4`) `QArray.values`
+pack into `uint8` lanes and sub-byte `zero_point` tensors widen to `int8`/`uint8` one leaf at a time on the host.
+
+- `inspect_checkpoint`, `load_weights`, and `from_pretrained` validate packed wire headers, trailing padding bits, code
+  bounds, and unpacked `CheckpointLimits` before reading tensor payloads.
+- Passing `dtype=` updates `QArray.compute_dtype` without casting quantized payloads or scales.
+- `save_model` refuses `FakeQuantized` wrappers (call `lignax.convert(model)` first), pre-packed `QArray(packed=True)`,
+  and quantized models holding PEFT wrappers (save adapter deltas with `meristax.finetune.save_delta`).
+
+See the [quantization guide](quantization.md#packed-safetensors-checkpoints) for complete examples.
 
 ## Earlier Archive Formats
 

@@ -216,8 +216,9 @@ for the published configuration in bfloat16 (`G = 72`, `S = 16`, `dim = 256`, ab
   DoRA dropout applies there in training: `BoxRelativeBias.embed_x`/`embed_y`,
   `ConceptDecoder.position_proj`/`box_head`/`presence_head`, `DotProductScoring.prompt_mlp`,
   `SegmentationHead.mask_embed`, `MaskDecoder` and `MultiplexMaskDecoder` `mask_embed`, `iou_head` and `object_head`,
-  and the tracker's `pointer_proj` and `interactive_pointer_proj`. `BoxRelativeBias` casts its offsets to the dtype of
-  the first floating-point parameter of each embedding's first layer, which a PEFT wrapper keeps as its first field.
+  and the tracker's `pointer_proj` and `interactive_pointer_proj`. `BoxRelativeBias` casts its offsets to the logical
+  compute dtype of the first parameter of each embedding's first layer (`_parameter_dtype`, which inspects
+  `QArray`/`FakeQuantized` logical compute dtypes and unwraps `_is_resolution_wrapper` / PEFT wrappers).
   `[../../../core/layers/ffn.py:LinearStack.__call__]`, `[detector.py:_parameter_dtype]`,
   `[detector.py:BoxRelativeBias.__call__]`
 - `Sam3Tracker.commit_point_object` and `commit_point_step` take no key and always run in inference, as helpers for the

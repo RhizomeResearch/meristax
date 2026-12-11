@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import jax.random as jr
 
 from meristax.core._prng import site_key, split_optional_key
+from meristax.core._quantize import has_unwrapped_quantized_nodes
 from meristax.core.ops import softmax
 
 from ._blocks import prefix_token_count
@@ -193,6 +194,11 @@ class AttentionPoolingProbe(eqx.Module):
         mask: jax.Array | None = None,
         **kwargs,
     ) -> jax.Array:
+        if has_unwrapped_quantized_nodes(self):
+            raise TypeError(
+                "AttentionPoolingProbe cannot run directly on a model with unwrapped "
+                "quantized weights; invoke it inside meristax.quantize.call_resolved(...)."
+            )
         key_backbone, key_head = split_optional_key(key, 2, inference=inference)
         if self.n_last_blocks is None:
             features = _call_forward_features(
@@ -267,6 +273,12 @@ def extract_features(
     A supplied ``feature_spec`` controls endpoint traversal and tensor
     post-processing. Without one, the native/heuristic behavior is unchanged.
     """
+
+    if has_unwrapped_quantized_nodes(model):
+        raise TypeError(
+            "extract_features cannot run directly on a model with unwrapped "
+            "quantized weights; invoke it inside meristax.quantize.call_resolved(...)."
+        )
 
     if feature_spec is not None:
         _validate_explicit_pool(pool, feature_spec)

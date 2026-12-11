@@ -23,6 +23,9 @@ to its rights holders and is not covered by Meristax's licenses.*
   TabPFN-3, and T0, downloaded on demand with pinned digests ([pretrained models](docs/pretrained.md)).
 - **Segmentation.** EoMT and PMT mask transformers, query-segmentation losses, and SAM 3.1 concept segmentation,
   interactive prompts, and video tracking ([segmentation](docs/segmentation.md), [SAM 3.1](docs/sam3.md)).
+- **Quantization (QAT, QLoRA, QDoRA, LoftQ).** Declarative `lignax` weight plans, per-layer rematerialized resolution
+  (`meristax.quantize`), QAT learned-scale routing, QLoRA/QDoRA/LoftQ adapters, and host-streamed packed `safetensors`
+  checkpoints ([quantization](docs/quantization.md)).
 - **Fine-tuning on any Equinox model.** Trainability plans, layer-wise learning-rate decay, LoRA, DoRA, adapters,
   prompts and other PEFT methods, heads and probes, regularizers, model merging, and delta checkpoints
   ([fine-tuning](docs/finetuning/index.md)).
@@ -144,7 +147,7 @@ text_encoder = meristax.from_pretrained("RhizomeResearch/tips-vits14-hr", subfol
 | Start here     | [Documentation index](docs/index.md), [Getting started](docs/getting-started.md), [Pretrained models](docs/pretrained.md)                                                                                          |
 | Modalities     | [Vision](docs/vision.md), [Segmentation](docs/segmentation.md), [SAM 3.1](docs/sam3.md), [Language](docs/language.md), [Audio](docs/audio.md), [Tabular](docs/tabular.md), [time-series guide](docs/timeseries.md) |
 | Fine-tuning    | [Overview](docs/finetuning/index.md), [Tutorial](docs/finetuning/tutorial.md), [PEFT methods](docs/finetuning/peft_methods.md), [Optax](docs/finetuning/with_optax.md), [Auxinax](docs/finetuning/with_auxinax.md) |
-| Infrastructure | [Checkpoints](docs/checkpoints.md), [Customization and registries](docs/customization.md), [Mixed precision](docs/precision.md), [ONNX export](docs/export.md)                                                     |
+| Infrastructure | [Checkpoints](docs/checkpoints.md), [Quantization](docs/quantization.md), [Customization and registries](docs/customization.md), [Mixed precision](docs/precision.md), [ONNX export](docs/export.md)               |
 | Upgrading      | [v3 migration guide](docs/migration-v3.md) (Equimo 2.x to Meristax 3.0), [v2 migration guide](docs/migration-v2.md), [stability policy](docs/stability.md), [changelog](CHANGELOG.md)                              |
 
 ## Contributing

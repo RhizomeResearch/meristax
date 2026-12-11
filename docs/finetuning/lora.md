@@ -160,3 +160,28 @@ assert jnp.allclose(loaded(image, inference=True), tuned(image, inference=True),
 ```
 
 See [serialization](serialization.md) for bundle contents, lineage checks, and size limits.
+
+## QLoRA, QDoRA, and LoftQ
+
+To train LoRA or DoRA adapters on top of a frozen 4-bit `lignax.QArray` backbone, quantize the model with
+`meristax.quantize` (`mxq`), apply `apply_lora` / `apply_dora` (or joint SVD initialization via `mxq.apply_loftq`), and
+run forward passes through `mxq.call_resolved`:
+
+```python
+import lignax
+import meristax.quantize as mxq
+
+q_plan = mxq.weight_plan(model, lignax.presets.make_nf4(block_size=16), min_in_features=16)
+q_base = lignax.convert(lignax.prepare(model, q_plan))
+qlora_model = mxft.apply_lora(q_base, mxft.LoRAConfig(rank=4, alpha=8.0), key=jr.PRNGKey(7))
+qlora_plan = mxft.prepare_finetune(
+    qlora_model, trainable=mxft.TrainableSpec(mode="peft", method_name="lora")
+)
+qlora_out = mxq.call_resolved(qlora_model, lambda m: m(image, inference=True))
+assert qlora_out.shape == (10,)
+```
+
+`DoRAConfig(norm_impl="auto")` (the default) switches to factored row norms on `QArray` bases so QDoRA stays memory
+efficient under `mxq.call_resolved(..., checkpoint=True)`. Merging adapters into a frozen `QArray` base raises
+`ValueError`; save quantized adapters as deltas with `mxft.save_delta`. See the [quantization guide](../quantization.md)
+for QAT, QDoRA, LoftQ, and packed quantized checkpoints.

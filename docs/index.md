@@ -41,6 +41,8 @@ pick a method:
 ## Infrastructure
 
 - [Checkpoints](checkpoints.md): saving, inspecting, and loading models with digest verification and resource limits.
+- [Quantization](quantization.md): weight-only QAT (LSQ / LSQ+ / ParetoQ / E2E-QP), QLoRA, QDoRA, LoftQ, and packed
+  quantized checkpoints.
 - [Customization and registries](customization.md): registering custom layers and models, `BlockChunk`, and model
   variants.
 - [Mixed precision](precision.md): `bfloat16` inference and training, EMA, numerically sensitive operations, and cuDNN

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import ClassVar, Literal
 
 import equinox as eqx
 import jax
@@ -11,6 +11,7 @@ import jax.core
 import jax.numpy as jnp
 import jax.random as jr
 
+from meristax.core._quantize import is_quantized_weight, logical_weight_shape
 from meristax.core.layers.norm import (
     DyT,
     LayerNorm2d,
@@ -172,6 +173,7 @@ class ScaleShift(eqx.Module):
 class ScaleShiftWrapper(eqx.Module):
     """Wrap a module output with a trainable scale/shift transform."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: eqx.Module
     scale_shift: ScaleShift
     mergeable: bool = eqx.field(static=True, default=True)
@@ -336,6 +338,11 @@ def _fold_scale_shift(wrapper: ScaleShiftWrapper) -> eqx.Module:
     weight = getattr(base, "weight", None)
     if weight is None:
         raise ValueError(f"Cannot merge scale/shift into a weightless {name}.")
+    if is_quantized_weight(weight):
+        raise ValueError(
+            f"Cannot merge scale/shift into quantized {name}; keep wrappers "
+            "separate or strip them before save_model + save_delta."
+        )
     # A vector-output layer other than a linear has one weight entry per
     # output; a multi-axis norm weight has no single channel axis to scale.
     if axis is None and weight.ndim != 1 and not isinstance(base, eqx.nn.Linear):
@@ -441,11 +448,21 @@ def _infer_output_dim(module: eqx.Module) -> int:
     if isinstance(shape, tuple) and shape and isinstance(shape[0], int):
         return shape[0]
     weight = getattr(module, "weight", None)
-    if weight is not None and eqx.is_array(weight) and weight.ndim > 0:
-        return weight.shape[0]
+    if weight is not None:
+        if is_quantized_weight(weight):
+            weight_shape = logical_weight_shape(weight)
+            if weight_shape:
+                return weight_shape[0]
+        elif eqx.is_array(weight) and weight.ndim > 0:
+            return weight.shape[0]
     scale = getattr(module, "scale", None)
-    if scale is not None and eqx.is_array(scale) and scale.ndim > 0:
-        return scale.shape[0]
+    if scale is not None:
+        if is_quantized_weight(scale):
+            scale_shape = logical_weight_shape(scale)
+            if scale_shape:
+                return scale_shape[0]
+        elif eqx.is_array(scale) and scale.ndim > 0:
+            return scale.shape[0]
     raise ValueError(
         f"Could not infer scale/shift dimension for {type(module).__name__}."
     )

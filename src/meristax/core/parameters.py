@@ -31,6 +31,7 @@ from typing import Any
 import equinox as eqx
 import jax.tree_util as jtu
 
+from ._quantize import evaluate_tagger
 from .tags import Tagger, canonical_tags_for_path, key_path_to_path, resolve_tagger
 
 PyTree = Any
@@ -48,6 +49,8 @@ DEFAULT_NO_DECAY_TAGS: tuple[str, ...] = (
     "embedding.register_token",
     "embedding.distillation_token",
     "embedding.mask_token",
+    "quant.scale",
+    "quant.zero_point",
 )
 """Tags of trainable leaves that weight decay leaves alone by default.
 
@@ -173,7 +176,7 @@ def _leaf_tags(
     # Taggers describe parameters; other leaves, such as callables, have no tags.
     if tagger is None or not eqx.is_inexact_array(leaf):
         return tags
-    return tags.union(tagger(key_path_to_path(key_path), leaf))
+    return tags.union(evaluate_tagger(root, key_path_to_path(key_path), leaf, tagger))
 
 
 def _module_tags(root: PyTree, key_path: tuple[Any, ...]) -> frozenset[str]:
@@ -199,14 +202,28 @@ def _module_tags(root: PyTree, key_path: tuple[Any, ...]) -> frozenset[str]:
     return frozenset(tags)
 
 
+_LIGNAX_ROLE_TAGS: dict[str, frozenset[str]] = {
+    "latent_weight": frozenset({"quant.latent"}),
+    "quant.scale": frozenset({"quant.scale"}),
+    "quant.zero_point": frozenset({"quant.zero_point"}),
+    "quant.frozen": frozenset({"buffer", "quant.frozen"}),
+}
+
+
 def _declared_tags(node: Any, name: str) -> frozenset[str]:
     declaration = _field_declarations(type(node)).get(name)
-    if declaration is None:
-        return frozenset()
-    tags, when = declaration
-    if when is not None and not when(node):
-        return frozenset()
-    return tags
+    if declaration is not None:
+        tags, when = declaration
+        if when is not None and not when(node):
+            return frozenset()
+        return tags
+    if type(node).__module__.startswith("lignax."):
+        import lignax
+
+        role = lignax.leaf_roles(node).get(name)
+        if role is not None:
+            return _LIGNAX_ROLE_TAGS.get(role, frozenset())
+    return frozenset()
 
 
 @functools.cache

@@ -8,6 +8,8 @@ This is the code that every modality shares. The direct files provide:
 - an EMA parameter update;
 - semantic tags for parameter paths, buffer and tag field markers, and the trainability and weight-decay masks built
   from them;
+- lazy quantization inspection, ownership, logical parameter counting, and hashing helpers shared across `core`,
+  `vision`, `finetune`, `serialization`, and `quantize` without importing `lignax` on pure-float paths;
 - a config-registry model factory that can also load pretrained weights;
 - PyTree path naming shared by checkpoints, fine-tuning bundles and selectors, and the binding of `eqx.nn.State` to
   `StateIndex` paths;
@@ -32,13 +34,14 @@ its submodule.
   `[tags.py:_add_attention_tags]`. `conv` goes to leaves with a path part containing `conv`, `conv.depthwise` to parts
   named `dwconv`, `depthwise_conv` or `depthwise`, and `conv.pointwise` to `pointwise_conv`, `pointwise` or parts
   starting with `pwconv`, all in any case (`Conv_0`, `DWConv`, `PWConv1`) `[tags.py:_add_conv_stage_tags]`.
-  `[tags.py:CANONICAL_TAGS]` lists documented tag names; `canonical_tags_for_path` also emits names outside it, such as
-  `block.N`, `backbone`, `bias`, `weight`, and those from `[tags.py:_add_peft_tags]` (`lora`, `adapter`).
-  `[tags.py:Path]` is the `tuple[str | int, ...]` path type and `[tags.py:Tagger]` the `(path, leaf) -> Iterable[str]`
-  type. `[tags.py:infer_block_depth]` returns the innermost index under `blocks` or `block`, `[tags.py:infer_depth]`
-  returns that index or falls back to the index that follows `stages`, `[tags.py:infer_depth_from_tags]` returns the `N`
-  of `block.N` (or `stage.N` with `axis="stage"`) tags and raises `ValueError` when they name several indices or `axis`
-  is neither `"block"` nor `"stage"`, and `[tags.py:key_path_to_path]` converts a JAX key path to the path form.
+  `[tags.py:CANONICAL_TAGS]` lists documented tag names (including `quant.latent`, `quant.frozen`, `quant.scale`, and
+  `quant.zero_point`); `canonical_tags_for_path` also emits names outside it, such as `block.N`, `backbone`, `bias`,
+  `weight`, and those from `[tags.py:_add_peft_tags]` (`lora`, `adapter`). `[tags.py:Path]` is the
+  `tuple[str | int, ...]` path type and `[tags.py:Tagger]` the `(path, leaf) -> Iterable[str]` type.
+  `[tags.py:infer_block_depth]` returns the innermost index under `blocks` or `block`, `[tags.py:infer_depth]` returns
+  that index or falls back to the index that follows `stages`, `[tags.py:infer_depth_from_tags]` returns the `N` of
+  `block.N` (or `stage.N` with `axis="stage"`) tags and raises `ValueError` when they name several indices or `axis` is
+  neither `"block"` nor `"stage"`, and `[tags.py:key_path_to_path]` converts a JAX key path to the path form.
   `[tags.py:resolve_tagger]` returns an explicit tagger, else the tree's own `parameter_tags(path, leaf)` method (how a
   model declares its tagger), else `None`; only the object passed is read, not wrappers or containers of models.
   `meristax.finetune` re-exports `canonical_tags_for_path`, `CANONICAL_TAGS`, `infer_depth`, and
@@ -54,8 +57,20 @@ its submodule.
 - `[parameters.py:weight_decay_mask]`: `weight_decay_mask(tree, *, no_decay_tags=DEFAULT_NO_DECAY_TAGS, tagger=None)`
   returns whether each leaf decays, with *tagger*, else the tree's declared tagger, else `canonical_tags_for_path`. It
   can be passed directly as an optax `mask`. `[parameters.py:DEFAULT_NO_DECAY_TAGS]` lists biases, norms, layer scales,
-  state-space dynamics (`ssm`), arrays with at most one axis (`vector`), position embeddings, and learned class,
-  register, distillation, and mask tokens.
+  state-space dynamics (`ssm`), arrays with at most one axis (`vector`), position embeddings, learned class, register,
+  distillation, and mask tokens, and learned quantization scales/zero-points (`quant.scale`, `quant.zero_point`).
+  `module_tags` also tags leaves inside `QArray` and static/anchor `FakeQuantized` quantizer leaves as
+  `{"buffer", "quant.frozen"}` (excluded from `trainable_mask` and `weight_decay_mask`), `FakeQuantized.weight` as
+  `quant.latent`, and learned `FakeQuantized` quantizer leaves as `quant.scale` / `quant.zero_point` (trainable with
+  zero weight decay).
+- `[_quantize.py]`: shared lazy `lignax` bridge that checks `"lignax" in sys.modules` before importing `lignax`:
+  `REMAT_SAVE_NAME` (the `jax.ad_checkpoint.checkpoint_name` tag preserved across `call_resolved` remat boundaries),
+  `QARRAY_CHILD_FIELDS`, `iter_qarray_children`, `is_qarray`, `is_fake_quantized`, `is_quantized_weight`,
+  `is_resolution_wrapper`, `is_peft_wrapper`, `has_peft_wrappers`, `has_quantized_nodes`,
+  `has_unwrapped_quantized_nodes`, `resolve_unwrapped` (resolves unwrapped quantized leaves via `lignax.resolve` while
+  preserving existing resolution wrappers), `require_unpacked_qarray`, `logical_weight_shape`, `logical_weight_dtype`,
+  `logical_owner_slot`, `evaluate_tagger`, `logical_param_count`, `materialize_weight_deterministic`,
+  `canonical_quantized_bytes`, and `extract_quantization_fingerprint`.
 - `[factory.py:build_model_variant]`:
   `build_model_variant(model_cls, registry, variant, *, pretrained=False, inference_mode=True, key=None, deepcopy_cfg=False, pretrained_identifiers=None, pretrained_label=None, allow_pretrained_overrides=True, dtype=None, device=None, ignore_mismatched_head=False, verify=None, revision=None, limits=None, **overrides)`.
   - It builds `model_cls(**(base_cfg | variant_cfg | overrides), key=key)`, where `registry[variant]` is the pair

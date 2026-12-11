@@ -612,7 +612,7 @@ Defined in `meristax.finetune.peft.adapters`.
 ## `DoRAConfig`
 
 ```python
-class meristax.finetune.DoRAConfig(rank: 'int' = 8, alpha: 'float' = 16.0, scaling: 'ScalingMode' = 'alpha_over_r', dropout: 'float' = 0.0, init: 'str' = 'kaiming_A_zero_B', magnitude_axis: "Literal['logical_output']" = 'logical_output', magnitude_init: "Literal['base_weight_norm']" = 'base_weight_norm', norm_gradient: "Literal['full', 'detached']" = 'full', norm_impl: "Literal['dense', 'factored']" = 'dense', eps: 'float' = 1e-06, train_base: 'bool' = False, mergeable: 'bool' = True, target: 'TargetSpec' = <factory>) -> None
+class meristax.finetune.DoRAConfig(rank: 'int' = 8, alpha: 'float' = 16.0, scaling: 'ScalingMode' = 'alpha_over_r', dropout: 'float' = 0.0, init: 'str' = 'kaiming_A_zero_B', magnitude_axis: "Literal['logical_output']" = 'logical_output', magnitude_init: "Literal['base_weight_norm']" = 'base_weight_norm', norm_gradient: "Literal['full', 'detached']" = 'full', norm_impl: "Literal['auto', 'dense', 'factored']" = 'auto', eps: 'float' = 1e-06, train_base: 'bool' = False, mergeable: 'bool' = True, target: 'TargetSpec' = <factory>) -> None
 ```
 
 Defined in `meristax.finetune.peft.dora`.
@@ -976,7 +976,7 @@ Defined in `meristax.finetune.peft.lora`.
 ## `LoRALinear`
 
 ```python
-class meristax.finetune.LoRALinear(base: 'eqx.Module', *, rank: 'int', alpha: 'float', scaling: 'ScalingMode', dropout: 'float', train_base: 'bool', mergeable: 'bool', key: 'jax.Array', fan_in_fan_out: 'bool' = False, lora_A: 'jax.Array | None' = None, lora_B: 'jax.Array | None' = None, rank_mask: 'jax.Array | None' = None, base_weight_delta: 'jax.Array | None' = None, merged: 'bool' = False, projection_segments: 'tuple[ProjectionSegment, ...]' = (), metadata: 'tuple[tuple[str, str], ...]' = ())
+class meristax.finetune.LoRALinear(base: 'eqx.Module', *, rank: 'int', alpha: 'float', scaling: 'ScalingMode', dropout: 'float', train_base: 'bool', mergeable: 'bool', key: 'jax.Array | None' = None, fan_in_fan_out: 'bool' = False, lora_A: 'jax.Array | None' = None, lora_B: 'jax.Array | None' = None, rank_mask: 'jax.Array | None' = None, base_weight_delta: 'jax.Array | None' = None, merged: 'bool' = False, projection_segments: 'tuple[ProjectionSegment, ...]' = (), metadata: 'tuple[tuple[str, str], ...]' = ())
 ```
 
 Defined in `meristax.finetune.peft.lora`.
@@ -990,7 +990,7 @@ Defined in `meristax.finetune.peft.lora`.
 ## `LoRAMergedLinear`
 
 ```python
-class meristax.finetune.LoRAMergedLinear(base: 'eqx.Module', *, rank: 'int', alpha: 'float', scaling: 'ScalingMode', dropout: 'float', train_base: 'bool', mergeable: 'bool', key: 'jax.Array', fan_in_fan_out: 'bool' = False, lora_A: 'jax.Array | None' = None, lora_B: 'jax.Array | None' = None, rank_mask: 'jax.Array | None' = None, base_weight_delta: 'jax.Array | None' = None, merged: 'bool' = False, projection_segments: 'tuple[ProjectionSegment, ...]' = (), metadata: 'tuple[tuple[str, str], ...]' = ())
+class meristax.finetune.LoRAMergedLinear(base: 'eqx.Module', *, rank: 'int', alpha: 'float', scaling: 'ScalingMode', dropout: 'float', train_base: 'bool', mergeable: 'bool', key: 'jax.Array | None' = None, fan_in_fan_out: 'bool' = False, lora_A: 'jax.Array | None' = None, lora_B: 'jax.Array | None' = None, rank_mask: 'jax.Array | None' = None, base_weight_delta: 'jax.Array | None' = None, merged: 'bool' = False, projection_segments: 'tuple[ProjectionSegment, ...]' = (), metadata: 'tuple[tuple[str, str], ...]' = ())
 ```
 
 Defined in `meristax.finetune.peft.lora`.

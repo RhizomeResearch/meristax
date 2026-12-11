@@ -7,9 +7,15 @@ from typing import ClassVar, Literal
 
 import equinox as eqx
 import jax
+import jax.ad_checkpoint
 import jax.numpy as jnp
 import jax.random as jr
 
+from meristax.core._quantize import (
+    REMAT_SAVE_NAME,
+    is_quantized_weight,
+    materialize_weight_deterministic,
+)
 from meristax.core.ops._norm import l2_norm, sqrt_nonnegative
 
 from .._typing import Path, PyTree
@@ -17,6 +23,7 @@ from ..config import TargetSpec
 from ..paths import path_to_str
 from ..tags import Tagger
 from . import _common
+from ._compat import linear_weight_dtype
 from .base import get_path, iter_wrappers, map_wrappers
 from .lora import ScalingMode, _init_lora, _scaling
 
@@ -33,7 +40,7 @@ class DoRAConfig:
     magnitude_axis: Literal["logical_output"] = "logical_output"
     magnitude_init: Literal["base_weight_norm"] = "base_weight_norm"
     norm_gradient: Literal["full", "detached"] = "full"
-    norm_impl: Literal["dense", "factored"] = "dense"
+    norm_impl: Literal["auto", "dense", "factored"] = "auto"
     eps: float = 1e-6
     train_base: bool = False
     mergeable: bool = True
@@ -47,6 +54,7 @@ class DoRAConfig:
 class DoRALinear(eqx.Module):
     """Weight-decomposed low-rank adaptation for linear modules."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     _reads_base_weight: ClassVar[bool] = True
     base: eqx.nn.Linear
     lora_A: jax.Array
@@ -146,7 +154,10 @@ class DoRALinear(eqx.Module):
         dtype = jnp.result_type(
             x, self.base.weight, self.lora_A, self.lora_B, jnp.float32
         )
-        base = jnp.matmul(self.base.weight, x, preferred_element_type=dtype)
+        base = jax.ad_checkpoint.checkpoint_name(
+            jnp.matmul(self.base.weight, x, preferred_element_type=dtype),
+            REMAT_SAVE_NAME,
+        )
         hidden = jnp.matmul(self.lora_A, low_rank_input, preferred_element_type=dtype)
         delta = (self.lora_B @ hidden) * self.scaling
         scale = self._magnitude_scale()
@@ -164,14 +175,20 @@ class DoRALinear(eqx.Module):
 
     def _direction_norm(self) -> jax.Array:
         """Row norms of the adapted weight in at least FP32."""
-        dtype = jnp.promote_types(self.base.weight.dtype, jnp.float32)
-        weight = self.base.weight.astype(dtype)
-        lora_A = self.lora_A.astype(dtype)
-        lora_B = self.lora_B.astype(dtype)
+        acc_dtype = jnp.promote_types(self.base.weight.dtype, jnp.float32)
         if self.norm_impl == "dense":
+            weight = self.base.weight.astype(acc_dtype)
+            lora_A = self.lora_A.astype(acc_dtype)
+            lora_B = self.lora_B.astype(acc_dtype)
             direction_norm = l2_norm(weight + (lora_B @ lora_A) * self.scaling, axis=1)
         else:
-            direction_norm = _factored_norm(weight, lora_A, lora_B, self.scaling)
+            direction_norm = _factored_norm(
+                self.base.weight,
+                self.lora_A,
+                self.lora_B,
+                self.scaling,
+                acc_dtype=acc_dtype,
+            )
         if self.norm_gradient == "detached":
             direction_norm = jax.lax.stop_gradient(direction_norm)
         return direction_norm
@@ -212,6 +229,14 @@ def apply_dora(
             raise ValueError(
                 f"Unsupported DoRA init {config.init!r}; expected kaiming_A_zero_B."
             )
+        if config.norm_impl == "auto":
+            norm_impl: Literal["dense", "factored"] = (
+                "factored" if is_quantized_weight(module.weight) else "dense"
+            )
+        elif config.norm_impl in {"dense", "factored"}:
+            norm_impl = config.norm_impl
+        else:
+            raise ValueError("DoRA norm_impl must be 'auto', 'dense', or 'factored'.")
         updated = eqx.tree_at(
             lambda tree, p=module_path: get_path(tree, p),
             updated,
@@ -226,7 +251,7 @@ def apply_dora(
                 mergeable=config.mergeable,
                 magnitude_init=config.magnitude_init,
                 norm_gradient=config.norm_gradient,
-                norm_impl=config.norm_impl,
+                norm_impl=norm_impl,
                 key=subkey,
             ),
         )
@@ -242,6 +267,7 @@ def merge_dora(model: PyTree) -> PyTree:
 def _fold_dora(module: DoRALinear) -> eqx.Module:
     if not module.mergeable:
         raise ValueError("This DoRA module is not mergeable.")
+    _common.require_linear_base(module.base, "DoRA")
     return eqx.tree_at(
         lambda linear: linear.weight,
         module.base,
@@ -256,21 +282,43 @@ def iter_dora_modules(model: PyTree) -> tuple[tuple[Path, DoRALinear], ...]:
 
 
 def _factored_norm(
-    weight: jax.Array, lora_A: jax.Array, lora_B: jax.Array, scaling: float
+    weight: jax.Array,
+    lora_A: jax.Array,
+    lora_B: jax.Array,
+    scaling: float,
+    *,
+    acc_dtype: jnp.dtype,
 ) -> jax.Array:
     """Row norms of ``weight + scaling * lora_B @ lora_A`` without forming it."""
 
-    base_sq = jnp.sum(jnp.square(weight), axis=1)
-    base_cross = weight @ lora_A.T
-    gram = lora_A @ lora_A.T
-    cross = 2.0 * scaling * jnp.sum(lora_B * base_cross, axis=1)
-    delta_sq = (scaling**2) * jnp.einsum("or,rs,os->o", lora_B, gram, lora_B)
+    base_sq = jax.ad_checkpoint.checkpoint_name(
+        jnp.einsum("ij,ij->i", weight, weight, preferred_element_type=acc_dtype),
+        REMAT_SAVE_NAME,
+    )
+    base_cross = jax.ad_checkpoint.checkpoint_name(
+        jnp.matmul(
+            weight,
+            lora_A.astype(weight.dtype).T,
+            preferred_element_type=acc_dtype,
+        ),
+        REMAT_SAVE_NAME,
+    )
+    lora_A_acc = lora_A.astype(acc_dtype)
+    lora_B_acc = lora_B.astype(acc_dtype)
+    gram = lora_A_acc @ lora_A_acc.T
+    cross = 2.0 * scaling * jnp.sum(lora_B_acc * base_cross, axis=1)
+    delta_sq = (scaling**2) * jnp.einsum("or,rs,os->o", lora_B_acc, gram, lora_B_acc)
     return sqrt_nonnegative(jnp.maximum(base_sq + cross + delta_sq, 0.0))
 
 
 def _init_magnitude(base: eqx.nn.Linear, magnitude_init: str) -> jax.Array:
     if magnitude_init == "base_weight_norm":
-        return l2_norm(base.weight, axis=1).astype(base.weight.dtype)
+        base_dtype = linear_weight_dtype(base)
+        acc_dtype = jnp.promote_types(base_dtype, jnp.float32)
+        weight = materialize_weight_deterministic(
+            base.weight, out_dtype=base_dtype
+        ).astype(acc_dtype)
+        return l2_norm(weight, axis=1).astype(base_dtype)
     raise ValueError(
         "Unsupported DoRA magnitude_init "
         f"{magnitude_init!r}; expected 'base_weight_norm'."

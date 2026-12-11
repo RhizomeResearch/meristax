@@ -200,3 +200,11 @@ convnet_grads = eqx.filter_jit(eqx.filter_grad(convnet_loss))(convnet, images[0]
 ```
 
 Checkpointing does not change results, only the memory and compute trade-off of the backward pass.
+
+## Weight Quantization (QAT, QLoRA, QDoRA)
+
+For 2-bit to 8-bit weight quantization alongside `bfloat16` compute, pair `lignax` with `meristax.quantize` (`mxq`):
+`mxq.weight_plan` builds a quantization plan respecting Meristax's semantic tags,
+`mxq.call_resolved(..., checkpoint=True)` rematerializes per-layer weight dequantization during the backward pass, and
+`load_weights(..., dtype=jnp.bfloat16)` updates `QArray.compute_dtype` while keeping quantized payloads and float32 /
+`float8_e8m0fnu` scales intact. See the [quantization guide](quantization.md).

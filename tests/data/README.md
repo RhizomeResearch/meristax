@@ -133,3 +133,45 @@ within 1e-3 of its threshold, except in the `video-exemplar` run, which does not
 also fails when the clip does not trigger an addition, an unmatched removal, a reconditioning and a confirmation;
 suppression is covered by the tiny occlusion fixture. To run the checks on a GPU, set
 `JAX_DEFAULT_MATMUL_PRECISION=highest` as for the image fixture.
+
+## LoftQ (`loftq_peft_reference.json`)
+
+`loftq_peft_reference.json` is an upstream parity baseline for `meristax.quantize.apply_loftq`, generated on CPU from
+Hugging Face `peft==0.19.0`'s `loftq_init` using PEFT's native CPU `NFQuantizer` (which matches the NF4 codebook in
+`lignax.formats.get("nf4")`; `peft>=0.20` removed CPU `NFQuantizer`).
+
+Schema:
+
+- `metadata`: generator metadata (`peft_version`, `torch_version`, `seed`, `format`, `block_size`, `rank`, `shape`).
+- `cases`: mapping `"1"` (`num_iters=1`) and `"5"` (`num_iters=5`), each recording `num_iters`, `weight` (initial
+  float32 `[32, 64]` weight matrix sampled with `numpy.random.default_rng(0)`), `q_dequant`, `lora_A`, `lora_B`, and
+  `reconstruction_mse` (`mean((weight - (q_dequant + lora_B @ lora_A)) ** 2)`).
+
+Regenerate into a staging path with an isolated CPU environment holding `peft==0.19.0` and `torch`:
+
+```bash
+uv run --with "peft==0.19.0" --with torch python -c '
+import json, numpy as np, torch, peft
+import peft.utils.loftq_utils as lu
+lu.is_bnb_4bit_available = lambda: False
+w_np = np.random.default_rng(0).standard_normal((32, 64)).astype(np.float32)
+cases = {}
+for iters in (1, 5):
+    q, b, a = lu.loftq_init(torch.from_numpy(w_np.copy()), num_bits=4, reduced_rank=4, num_iter=iters)
+    q_np, a_np, b_np = q.float().numpy(), a.float().numpy(), b.float().numpy()
+    recon = q_np + b_np @ a_np
+    cases[str(iters)] = {
+        "num_iters": iters, "weight": w_np.tolist(), "q_dequant": q_np.tolist(),
+        "lora_A": a_np.tolist(), "lora_B": b_np.tolist(),
+        "reconstruction_mse": float(np.mean((w_np - recon) ** 2)),
+    }
+out = {
+    "metadata": {
+        "peft_version": peft.__version__, "torch_version": torch.__version__,
+        "seed": 0, "format": "nf4", "block_size": 64, "rank": 4, "shape": [32, 64],
+    },
+    "cases": cases,
+}
+open("/tmp/loftq_peft_reference.json", "w").write(json.dumps(out, sort_keys=True, separators=(",", ":")) + "\n")
+'
+```

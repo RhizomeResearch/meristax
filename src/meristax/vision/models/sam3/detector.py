@@ -12,6 +12,7 @@ from einops import rearrange
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
 from meristax.core._prng import fold_in_for_mode, site_key, split_optional_key
+from meristax.core._quantize import is_quantized_weight, logical_weight_dtype
 from meristax.core.layers._apply import _apply_linear
 from meristax.core.layers.attention import CrossAttention
 from meristax.core.layers.ffn import LinearStack, Mlp
@@ -528,7 +529,13 @@ def _parameter_dtype(module: eqx.Module) -> jnp.dtype:
     For a linear layer that is its weight, also once a fine-tuning wrapper,
     which has no ``weight`` of its own, holds the layer as its first field.
     """
-    return jax.tree.leaves(eqx.filter(module, eqx.is_inexact_array))[0].dtype
+    leaves = jax.tree_util.tree_leaves(module, is_leaf=is_quantized_weight)
+    matching = [
+        leaf
+        for leaf in leaves
+        if is_quantized_weight(leaf) or eqx.is_inexact_array(leaf)
+    ]
+    return logical_weight_dtype(matching[0])
 
 
 class BoxRelativeBias(eqx.Module):

@@ -6,7 +6,7 @@ import inspect
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import ClassVar, Literal
 
 import equinox as eqx
 import jax
@@ -18,6 +18,11 @@ from meristax.core._prng import (
     site_key,
     split_optional_key,
 )
+from meristax.core._quantize import (
+    has_peft_wrappers,
+    logical_weight_shape,
+    materialize_weight_deterministic,
+)
 from meristax.core.intermediates import intermediate_indices
 from meristax.core.layers._apply import _apply_linear
 from meristax.core.layers.generic import BlockChunk
@@ -26,7 +31,6 @@ from meristax.core.layers.rotary import RotaryFactors, insert_rotary_identity
 from .._blocks import prefix_token_count
 from .._typing import PyTree
 from . import _common
-from .base import iter_wrappers
 
 
 @dataclass(frozen=True)
@@ -137,6 +141,7 @@ class PTuningV2Config(PromptConfig):
 class PromptedModel(eqx.Module):
     """Model wrapper that inserts trainable prompt tokens into feature sequences."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: PyTree
     prompts: tuple[jax.Array, ...]
     config: PromptConfig = eqx.field(static=True)
@@ -370,7 +375,7 @@ def _infer_dim(model: PyTree) -> int:
     if hasattr(model, "pos_embed"):
         return int(model.pos_embed.shape[-1])
     if hasattr(model, "token_embed") and hasattr(model.token_embed, "weight"):
-        return int(model.token_embed.weight.shape[-1])
+        return int(logical_weight_shape(model.token_embed.weight)[-1])
     raise ValueError(
         "Could not infer prompt dimension; pass a model with dim metadata."
     )
@@ -441,6 +446,7 @@ def _prompt_from_embedding(model: PyTree, num_tokens: int) -> jax.Array | None:
     weight = getattr(token_embed, "weight", None)
     if weight is None:
         return None
+    weight = materialize_weight_deterministic(weight)
     indices = jnp.arange(num_tokens) % weight.shape[0]
     return weight[indices]
 
@@ -798,12 +804,7 @@ def _base_inference(
 
 
 def _holds_peft_wrappers(base: PyTree) -> bool:
-    # ``merge`` imports this module, so its wrapper registry is read lazily.
-    from .merge import _UNMERGEABLE_PEFT_WRAPPERS, MERGEABLE_PEFT_WRAPPERS
-
-    return bool(
-        iter_wrappers(base, (*MERGEABLE_PEFT_WRAPPERS, *_UNMERGEABLE_PEFT_WRAPPERS))
-    )
+    return has_peft_wrappers(base)
 
 
 def _validate_prompt_config(config: PromptConfig) -> None:

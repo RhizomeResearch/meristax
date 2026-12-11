@@ -418,13 +418,15 @@ def parse_document(
     format: str,
     version: int,
     fields: Collection[str],
+    optional_fields: Collection[str] = (),
     artifact: str,
     label: str,
 ) -> dict[str, Any]:
     """Parse the JSON document of a Meristax *artifact*, such as a ``config.json``.
 
-    It must hold exactly ``format``, ``format_version`` and *fields*, with
-    the given *format* and *version*.
+    It must hold ``format``, ``format_version``, every field in *fields*, and
+    at most the additional fields in *optional_fields*, with the given *format*
+    and *version*.
 
     Raises:
         ValueError: If the document is not such an object; a newer
@@ -444,13 +446,22 @@ def parse_document(
             f"{label} uses format_version {found!r}; Meristax {__version__} reads "
             f"version {version}. Upgrade Meristax."
         )
-    return require_fields(document, {"format", "format_version", *fields}, label=label)
+    return require_fields(
+        document,
+        {"format", "format_version", *fields},
+        optional_fields=optional_fields,
+        label=label,
+    )
 
 
 def require_fields(
-    payload: object, fields: Collection[str], *, label: str
+    payload: object,
+    fields: Collection[str],
+    *,
+    optional_fields: Collection[str] = (),
+    label: str,
 ) -> dict[str, Any]:
-    """Return *payload* if it is a JSON object holding exactly *fields*.
+    """Return *payload* if it is a JSON object holding *fields* and at most *optional_fields*.
 
     Raises:
         ValueError: Naming the missing and unknown fields otherwise.
@@ -459,7 +470,7 @@ def require_fields(
     if not isinstance(payload, dict):
         raise ValueError(f"{label} must be a JSON object.")
     missing = sorted(set(fields) - payload.keys())
-    unknown = sorted(payload.keys() - set(fields))
+    unknown = sorted(payload.keys() - (set(fields) | set(optional_fields)))
     if missing or unknown:
         raise ValueError(
             f"{label} is missing {missing or 'nothing'} and has unknown fields "

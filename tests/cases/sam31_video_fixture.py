@@ -72,7 +72,7 @@ def load_fixture(path: Path) -> dict[str, np.ndarray]:
     """Read the arrays of a fixture file, string entries as 0-d string arrays."""
     label = f"Fixture {path}"
     header = read_safetensors_header(path, DEFAULT_CHECKPOINT_LIMITS, label=label)
-    arrays = read_tensors(path, header, lambda array: array, label=label)
+    arrays = read_tensors(path, header, lambda _name, array: array, label=label)
     return arrays | {name: np.asarray(text) for name, text in header.metadata.items()}
 
 

@@ -9,6 +9,8 @@ from typing import Any
 import equinox as eqx
 import jax.tree_util as jtu
 
+from meristax.core._quantize import logical_owner_slot
+
 from ._typing import Path, PyTree
 from .config import ParamInfo, TargetSpec
 from .paths import (
@@ -48,6 +50,7 @@ def _select_target(
     """Resolve a ``TargetSpec`` against the already tagged leaves of *model*."""
 
     by_path = {info.path: info for info in infos}
+    pattern_paths = {info.path: _pattern_paths_for_info(model, info) for info in infos}
     selected_paths: set[Path] = set()
 
     allow_empty = allow_empty or target.allow_empty
@@ -75,7 +78,10 @@ def _select_target(
         selected_paths.update(
             info.path
             for info in infos
-            if _matches_any_pattern(info.path, target.include)
+            if any(
+                _matches_any_pattern(candidate, target.include)
+                for candidate in pattern_paths[info.path]
+            )
         )
 
     if target.predicate is not None:
@@ -90,7 +96,10 @@ def _select_target(
         path
         for path in selected_paths
         if _depth_matches(by_path[path], target)
-        and not _matches_any_pattern(path, target.exclude)
+        and not any(
+            _matches_any_pattern(candidate, target.exclude)
+            for candidate in pattern_paths[path]
+        )
     }
 
     resolved = tuple(info for info in infos if info.path in selected_paths)
@@ -174,6 +183,17 @@ def _resolve_predicate_paths(
         )
 
     return selected
+
+
+def _pattern_paths_for_info(model: PyTree, info: ParamInfo) -> tuple[Path, ...]:
+    owner_slot = logical_owner_slot(model, info.path, fields=None)
+    if owner_slot is None:
+        return (info.path,)
+    owner_path, field_name = owner_slot
+    logical_path = (*owner_path, field_name)
+    if "quant.frozen" in info.tags:
+        return (logical_path,)
+    return (info.path, logical_path)
 
 
 def _matches_any_pattern(path: Path, patterns: Iterable[str]) -> bool:

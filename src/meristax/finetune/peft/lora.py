@@ -5,13 +5,14 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
-from typing import Any, Literal, Protocol, cast
+from typing import Any, ClassVar, Literal, Protocol, cast
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 
+from meristax.core._quantize import is_quantized_weight
 from meristax.core.parameters import buffer
 
 from .._typing import Path, PyTree
@@ -40,6 +41,15 @@ from ._compat import (
 )
 from ._compat import (
     linear_weight as _linear_weight,
+)
+from ._compat import (
+    linear_weight_dtype as _linear_weight_dtype,
+)
+from ._compat import (
+    linear_weight_shape as _linear_weight_shape,
+)
+from ._compat import (
+    require_dense_linear_weight as _require_dense_linear_weight,
 )
 from .base import (
     get_path,
@@ -203,6 +213,7 @@ class FourierFTConfig:
 class LoRALinear(eqx.Module):
     """LoRA wrapper for linear-like modules."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: _LinearLike
     lora_A: jax.Array
     lora_B: jax.Array
@@ -229,7 +240,7 @@ class LoRALinear(eqx.Module):
         dropout: float,
         train_base: bool,
         mergeable: bool,
-        key: jax.Array,
+        key: jax.Array | None = None,
         fan_in_fan_out: bool = False,
         lora_A: jax.Array | None = None,
         lora_B: jax.Array | None = None,
@@ -241,7 +252,7 @@ class LoRALinear(eqx.Module):
     ):
         if rank < 1:
             raise ValueError("LoRA rank must be >= 1.")
-        _linear_weight(base)
+        _linear_weight_shape(base)
         self.base = cast(_LinearLike, base)
         self.rank = rank
         self.alpha = alpha
@@ -255,6 +266,10 @@ class LoRALinear(eqx.Module):
         self.metadata = metadata
 
         if lora_A is None or lora_B is None:
+            if key is None:
+                raise ValueError(
+                    "LoRALinear requires key when lora_A or lora_B is not provided."
+                )
             lora_A, lora_B = _init_lora(
                 base,
                 rank,
@@ -335,6 +350,7 @@ class LoRAMergedLinear(LoRALinear):
 class LoRAFALinear(eqx.Module):
     """LoRA-FA wrapper with frozen A and trainable B."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: _LinearLike
     frozen_A: jax.Array = buffer()
     lora_fa_B: jax.Array
@@ -374,8 +390,8 @@ class LoRAFALinear(eqx.Module):
             raise ValueError(
                 "LoRAFAConfig.gradient_mode must be 'frozen_A' or 'corrected_v3'."
             )
-        weight = _linear_weight(base)
-        out_features, in_features = weight.shape
+        out_features, in_features = _linear_weight_shape(base)
+        weight_dtype = _linear_weight_dtype(base)
         self.base = cast(_LinearLike, base)
         self.rank = rank
         self.alpha = alpha
@@ -387,12 +403,12 @@ class LoRAFALinear(eqx.Module):
         self.mergeable = mergeable
         self.merged = merged
         self.frozen_A = (
-            _init_lora_fa_A(rank, in_features, key, weight.dtype, A_init)
+            _init_lora_fa_A(rank, in_features, key, weight_dtype, A_init)
             if frozen_A is None
             else frozen_A
         )
         self.lora_fa_B = (
-            jnp.zeros((out_features, rank), dtype=weight.dtype)
+            jnp.zeros((out_features, rank), dtype=weight_dtype)
             if lora_fa_B is None
             else lora_fa_B
         )
@@ -478,6 +494,7 @@ class LoRAFALinear(eqx.Module):
 class RandLoRALinear(eqx.Module):
     """RandLoRA wrapper with frozen random bases and trainable composition scales."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: _LinearLike
     random_A: jax.Array = buffer()
     random_B: jax.Array = buffer()
@@ -519,8 +536,8 @@ class RandLoRALinear(eqx.Module):
             raise ValueError("RandLoRA basis_count must be >= 1.")
         if init_scale <= 0.0:
             raise ValueError("RandLoRA init_scale must be positive.")
-        weight = _linear_weight(base)
-        out_features, in_features = weight.shape
+        out_features, in_features = _linear_weight_shape(base)
+        weight_dtype = _linear_weight_dtype(base)
         if seed is not None:
             key = jr.PRNGKey(seed)
         key_a, key_b = jr.split(key, 2)
@@ -539,7 +556,7 @@ class RandLoRALinear(eqx.Module):
             jr.normal(
                 key_a,
                 (basis_count, rank, in_features),
-                dtype=weight.dtype,
+                dtype=weight_dtype,
             )
             * (init_scale / jnp.sqrt(in_features))
             if random_A is None
@@ -549,14 +566,14 @@ class RandLoRALinear(eqx.Module):
             jr.normal(
                 key_b,
                 (basis_count, out_features, rank),
-                dtype=weight.dtype,
+                dtype=weight_dtype,
             )
             * (init_scale / jnp.sqrt(rank))
             if random_B is None
             else random_B
         )
         self.basis_scales = (
-            jnp.zeros((basis_count,), dtype=weight.dtype)
+            jnp.zeros((basis_count,), dtype=weight_dtype)
             if basis_scales is None
             else basis_scales
         )
@@ -614,6 +631,7 @@ class RandLoRALinear(eqx.Module):
 class FourierFTLinear(eqx.Module):
     """Sparse spectral delta wrapper for linear-like modules."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: _LinearLike
     frequency_indices: jax.Array
     coefficients_real: jax.Array
@@ -649,11 +667,11 @@ class FourierFTLinear(eqx.Module):
         coefficients_imag: jax.Array | None = None,
         merged: bool = False,
     ):
-        weight = _linear_weight(base)
+        weight_shape = _linear_weight_shape(base)
         dtype = _coefficient_dtype(coefficient_dtype)
         self.base = cast(_LinearLike, base)
         self.frequency_indices = frequency_indices.astype(jnp.int32)
-        self.weight_shape = (weight.shape[0], weight.shape[1])
+        self.weight_shape = weight_shape
         self.scale = scale
         self.reconstruction = reconstruction
         self.frequency_selection = frequency_selection
@@ -731,6 +749,7 @@ class FourierFTLinear(eqx.Module):
 class AdaLoRAModule(eqx.Module):
     """AdaLoRA SVD-triplet wrapper with JIT-stable maximum rank."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: _LinearLike
     P: jax.Array
     singular: jax.Array
@@ -760,21 +779,21 @@ class AdaLoRAModule(eqx.Module):
     ):
         if rank < 1:
             raise ValueError("AdaLoRA rank must be >= 1.")
-        weight = _linear_weight(base)
-        out_features, in_features = weight.shape
+        out_features, in_features = _linear_weight_shape(base)
+        weight_dtype = _linear_weight_dtype(base)
         key_p, key_q = jr.split(key, 2)
-        scale = jnp.asarray(1e-3, dtype=weight.dtype)
+        scale = jnp.asarray(1e-3, dtype=weight_dtype)
         self.base = cast(_LinearLike, base)
         self.P = (
-            jr.normal(key_p, (out_features, rank), dtype=weight.dtype) * scale
+            jr.normal(key_p, (out_features, rank), dtype=weight_dtype) * scale
             if P is None
             else P
         )
         self.singular = (
-            jnp.zeros((rank,), dtype=weight.dtype) if singular is None else singular
+            jnp.zeros((rank,), dtype=weight_dtype) if singular is None else singular
         )
         self.Q = (
-            jr.normal(key_q, (rank, in_features), dtype=weight.dtype) * scale
+            jr.normal(key_q, (rank, in_features), dtype=weight_dtype) * scale
             if Q is None
             else Q
         )
@@ -841,6 +860,42 @@ _LORA_FAMILY_TAGS: dict[type, str] = {
 _LORA_FAMILY_WRAPPERS: tuple[type, ...] = tuple(_LORA_FAMILY_TAGS)
 
 
+def _build_lora_wrapper(
+    base: eqx.Module,
+    config: LoRAConfig,
+    *,
+    lora_A: jax.Array | None = None,
+    lora_B: jax.Array | None = None,
+    key: jax.Array | None = None,
+    merged_qkv: bool = False,
+    projection_segments: tuple[ProjectionSegment, ...] = (),
+    rank: int | None = None,
+    rank_mask: jax.Array | None = None,
+    base_weight_delta: jax.Array | None = None,
+    metadata: tuple[tuple[str, str], ...] = (),
+) -> LoRALinear:
+    """Construct a LoRA or fused-QKV LoRA wrapper from *base* and *config*."""
+
+    wrapper_type = LoRAMergedLinear if merged_qkv else LoRALinear
+    return wrapper_type(
+        base,
+        rank=config.rank if rank is None else rank,
+        alpha=config.alpha,
+        scaling=config.scaling,
+        dropout=config.dropout,
+        train_base=config.train_base,
+        mergeable=config.mergeable,
+        fan_in_fan_out=config.fan_in_fan_out,
+        key=key,
+        lora_A=lora_A,
+        lora_B=lora_B,
+        rank_mask=rank_mask,
+        base_weight_delta=base_weight_delta,
+        projection_segments=projection_segments,
+        metadata=metadata,
+    )
+
+
 def apply_lora(
     model: PyTree,
     config: LoRAConfig | None = None,
@@ -864,9 +919,9 @@ def apply_lora(
                 f"LoRA target {path_to_str(module_path)!r} is "
                 f"{type(module).__name__}, expected a linear-like module."
             )
-        linear_module = cast(_LinearLike, module)
+        weight_shape = _linear_weight_shape(module)
+        weight_dtype = _linear_weight_dtype(module)
         fused = targets.is_fused_qkv(module_path)
-        wrapper_type = LoRAMergedLinear if fused else LoRALinear
         lora_A = lora_B = None
         base_weight_delta = None
         metadata: tuple[tuple[str, str], ...] = ()
@@ -881,26 +936,22 @@ def apply_lora(
             raise ValueError(
                 f"Unsupported LoRA init {config.init!r}; expected kaiming_A_zero_B or pissa."
             )
-        rank_mask = _rank_mask(config, linear_module.weight.dtype)
-        lora_module = wrapper_type(
+        rank_mask = _rank_mask(config, weight_dtype)
+        lora_module = _build_lora_wrapper(
             module,
-            rank=rank,
-            alpha=config.alpha,
-            scaling=config.scaling,
-            dropout=config.dropout,
-            train_base=config.train_base,
-            mergeable=config.mergeable,
-            fan_in_fan_out=config.fan_in_fan_out,
-            key=subkey,
+            config,
             lora_A=lora_A,
             lora_B=lora_B,
-            rank_mask=rank_mask,
-            base_weight_delta=base_weight_delta,
+            key=subkey,
+            merged_qkv=fused,
             projection_segments=_projection_segments_for_target(
-                linear_module.weight.shape[1 if config.fan_in_fan_out else 0],
+                weight_shape[1 if config.fan_in_fan_out else 0],
                 config.target,
                 fused=fused,
             ),
+            rank=rank,
+            rank_mask=rank_mask,
+            base_weight_delta=base_weight_delta,
             metadata=metadata,
         )
         updated = eqx.tree_at(
@@ -1042,7 +1093,7 @@ def apply_randlora(
                 key=subkey,
                 seed=config.seed,
                 projection_segments=_projection_segments_for_target(
-                    _linear_weight(module).shape[0],
+                    _linear_weight_shape(module)[0],
                     config.target,
                     fused=targets.is_fused_qkv(module_path),
                 ),
@@ -1102,16 +1153,16 @@ def apply_eva_lora(
         if rank < 1:
             continue
         path_name = path_to_str(module_path)
+        weight_shape = _linear_weight_shape(module)
+        weight_dtype = _linear_weight_dtype(module)
         lora_A = _eva_lora_A(
             activation_statistics[path_name],
             rank,
-            dtype=_linear_weight(module).dtype,
+            dtype=weight_dtype,
             center=config.activation_centering,
             fallback_key=subkey,
         )
-        lora_B = jnp.zeros(
-            (_linear_weight(module).shape[0], rank), dtype=_linear_weight(module).dtype
-        )
+        lora_B = jnp.zeros((weight_shape[0], rank), dtype=weight_dtype)
         updated = eqx.tree_at(
             lambda tree, path=module_path: get_path(tree, path),
             updated,
@@ -1158,9 +1209,9 @@ def apply_fourierft(
                 f"FourierFT target {path_to_str(module_path)!r} is "
                 f"{type(module).__name__}, expected a linear-like module."
             )
-        weight = _linear_weight(module)
+        out_features, in_features = _linear_weight_shape(module)
         indices = _fourier_frequency_indices(
-            weight.size,
+            out_features * in_features,
             config.num_coefficients,
             config.frequency_selection,
             explicit=config.frequency_indices,
@@ -1289,7 +1340,7 @@ def extract_lora_delta(
                     module.projection_segments
                 ),
                 "merged": module.merged,
-                "base_weight_shape": tuple(_linear_weight(module.base).shape),
+                "base_weight_shape": _linear_weight_shape(module.base),
                 "base_bias_shape": None
                 if base_bias is None
                 else tuple(base_bias.shape),
@@ -1318,7 +1369,7 @@ def extract_lora_delta(
                 ),
                 "merged": module.merged,
                 "seed": module.seed,
-                "base_weight_shape": tuple(_linear_weight(module.base).shape),
+                "base_weight_shape": _linear_weight_shape(module.base),
                 "base_bias_shape": None
                 if base_bias is None
                 else tuple(base_bias.shape),
@@ -1343,7 +1394,7 @@ def extract_lora_delta(
                 "train_base": module.train_base,
                 "mergeable": module.mergeable,
                 "merged": module.merged,
-                "base_weight_shape": tuple(_linear_weight(module.base).shape),
+                "base_weight_shape": _linear_weight_shape(module.base),
                 "base_bias_shape": None
                 if base_bias is None
                 else tuple(base_bias.shape),
@@ -1370,7 +1421,7 @@ def extract_lora_delta(
                 "train_base": module.train_base,
                 "mergeable": module.mergeable,
                 "merged": module.merged,
-                "base_weight_shape": tuple(_linear_weight(module.base).shape),
+                "base_weight_shape": _linear_weight_shape(module.base),
                 "base_bias_shape": None
                 if base_bias is None
                 else tuple(base_bias.shape),
@@ -1396,7 +1447,7 @@ def extract_lora_delta(
                 "train_base": module.train_base,
                 "mergeable": module.mergeable,
                 "merged": module.merged,
-                "base_weight_shape": tuple(_linear_weight(module.base).shape),
+                "base_weight_shape": _linear_weight_shape(module.base),
                 "base_bias_shape": None
                 if base_bias is None
                 else tuple(base_bias.shape),
@@ -1473,10 +1524,10 @@ def load_lora_delta(base_model: PyTree, bundle: FineTuneBundle) -> PyTree:
                 f"LoRA delta expects linear-like module at {entry['path']}, "
                 f"got {type(module).__name__}."
             )
-        if tuple(_linear_weight(module).shape) != tuple(entry["base_weight_shape"]):
+        if _linear_weight_shape(module) != tuple(entry["base_weight_shape"]):
             raise FineTuneBundleError(
                 f"LoRA delta expects path {entry['path']} with weight shape "
-                f"{entry['base_weight_shape']}, got {tuple(_linear_weight(module).shape)}."
+                f"{entry['base_weight_shape']}, got {_linear_weight_shape(module)}."
             )
         expected_bias_shape = entry["base_bias_shape"]
         bias = _linear_bias(module)
@@ -1559,6 +1610,12 @@ def load_lora_delta(base_model: PyTree, bundle: FineTuneBundle) -> PyTree:
         else:
             base_weight_delta = entry["base_weight_delta"]
             if base_weight_delta is not None:
+                if is_quantized_weight(getattr(module, "weight", None)):
+                    raise FineTuneBundleError(
+                        f"LoRA delta at {entry['path']} carries a PiSSA "
+                        "base_weight_delta, which cannot be applied to a quantized "
+                        "base weight; use a LoftQ bundle instead."
+                    )
                 module = eqx.tree_at(
                     lambda linear: linear.weight,
                     module,
@@ -1824,11 +1881,12 @@ def _init_lora(
     fan_in_fan_out: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     key_a, _ = jr.split(key, 2)
-    weight = _linear_weight(base)
+    weight_shape = _linear_weight_shape(base)
+    weight_dtype = _linear_weight_dtype(base)
     in_features, out_features = (
-        (weight.shape[0], weight.shape[1])
+        (weight_shape[0], weight_shape[1])
         if fan_in_fan_out
-        else (weight.shape[1], weight.shape[0])
+        else (weight_shape[1], weight_shape[0])
     )
     bound = jnp.sqrt(6.0 / in_features)
     lora_A = jr.uniform(
@@ -1836,9 +1894,9 @@ def _init_lora(
         (rank, in_features),
         minval=-bound,
         maxval=bound,
-        dtype=weight.dtype,
+        dtype=weight_dtype,
     )
-    lora_B = jnp.zeros((out_features, rank), dtype=weight.dtype)
+    lora_B = jnp.zeros((out_features, rank), dtype=weight_dtype)
     return lora_A, lora_B
 
 
@@ -1868,6 +1926,13 @@ def _pissa_prepare(
         raise ValueError(
             "PiSSAConfig.residual_handling must be 'freeze_residual' or 'none'."
         )
+    _require_dense_linear_weight(
+        getattr(base, "weight", None),
+        context=(
+            "PiSSA initialization is not supported on quantized weights; use "
+            "meristax.quantize.apply_loftq instead"
+        ),
+    )
     try:
         lora_A, lora_B = _pissa_init(
             base,

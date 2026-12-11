@@ -2,7 +2,7 @@
 
 # `meristax.finetune` API reference
 
-This reference covers all 276 names exported by `meristax.finetune.__all__`. Signatures and defaults are generated from
+This reference covers all 277 names exported by `meristax.finetune.__all__`. Signatures and defaults are generated from
 the installed source objects. See the [fine-tuning overview](../index.md) for task-oriented guides.
 
 ## [Configs and plans](configs-plans.md)
@@ -11,7 +11,7 @@ Configuration records, plan metadata, and the core public typing aliases. (29 sy
 
 ## [Selectors, paths, labels, and tags](selectors-tags.md)
 
-Utilities for locating, describing, labeling, and filtering PyTree leaves. (18 symbols)
+Utilities for locating, describing, labeling, and filtering PyTree leaves. (19 symbols)
 
 ## [Heads, pooling, and feature extraction](heads-pooling.md)
 

@@ -15,10 +15,11 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
 ### Planning, selection, and inspection
 
 - Config and schema types: `TargetSpec`, `TrainableSpec` (modes `frozen`, `head`, `head_plus_norm`, `norm`, `bias`,
-  `scale_shift`, `partial`, `surgical`, `full`, `peft`), `StatePolicy`, `WeightLayout`, `ProjectionSegment`,
-  `ParamIdentity`, `FeatureSpec`, `CalibrationArtifact`, `AuxLossSpec`, `ModelLineage`, `LLRDConfig` (presets `uniform`,
-  `vit_base`, `vit_large_or_huge`, `audio_transformer`), `ParamInfo`, `GroupSpec`, `ParameterReport`, `TrainableReport`
-  (`to_dict()` returns its JSON-compatible form), `FineTunePlan` (`combine()`), `FineTuneBundle`, `FineTuneBundleError`
+  `scale_shift`, `partial`, `surgical`, `full`, `peft`, plus `train_quant_scales: bool = False`), `StatePolicy`,
+  `WeightLayout`, `ProjectionSegment`, `ParamIdentity`, `FeatureSpec`, `CalibrationArtifact`, `AuxLossSpec`,
+  `ModelLineage` (with `quantization_fingerprint: str | None = None`), `LLRDConfig` (presets `uniform`, `vit_base`,
+  `vit_large_or_huge`, `audio_transformer`), `ParamInfo`, `GroupSpec`, `ParameterReport`, `TrainableReport` (`to_dict()`
+  returns its JSON-compatible form), `FineTunePlan` (`combine()`), `FineTuneBundle`, `FineTuneBundleError`
   [config.py:TargetSpec] [config.py:TrainableSpec] [config.py:FeatureSpec] [config.py:LLRDConfig]
   [config.py:TrainableReport] [config.py:FineTunePlan] [config.py:FineTuneBundle]
 - Typing aliases `Path` (from `meristax.core.tags`), `PyTree`, `FilterSpec`, `LeafPredicate` [../core/tags.py:Path]
@@ -39,9 +40,10 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   [../core/tags.py:resolve_tagger] [tags.py:make_param_info]
 - Selection: `resolve_target(model, target, *, allow_empty=False, tagger=None)`, `resolve_target_paths`, `is_linear`
   [selectors.py:resolve_target]
-- Masks and labels: `make_trainable_filter`, `resolve_trainable_paths`, `make_param_labels`,
-  `make_labeled_param_info_tree` [masks.py:make_trainable_filter] [masks.py:resolve_trainable_paths]
-  [labels.py:make_param_labels] [labels.py:make_labeled_param_info_tree]
+- Masks and labels: `make_trainable_filter`, `resolve_trainable_paths`, `quant_scales_trainable_spec`,
+  `make_param_labels`, `make_labeled_param_info_tree` [masks.py:make_trainable_filter]
+  [masks.py:resolve_trainable_paths] [masks.py:quant_scales_trainable_spec] [labels.py:make_param_labels]
+  [labels.py:make_labeled_param_info_tree]
 - Surgery: `prepare_finetune(model, *, trainable, labels=None, model_state=None, ...) -> FineTunePlan`, `replace_head`,
   `transfer_head`, `set_stochastic_depth_rate`, `disable_stochastic_depth`, `set_dropout_rate`, `disable_dropout`,
   `extract_subtree` [surgery.py:prepare_finetune] [surgery.py:replace_head]
@@ -170,15 +172,20 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   [surgery.py:\_run_fully_trained_prompt_bases_in_call_mode]
 - `prepare_finetune` uses the resolved trainable paths for the partition, optimizer labels and parameter report
   [surgery.py:prepare_finetune].
-- Trainable paths are resolved from the mode, then `train_head`/`train_norm`/`train_bias`, then wrapper bases with
-  `train_base=True` in `peft` mode, minus `freeze` targets and leaves tagged `peft.metadata` or `buffer` (fields
-  declared with `meristax.core.parameters.buffer`, such as VeRA bases or a fixed AdaptFormer `scale`), in every mode. A
-  `freeze` target that matches nothing raises `ValueError` unless it sets `allow_empty`, as the `embedding.patch` freeze
-  that `full_ft_llrd` and `partial_ft_last_k_blocks` apply by default (`freeze_patch_embed=True`) does, so those recipes
-  run on models without a patch embedding. An empty selection raises `ValueError` unless the mode is `frozen`;
+- Trainable paths are resolved from the mode, then `train_head`/`train_norm`/`train_bias`/`train_quant_scales`, then
+  wrapper bases with `train_base=True` in `peft` mode, minus `freeze` targets and leaves tagged `peft.metadata`,
+  `buffer`, or `quant.frozen` (`QArray` leaves and static `FakeQuantized` quantizer buffers), in every mode. Learned
+  `FakeQuantized` scales and zero-points carry `quant.scale` / `quant.zero_point`, receive `quant_scale_no_decay` /
+  `quant_zero_point_no_decay` labels (`weight_decay=False`), and are isolated by `quant_scales_trainable_spec()`.
+  `extract_features` and `AttentionPoolingProbe` raise `TypeError` pointing to `meristax.quantize.call_resolved` when
+  called directly on unwrapped quantized models (`has_unwrapped_quantized_nodes`). All 12 public merging functions in
+  `merging.py` (including `TaskVector.delta`) reject quantized models with `ValueError`. A `freeze` target that matches
+  nothing raises `ValueError` unless it sets `allow_empty`, as the `embedding.patch` freeze that `full_ft_llrd` and
+  `partial_ft_last_k_blocks` apply by default (`freeze_patch_embed=True`) does, so those recipes run on models without a
+  patch embedding. An empty selection raises `ValueError` unless the mode is `frozen`;
   `TrainableSpec.expected_logical_ids` must match the selection exactly [masks.py:resolve_trainable_paths]
   [masks.py:\_base_trainable_paths] [masks.py:\_target_paths] [recipes.py:full_ft_llrd]
-  [recipes.py:partial_ft_last_k_blocks]
+  [recipes.py:partial_ft_last_k_blocks] [feature_extraction.py:extract_features] [merging.py:\_reject_quantized]
 - `TrainableSpec.method_name` matters only without a `target`. In `peft` mode it adds `method_name` and
   `peft.<method_name>` to the selected tags (`peft` and every PEFT method tag of the wrapper table in `peft/merge.py`)
   [peft/merge.py:\_MERGEABLE] [peft/merge.py:\_UNMERGEABLE]. In `surgical` mode it names the shift, default `output`:
@@ -426,14 +433,16 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   `FineTuneBundleError` saying `.tar.lz4` archives are no longer read. An `eqx.nn.State` `model_state` is stored as
   `{tensor_name(StateIndex path + subpath): array}` [../core/paths.py:state_arrays] and restored with `bind_state`.
   Delta entries are read through `_Entry` views, so a missing field raises `FineTuneBundleError` naming its place
-  [serialization.py:\_with_checked_entries]. `load_delta` runs the codec loader, which checks the architecture hash,
-  before `_check_base_checkpoint`. The document is parsed with `meristax._io.parse_document`, and the lineage,
-  `FeatureSpec` and calibration objects with `meristax._io.require_fields`. Size limits, file digests, schema version,
-  architecture hash, `sha256:` base-checkpoint hash, and the lineage's logical-ID table hash, quantization fingerprint,
-  and preprocessing fingerprint (against `feature_spec`) are checked on load and raise `FineTuneBundleError`
-  [serialization.py:\_open_artifact] [serialization.py:\_encode_value] [serialization.py:\_check_schema]
-  [serialization.py:\_check_base_checkpoint] [serialization.py:\_check_bundle_lineage_consistency]
-  [serialization.py:\_apply_trainable_delta]
+  [serialization.py:\_with_checked_entries]. `load_delta` verifies `lineage.quantization_fingerprint` against
+  `base_model` unconditionally before any codec runs, then runs the codec loader (which checks the architecture hash)
+  before `_check_base_checkpoint`; quantized base models mark bundles `metadata["mergeable"] is False` and traverse
+  `QArray` sub-leaves in `_dtype_summary` and `_reject_unselected_changes`. The document is parsed with
+  `meristax._io.parse_document`, and the lineage, `FeatureSpec` and calibration objects with
+  `meristax._io.require_fields`. Size limits, file digests, schema version, architecture hash, `sha256:` base-checkpoint
+  hash, and the lineage's logical-ID table hash, quantization fingerprint, and preprocessing fingerprint (against
+  `feature_spec`) are checked on load and raise `FineTuneBundleError` [serialization.py:\_open_artifact]
+  [serialization.py:\_encode_value] [serialization.py:\_check_schema] [serialization.py:\_check_base_checkpoint]
+  [serialization.py:\_check_bundle_lineage_consistency] [serialization.py:\_apply_trainable_delta]
 - `l2_sp_loss`, `adapter_norm_loss`, `task_vector_norm_loss`, and `ewc_loss` read each leaf's `ParamInfo` tags (the
   tagger's, else the declared tagger's, plus module tags) and leave buffers out, so buffers are never penalized.
   `l2_sp_loss` describes *reference* with the tags of *model*; `ewc_loss` still pairs every inexact leaf of the model,

@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import ClassVar, Literal
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+
+from meristax.core._quantize import logical_weight_shape
 
 from .._typing import Path, PyTree
 from ..config import ProjectionSegment, TargetSpec
 from ..paths import path_to_str
 from ..tags import Tagger
 from . import _common
-from ._compat import linear_weight as _linear_weight
+from ._compat import linear_weight_dtype, linear_weight_shape
 from .base import get_path, iter_wrappers, map_wrappers
 
 
@@ -34,6 +36,7 @@ class IA3Config:
 class IA3Linear(eqx.Module):
     """Wrap a linear module with trainable output-channel IA3 scaling."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: eqx.nn.Linear
     ia3: jax.Array
     projection_segments: tuple[ProjectionSegment, ...] = eqx.field(static=True)
@@ -53,7 +56,7 @@ class IA3Linear(eqx.Module):
         self.mergeable = mergeable
         expected_dim = _ia3_dim(base, self.projection_segments)
         self.ia3 = (
-            jnp.full((expected_dim,), init, dtype=base.weight.dtype)
+            jnp.full((expected_dim,), init, dtype=linear_weight_dtype(base))
             if ia3 is None
             else ia3
         )
@@ -66,7 +69,7 @@ class IA3Linear(eqx.Module):
     def scale_vector(self) -> jax.Array:
         """Return a full output-channel scale vector for this wrapped linear."""
 
-        return self._scale_vector(_linear_weight(self.base).shape[0])
+        return self._scale_vector(linear_weight_shape(self.base)[0])
 
     def _scale_vector(self, out_features: int) -> jax.Array:
         if not self.projection_segments:
@@ -102,10 +105,10 @@ def _ia3_dim(
     base: eqx.nn.Linear,
     projection_segments: tuple[ProjectionSegment, ...],
 ) -> int:
-    weight = base.weight
-    if weight.ndim != 2:
+    shape = logical_weight_shape(base.weight)
+    if len(shape) != 2:
         raise ValueError("IA3 linear weight must be rank 2.")
-    out_features = weight.shape[0]
+    out_features = shape[0]
     if not projection_segments:
         return out_features
     dim = 0
@@ -215,9 +218,10 @@ def _target_linear_specs(
             module = get_path(model, module_path)
             if not isinstance(module, eqx.nn.Linear):
                 continue
-            if module.weight.ndim != 2:
+            shape = logical_weight_shape(module.weight)
+            if len(shape) != 2:
                 raise ValueError("IA3 linear weight must be rank 2.")
-            segments = _common.qkv_projection_segments(module.weight.shape[0], target)
+            segments = _common.qkv_projection_segments(shape[0], target)
             if segments:
                 specs[module_path] = _merge_segments(
                     specs.get(module_path, ()),

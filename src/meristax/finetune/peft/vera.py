@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 
+from meristax.core._quantize import logical_weight_shape
 from meristax.core.parameters import buffer
 
 from .._typing import Path, PyTree
@@ -16,6 +18,7 @@ from ..config import TargetSpec
 from ..paths import path_to_str
 from ..tags import Tagger
 from . import _common
+from ._compat import linear_weight_dtype
 from .base import get_path, iter_wrappers, map_wrappers
 
 
@@ -39,6 +42,7 @@ class VeRAConfig:
 class VeRALinear(eqx.Module):
     """VeRA wrapper with frozen random bases and trainable scales."""
 
+    _is_peft_wrapper: ClassVar[bool] = True
     base: eqx.nn.Linear
     vera_A: jax.Array = buffer()
     vera_B: jax.Array = buffer()
@@ -75,10 +79,11 @@ class VeRALinear(eqx.Module):
         share_scope: str = "shape_compatible",
     ):
         key_a, key_b = jr.split(key, 2)
-        weight = base.weight
-        if weight.ndim != 2:
+        shape = logical_weight_shape(base.weight)
+        if len(shape) != 2:
             raise ValueError("VeRA linear weight must be rank 2.")
-        out_features, in_features = weight.shape
+        out_features, in_features = shape
+        weight_dtype = linear_weight_dtype(base)
         self.base = base
         self.shared = shared
         self.frozen_A_init = frozen_A_init
@@ -94,7 +99,7 @@ class VeRALinear(eqx.Module):
                 (rank, in_features),
                 frozen_A_init,
                 fan_in=in_features,
-                dtype=weight.dtype,
+                dtype=weight_dtype,
             )
             if vera_A is None
             else vera_A
@@ -105,18 +110,18 @@ class VeRALinear(eqx.Module):
                 (out_features, rank),
                 frozen_B_init,
                 fan_in=rank,
-                dtype=weight.dtype,
+                dtype=weight_dtype,
             )
             if vera_B is None
             else vera_B
         )
         self.vera_input_scale = (
-            jnp.full((rank,), input_scale_init, dtype=weight.dtype)
+            jnp.full((rank,), input_scale_init, dtype=weight_dtype)
             if vera_input_scale is None
             else vera_input_scale
         )
         self.vera_output_scale = (
-            jnp.full((out_features,), output_scale_init, dtype=weight.dtype)
+            jnp.full((out_features,), output_scale_init, dtype=weight_dtype)
             if vera_output_scale is None
             else vera_output_scale
         )
@@ -253,10 +258,11 @@ def _shared_vera_bases(
 ) -> tuple[jax.Array, jax.Array, tuple[int, ...]]:
     cache_key = _vera_pool_key(module, config)
     if cache_key not in cache:
-        weight = module.weight
-        if weight.ndim != 2:
+        shape = logical_weight_shape(module.weight)
+        if len(shape) != 2:
             raise ValueError("VeRA linear weight must be rank 2.")
-        out_features, in_features = weight.shape
+        out_features, in_features = shape
+        weight_dtype = linear_weight_dtype(module)
         key_a, key_b = jr.split(key, 2)
         cache[cache_key] = (
             _init_frozen_matrix(
@@ -264,14 +270,14 @@ def _shared_vera_bases(
                 (config.rank, in_features),
                 config.frozen_A_init,
                 fan_in=in_features,
-                dtype=weight.dtype,
+                dtype=weight_dtype,
             ),
             _init_frozen_matrix(
                 key_b,
                 (out_features, config.rank),
                 config.frozen_B_init,
                 fan_in=config.rank,
-                dtype=weight.dtype,
+                dtype=weight_dtype,
             ),
             _key_data_tuple(key),
         )
@@ -286,7 +292,7 @@ def _vera_pool_key(
         int(config.rank),
         int(module.in_features),
         int(module.out_features),
-        str(module.weight.dtype),
+        str(linear_weight_dtype(module)),
         config.frozen_A_init,
         config.frozen_B_init,
     )

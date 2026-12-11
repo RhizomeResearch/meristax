@@ -49,6 +49,8 @@ optimizer group, and `plan.group_specs` carries each group's learning-rate multi
 - [Full and partial fine-tuning](partial_full.md), [LP-FT](lpft.md), and [LLRD](llrd.md).
 - [Choosing a PEFT method](peft_methods.md), with [LoRA](lora.md), [adapters](adapters.md), and [prompts](prompts.md)
   covered in depth.
+- [Quantization (QAT, QLoRA, QDoRA, and LoftQ)](../quantization.md): weight-only QAT, quantized PEFT, LoftQ
+  initialization, packed checkpoints, and multimodal dataset loading.
 - [Heads and pooling](heads.md): classification, multi-label, CTC, and projection heads, and replacing a model's head.
 - [Regularization](regularization.md): L2-SP, EWC, Mixout, DELTA, feature distillation, and adapter norms.
 - [Model merging](model_merging.md): WiSE-FT, model soups, task vectors, TIES, DARE, Fisher, and RegMean merges.

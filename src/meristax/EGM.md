@@ -20,6 +20,9 @@ The subpackages layer as follows:
   `[language/models.py:TransformerEncoderStack]`), and registers them in the root registry under its modality name.
 - `finetune` operates on any of those models: trainable selection, PEFT wrappers, heads, merging, and delta
   serialization.
+- `quantize` integrates with `lignax` (`>=0.1.1,<0.2.0`): Equinox-aware `weight_plan`, per-layer rematerialized
+  `call_resolved`, and host-streamed `apply_loftq`. Imported explicitly as `meristax.quantize` (`mxq`);
+  `import meristax` and pure-float paths never import `lignax`.
 - `conversion` ports PyTorch weights into Equinox models for the maintainer scripts in the repository's `models/`
   directory.
 
@@ -68,10 +71,12 @@ local path) and reads the files `[_hub.py:fetch_checkpoint]` puts in the Hugging
   load into it with the same options as `load_weights`; the second returns `(model, state)` for stateful checkpoints.
 - `[serialization.py:inspect_checkpoint]`:
   `inspect_checkpoint(path, *, model=None, state=None, expected_model_config=None, limits=None) -> CheckpointInfo`
-  validates a local directory's documents and headers, and optionally a model and state against them, without reading
-  tensors. `[serialization.py:CheckpointInfo]` reports `architecture`, `modality`, `variant`, `model_config`,
-  `input_spec`, `provenance`, `has_state`, `model_signature`, `meristax_version`, `weight_files` and
-  `total_weight_bytes`, the on-disk size of its weight and state files (`[serialization.py:_file_bytes]`).
+  validates a local directory's documents and headers (including optional quantization manifests, packed wire headers,
+  and unpacked `CheckpointLimits`), and optionally a model and state against them, without reading tensors.
+  `[serialization.py:CheckpointInfo]` reports `architecture`, `modality`, `variant`, `model_config`, `input_spec`,
+  `provenance`, `has_state`, `model_signature`, `meristax_version`, `weight_files`, `total_weight_bytes` (the on-disk
+  size of its weight and state files; `[serialization.py:_file_bytes]`), and `quantization` (optional
+  `config.json["quantization"]` payload, `None` for float checkpoints).
 - `[serialization.py:push_to_hub]`: saves with the `save_model` options into a `tempfile.TemporaryDirectory()` and
   uploads it through `[_hub.py:push_artifact_to_hub]` (root uploads also write the card from
   `[_hub.py:render_model_card]`); returns the commit SHA.
@@ -87,16 +92,17 @@ local path) and reads the files `[_hub.py:fetch_checkpoint]` puts in the Hugging
     `DEFAULT_CHECKPOINT_LIMITS` and `resolve_limits`. `serialization.py`, `_safetensors.py`, `finetune/serialization.py`
     and `vision/pmt_checkpoint.py` use it.
   - `[_safetensors.py]`: `read_safetensors_header` (bounded, validates offsets tile the data section exactly),
-    `read_tensors` (one handle, one tensor at a time; with `expected_digest` it hashes the whole file as it reads, so
-    the bytes checked are the bytes used), `read_exact` (64-byte-aligned host buffers),
-    `write_safetensors(path, tensors, metadata, *, digest=None)`, `require_storable_dtype`, `plan_shards` (validates
+    `read_tensors` (one handle, one tensor at a time, invoking `put(name, array)`; with `expected_digest` it hashes the
+    whole file as it reads, so the bytes checked are the bytes used), `read_exact` (64-byte-aligned host buffers),
+    `write_safetensors(path, tensors, metadata, *, digest=None)`, `_host_array` (non-caching accelerator-to-CPU host
+    transfer supporting `.to_host_array()` writer proxies), `require_storable_dtype`, `plan_shards` (validates
     `max_shard_bytes`), `shard_name` and `tensor_bytes`. `serialization.py` and `finetune/serialization.py` use it.
   - `[_io.py]`: `sha256_file` (`hashlib.file_digest`), `read_verified`, `require_digest` (SHA-256, or a git blob SHA-1
     for small git-stored Hub files), `new_digest`, `validate_sha256`, `require_sha256`, the `.sha256` record helpers
     (`sha256_record_path`, `read_sha256_record`, `write_sha256_record`, `verify_cached_file`, which returns
     `"recorded"`, `"hashed"` or `None` for a stale file), `response_sha256` and `copy_response` for tokenizer `url=`
     downloads, `atomic_file`, `atomic_directory`, `canonical_json`, `unique_json_object`, `parse_json_object`,
-    `parse_document`, `require_fields`, `preview` and `require_replaceable`.
+    `parse_document` and `require_fields` (supporting `optional_fields`), `preview` and `require_replaceable`.
   - `[_hub.py]`: the checkpoint file names (`CHECKPOINT_CONFIG`, `CHECKPOINT_TENSORS`, `CHECKPOINT_INDEX`,
     `CHECKPOINT_STATE`, which `serialization.py` uses), `CHECKPOINT_PATTERNS` (the glob patterns of the only files
     fetched, overwritten by `save_model` or deleted by a push) and `CHECKPOINT_FILE`; `tensor_file_patterns`,
@@ -124,8 +130,20 @@ local path) and reads the files `[_hub.py:fetch_checkpoint]` puts in the Hugging
   or a unique bare variant name, and otherwise raises `ValueError` with suggestions.
 - Checkpoint format (`[serialization.py:_FORMAT]`, `[serialization.py:_FORMAT_VERSION]`,
   `[serialization.py:_CONFIG_FIELDS]`):
-  - `config.json` is canonical JSON with exactly the `_CONFIG_FIELDS` fields (format `meristax.checkpoint`, version 1);
-    `has_state` is true exactly when `state.safetensors` exists and the model has `StateIndex` leaves;
+  - `config.json` is canonical JSON with the `_CONFIG_FIELDS` fields (format `meristax.checkpoint`, version 1) plus an
+    optional `"quantization"` object (`{"schema_version": 1, "weights": <PlanManifest>, "fingerprint": ...}`, omitted on
+    float checkpoints and rejecting explicit `null` or unknown keys); `has_state` is true exactly when
+    `state.safetensors` exists and the model has `StateIndex` leaves;
+  - quantized checkpoints pack sub-byte (`bits <= 4`) `QArray.values` into `uint8` lanes and widen sub-byte
+    `QArray.zero_point` to `int8`/`uint8` one leaf at a time on host (`_PackedValuesProxy`, `_WidenedZeroPointProxy`)
+    after checking concreteness and aliasing on the original arrays (`[serialization.py:_require_concrete_unaliased]`),
+    verifying exact Meristax-to-Lignax key-path bijection, and rejecting `FakeQuantized`, `QArray(packed=True)`, 0-D
+    sub-byte `QArray`, and quantized models holding `_is_peft_wrapper` submodules (`ValueError`). On inspect and load,
+    `[serialization.py:_validate_quantization_headers]` validates packed wire headers, rejects stray headers under
+    quantized paths, and enforces unpacked `CheckpointLimits` before reading tensor payloads; host decoding validates
+    trailing pad bits and code bounds, unpacks into 64-byte-aligned host buffers, preserves exact stored `QArray` leaf
+    dtypes under `dtype=` (updating `QArray.compute_dtype` via `lignax.with_compute_dtype`), and never imports `lignax`
+    on pure-float checkpoints;
   - each weight file's `safetensors` metadata holds `format`, `format_version`, `model_signature` (`sha256:` over the
     sorted tensor names and shapes, not dtypes, so a bfloat16 copy keeps its signature; `[serialization.py:_signature]`
     over `[core/paths.py:named_arrays]`), `config_sha256` (binding it to its `config.json`) and `architecture`, plus
@@ -143,7 +161,9 @@ local path) and reads the files `[_hub.py:fetch_checkpoint]` puts in the Hugging
     file size are re-checked when tensors are read;
   - `load_weights` matches tensors to the template by name: missing or unexpected names and shape mismatches raise
     unless `strict=False` (missing and unexpected names only) or `ignore_mismatched_head=True` (tensors tagged `head`
-    keep the template's values) (`[serialization.py:_match]`); a supplied `state=` must be an `eqx.nn.State`
+    keep the template's values; pruned quantized head entries keep all of their child tensors atomically)
+    (`[serialization.py:_match]`, `[serialization.py:_match_model_template]`,
+    `[serialization.py:_prepare_quantized_template]`); a supplied `state=` must be an `eqx.nn.State`
     (`[core/paths.py:_state_entries]` raises `TypeError`);
   - modules whose tables follow from static configuration declare `_has_computed_tables`; bundle, LoRA and PMT identity
     hashes cover their static fields through `[core/paths.py:computed_value_settings]`.
@@ -171,14 +191,20 @@ local path) and reads the files `[_hub.py:fetch_checkpoint]` puts in the Hugging
   than checkpoint files (`[_io.py:require_replaceable]`); it refuses `state=` for a model without `StateIndex` leaves
   and requires it for one with them. Every stored array must be concrete (an `eqx.filter_eval_shape` leaf raises
   `ValueError`), held by one leaf only (`ValueError`), and of a dtype `safetensors` stores: complex dtypes and typed
-  PRNG keys raise `TypeError`, the latter pointing to `jax.random.key_data` (`[serialization.py:_require_storable]`,
+  PRNG keys raise `TypeError`, the latter pointing to `jax.random.key_data`
+  (`[serialization.py:_require_concrete_unaliased]`, `[serialization.py:_require_storable_dtypes]`,
   `[_safetensors.py:require_storable_dtype]`).
 - `[serialization.py:push_to_hub]` and `finetune.push_bundle_to_hub` write a root card whose front matter sets
-  `library_name: meristax` and the tags `jax`, `equinox`, `meristax`, the modality (or the bundle's method), then
-  `card_metadata`'s, without repeats (`[_hub.py:render_card]`); card arguments with `subfolder` raise `ValueError`
-  (`[_hub.py:require_root_card]`).
-- `[utils.py:pool_sd]` raises `ValueError` for an unknown `pool_type`, and for `cls_patch_mean` without prefix tokens.
-  `[utils.py:PCAVisualizer]` and `[utils.py:plot_image_and_feature_map]` raise `ImportError` without the `extras` extra.
+  `library_name: meristax` and the tags `jax`, `equinox`, `meristax`, the modality (plus `quantized` when
+  `config.get("quantization")` is present, with a `meristax.quantize.call_resolved` usage snippet; or the bundle's
+  method), then `card_metadata`'s, without repeats (`[_hub.py:render_card]`, `[_hub.py:render_model_card]`); card
+  arguments with `subfolder` raise `ValueError` (`[_hub.py:require_root_card]`).
+- `[utils.py:count_params]` counts logical parameters via `meristax.core._quantize.logical_param_count` (so `QArray` and
+  `FakeQuantized` report logical weight counts), and `[utils.py:cost_analysis]` rejects packed `QArray`s, partitions
+  quantized models as dynamic JIT inputs, and resolves unwrapped quantized weights via
+  `meristax.core._quantize.resolve_unwrapped` (preserving any existing resolution wrappers). `[utils.py:pool_sd]` raises
+  `ValueError` for an unknown `pool_type`, and for `cls_patch_mean` without prefix tokens. `[utils.py:PCAVisualizer]`
+  and `[utils.py:plot_image_and_feature_map]` raise `ImportError` without the `extras` extra.
 
 ### Side effects
 
@@ -223,6 +249,8 @@ local path) and reads the files `[_hub.py:fetch_checkpoint]` puts in the Hugging
   `predict` rollout adapter.
 - finetune: [./finetune/EGM.md](./finetune/EGM.md) - fine-tuning plans, `TargetSpec` selection, PEFT wrappers, heads and
   probes, recipes, regularization, calibration, model merging, and delta and bundle serialization.
+- quantize: [./quantize/EGM.md](./quantize/EGM.md) - `lignax` weight planning (`weight_plan`), per-layer
+  weight-rematerialized forward resolution (`call_resolved`), and host-streamed LoftQ initialization (`apply_loftq`).
 - conversion: [./conversion/EGM.md](./conversion/EGM.md) - PyTorch-to-Equinox weight conversion helpers.
 
 ## Global Invariants

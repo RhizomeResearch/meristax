@@ -57,7 +57,11 @@ def make_labeled_param_info_tree(
         info = param_info(path, leaf)
         infos[path] = replace(info, depth=_llrd_depth(info, config, block_depths))
     selected_paths = (
-        frozenset(path for path, info in infos.items() if "buffer" not in info.tags)
+        frozenset(
+            path
+            for path, info in infos.items()
+            if "buffer" not in info.tags and "quant.frozen" not in info.tags
+        )
         if trainable_paths is None
         else trainable_paths
     )
@@ -153,14 +157,27 @@ def _label_for_info(
 
 
 def _label_base(info: ParamInfo, config: LLRDConfig) -> str:
-    method = _peft_label(info)
-    if method is None:
-        return _location_label(info, config)
-    # An optimizer group has one learning rate, so PEFT labels name the
-    # location whenever the configuration gives locations different rates.
-    if _uniform_learning_rates(config):
-        return method
-    return f"{method}_{_location_label(info, config)}"
+    if "quant.scale" in info.tags:
+        scoped: str | None = "quant_scale"
+    elif "quant.zero_point" in info.tags:
+        scoped = "quant_zero_point"
+    else:
+        method = _peft_label(info)
+        scoped = (
+            (f"quant_latent_{method}" if "quant.latent" in info.tags else method)
+            if method is not None
+            else None
+        )
+    if scoped is not None:
+        # An optimizer group has one learning rate, so scoped labels include
+        # the location whenever the configuration gives locations different rates.
+        if _uniform_learning_rates(config):
+            return scoped
+        return f"{scoped}_{_location_label(info, config)}"
+    location = _location_label(info, config)
+    if "quant.latent" in info.tags:
+        return f"quant_latent_{location}"
+    return location
 
 
 def _uniform_learning_rates(config: LLRDConfig) -> bool:

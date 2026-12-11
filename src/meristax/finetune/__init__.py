@@ -66,7 +66,7 @@ from .heads import (
 )
 from .inspection import inspect_plan, inspect_trainables, validate_plan
 from .labels import make_param_labels
-from .masks import make_trainable_filter
+from .masks import make_trainable_filter, quant_scales_trainable_spec
 from .merging import (
     BreadcrumbsConfig,
     DARETransform,
@@ -540,6 +540,7 @@ __all__ = (
     "prepare_lpft_stage1_model",
     "prepare_lpft_stage2_model",
     "push_bundle_to_hub",
+    "quant_scales_trainable_spec",
     "recipes",
     "register_affine_output",
     "regmean_merge",

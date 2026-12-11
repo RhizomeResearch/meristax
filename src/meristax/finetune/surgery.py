@@ -10,6 +10,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
+from meristax.core._quantize import logical_owner_slot
 from meristax.core.layers.dropout import DropPath, DropPathAdd
 
 from ._typing import Path, PyTree
@@ -360,10 +361,10 @@ def _resolve_single_module_path(
     *,
     tagger: Tagger | None,
 ) -> tuple[str | int, ...]:
-    paths = {
-        info.path[:-1]
-        for info in resolve_target(model, selector, allow_empty=False, tagger=tagger)
-    }
+    paths: set[tuple[str | int, ...]] = set()
+    for info in resolve_target(model, selector, allow_empty=False, tagger=tagger):
+        owner_slot = logical_owner_slot(model, info.path, fields=None)
+        paths.add(owner_slot[0] if owner_slot is not None else info.path[:-1])
     if len(paths) != 1:
         raise ValueError(
             "replace_head requires exactly one target module; "

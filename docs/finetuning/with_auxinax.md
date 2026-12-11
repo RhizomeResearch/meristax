@@ -220,8 +220,9 @@ method. Compile one with `axft.compile_optimizer(plan, recipe=...)`:
 | `head_backbone_adamw(backbone_lr=..., head_lr=..., total_steps=...)` | `backbone_lr`, `0.05` (head `0.01`)  | Discriminative head/backbone rates; adds `discriminative_adamw_rules` |
 
 `no_decay_rules(tags)` returns rules that force zero decay for groups with the given tags; Meristax plans already put
-those leaves in `*_no_decay` groups (`axft.DEFAULT_NO_DECAY_TAGS` mirrors
-`meristax.core.parameters.DEFAULT_NO_DECAY_TAGS`). `bf16_mixed_precision()`, `bf16_master_free_precision()`, and
+those leaves in `*_no_decay` groups (`axft.DEFAULT_NO_DECAY_TAGS` mirrors Meristax's non-quantization no-decay tags,
+while `"quant.scale"` and `"quant.zero_point"` default to zero decay and FP32 AdamW via `axft.compile_groups` routing so
+user `GroupRule` overrides are not shadowed). `bf16_mixed_precision()`, `bf16_master_free_precision()`, and
 `fp16_mixed_precision()` return `PrecisionConfig` presets for the `precision=` argument.
 
 ```python docs-test:requires=auxinax,optax
@@ -707,6 +708,128 @@ dp_trainable, dp_state = replicate(plan.trainable), replicate(dp_optim.init(plan
 dp_trainable, dp_state, loss = data_parallel_step(dp_trainable, dp_state, split_batch(images), split_batch(labels))
 print(float(loss[0]))
 ```
+
+## Quantized fine-tuning (QAT and QLoRA)
+
+Plans built on `lignax.FakeQuantized` (QAT) or `lignax.QArray` + PEFT (QLoRA / QDoRA) compile directly with Auxinax 3.0.
+Learned quantization scales and zero-points are labeled `quant_scale_no_decay` and `quant_zero_point_no_decay`
+(`weight_decay=False`) and automatically route to zero-decay FP32 AdamW even inside structured matrix optimizers
+(`muon_adam_from_plan`) or low-precision moment policies (`PrecisionConfig(moment_dtype=jnp.bfloat16)`).
+
+- **ParetoQ zero-decay latents and scale cooldowns:** pass `axft.GroupRule(tag="quant.latent", weight_decay_value=0.0)`
+  to disable weight decay on quantized master weights, and `axft.GroupRule(tag="quant.scale", freeze_after_steps=...)`
+  (or `freeze_after_fraction=...`) to freeze quantizer scales after a cooldown horizon.
+- **Scale-only fine-tuning (E2E-QP):** `mxft.quant_scales_trainable_spec()` isolates learned scales and zero-points.
+- **Feasibility projection and stochastic QAT:** pass `project_params_fn=` to `axft.compile_optimizer` to clamp or
+  project parameters after each applied update, and pass `pass_quantization_key=True` to
+  `axft.make_finetune_update_step` (or `make_finetune_sam_step`) to forward Auxinax's dedicated `"quantization"` RNG
+  stream to `loss_fn(..., quantization_key=...)` for `mxq.call_resolved(..., key=quantization_key, checkpoint=True)`.
+- **QLoRA / QDoRA with LoRA+:** pass `lora_b_lr_ratio=16.0` on a `QArray` + LoRA plan and wrap the forward pass in
+  `mxq.call_resolved(..., checkpoint=True)`.
+
+```python docs-test:requires=auxinax,optax
+import lignax
+import meristax.quantize as mxq
+
+lsq_plus_stoch = lignax.QSpec(
+    encoding=lignax.Encoding(
+        format=lignax.IntFormat(bits=4, signed=True),
+        scales=(
+            lignax.ScaleLevel(
+                granularity=lignax.Block(axis=-1, size=16),
+                scale_dtype="float32",
+                symmetric=False,
+            ),
+        ),
+    ),
+    range=lignax.Learned(init="minmax", grad_scale="lsq"),
+    rounding="stochastic",
+)
+qat_model = lignax.prepare(model, mxq.weight_plan(model, lsq_plus_stoch, min_in_features=16))
+qat_plan = mxft.prepare_finetune(
+    qat_model, trainable=mxft.TrainableSpec(mode="full"), labels=mxft.LLRDConfig(decay=0.8)
+)
+
+# Muon+AdamW with BF16 moments keeps quant_scale / quant_zero_point on zero-decay FP32 AdamW,
+# disables decay on quantized latents (ParetoQ), freezes scales after step 2, and keeps
+# learned scales >= 1e-6 and normalized zero-points inside [0, 1]:
+def project_qat_params(params):
+    return jax.tree.map(
+        lambda x, lbl: (
+            jnp.maximum(x, 1e-6)
+            if lbl.startswith("quant_scale")
+            else jnp.clip(x, 0.0, 1.0)
+            if lbl.startswith("quant_zero_point")
+            else x
+        ),
+        params,
+        qat_plan.labels,
+    )
+
+
+qat_optim = axft.compile_optimizer(
+    qat_plan,
+    recipe=axft.full_ft_adamw(total_steps=6, base_lr=1e-3, weight_decay=0.05),
+    method=axft.MuonConfig(),
+    precision=axft.PrecisionConfig(moment_dtype=jnp.bfloat16),
+    group_rules=(
+        axft.GroupRule(tag="quant.latent", weight_decay_value=0.0, name="paretoq_no_wd"),
+        axft.GroupRule(tag="quant.scale", freeze_after_steps=2, name="scale_cooldown"),
+    ),
+    project_params_fn=project_qat_params,
+)
+
+
+def qat_loss_fn(m, model_state, forward_key, batch_x, batch_y, *, quantization_key):
+    logits = jax.vmap(
+        lambda x: mxq.call_resolved(
+            m, lambda mod: mod(x, inference=True), key=quantization_key, checkpoint=True
+        )
+    )(batch_x)
+    return optax.softmax_cross_entropy_with_integer_labels(logits, batch_y).mean(), model_state
+
+
+qat_step_state = axft.init_finetune_step_state(qat_optim, qat_plan.trainable, rng_seed=0)
+qat_step = eqx.filter_jit(
+    axft.make_finetune_update_step(
+        qat_plan, qat_loss_fn, qat_optim, pass_quantization_key=True
+    )
+)
+qat_trainable, qat_step_state, qat_info = qat_step(
+    qat_plan.trainable, qat_step_state, images, labels
+)
+assert bool(qat_info.update_applied) and jnp.isfinite(qat_info.value)
+assert qat_info.quantization_key is not None
+
+# QLoRA + LoRA+ on a frozen NF4 backbone with per-layer weight rematerialization:
+q_base = lignax.convert(
+    lignax.prepare(model, mxq.weight_plan(model, lignax.presets.make_nf4(block_size=16), min_in_features=16))
+)
+qlora_model = mxft.apply_lora(q_base, mxft.LoRAConfig(rank=4, alpha=8.0), key=lora_key)
+qlora_plan = mxft.prepare_finetune(
+    qlora_model, trainable=mxft.TrainableSpec(mode="peft", method_name="lora")
+)
+qlora_optim = axft.adamw_from_plan(
+    qlora_plan, total_steps=5, base_lr=2e-4, weight_decay=0.0, lora_b_lr_ratio=16.0
+)
+
+
+def qlora_loss_fn(m, batch_x, batch_y):
+    logits = jax.vmap(
+        lambda x: mxq.call_resolved(m, lambda mod: mod(x, inference=True), checkpoint=True)
+    )(batch_x)
+    return optax.softmax_cross_entropy_with_integer_labels(logits, batch_y).mean()
+
+
+qlora_step = eqx.filter_jit(axft.make_plan_update_step(qlora_plan, qlora_loss_fn, qlora_optim))
+qlora_trainable, qlora_state, qlora_loss = qlora_step(
+    qlora_plan.trainable, qlora_optim.init(qlora_plan.trainable), images, labels
+)
+assert jnp.isfinite(qlora_loss)
+```
+
+See the [quantization guide](../quantization.md) for QDoRA, LoftQ, packed quantized checkpoints, and real dataset
+loading examples across all five modalities.
 
 ## Related pages
 
