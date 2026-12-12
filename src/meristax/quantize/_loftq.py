@@ -61,7 +61,6 @@ def _truncated_svd(
         return u[:, :rank], s[:rank], vh[:rank, :]
 
     assert key is not None
-    key = _align_key_to_matrix(key, matrix)
     q_dim = rank + _LOWRANK_OVERSAMPLING
     omega = jr.normal(key, (n, q_dim), dtype=jnp.float32)
     q, _ = jnp.linalg.qr(matrix @ omega, mode="reduced")
@@ -100,6 +99,10 @@ def _target_projection_segments(
     return fused, segments
 
 
+_quantize = jax.jit(lignax.quantize, static_argnames=("spec", "compute_dtype"))
+
+
+@eqx.filter_jit
 def _loftq_factorize_weight(
     w_phys: jax.Array,
     qspec: lignax.QSpec,
@@ -122,12 +125,8 @@ def _loftq_factorize_weight(
         if svd == "lowrank" and layer_key is not None
         else None
     )
-    delta_phys: jax.Array | None = None
-    q_weight: Any = None
-    lora_A_f32: jax.Array | None = None
-    lora_B_f32: jax.Array | None = None
-    for iter_idx in range(num_iters):
-        residual_for_q = w_phys if delta_phys is None else w_phys - delta_phys
+
+    def factorize(residual_for_q, iter_idx):
         q_weight = lignax.quantize(residual_for_q, qspec, compute_dtype=eff_cd)
         q_dequant = q_weight.dequantize(jnp.float32)
         r_mat = (w_phys - q_dequant).T if fan_in_fan_out else (w_phys - q_dequant)
@@ -142,10 +141,17 @@ def _loftq_factorize_weight(
             lora_B_f32 = lora_mod._mask_projection_segments(
                 lora_B_f32, projection_segments
             )
-        if iter_idx + 1 < num_iters:
-            delta_logical = (lora_B_f32 @ lora_A_f32) * scaling
-            delta_phys = delta_logical.T if fan_in_fan_out else delta_logical
-    assert q_weight is not None and lora_A_f32 is not None and lora_B_f32 is not None
+        return q_weight, lora_A_f32, lora_B_f32
+
+    def refine(iter_idx, factors):
+        _, a, b = factors
+        delta = (b @ a) * scaling
+        return factorize(w_phys - (delta.T if fan_in_fan_out else delta), iter_idx)
+
+    factors = factorize(w_phys, 0)
+    if num_iters > 1:
+        factors = jax.lax.fori_loop(1, num_iters, refine, factors)
+    q_weight, lora_A_f32, lora_B_f32 = factors
     return q_weight, lora_A_f32.astype(eff_cd), lora_B_f32.astype(eff_cd)
 
 
@@ -345,8 +351,8 @@ def apply_loftq[M: eqx.Module](
         src_leaf = (
             jax.device_put(orig_leaf, device) if device is not None else orig_leaf
         )
-        q_leaf = lignax.quantize(src_leaf, qspec, compute_dtype=eff_cd)
-        q_leaf = _place_tree(q_leaf, device)
+        q_leaf = _quantize(src_leaf, qspec, compute_dtype=eff_cd)
+        q_leaf = jax.block_until_ready(_place_tree(q_leaf, device))
         updated = eqx.tree_at(
             lambda tree, path=leaf_path: peft_base.get_path(tree, path),
             updated,
@@ -371,6 +377,8 @@ def apply_loftq[M: eqx.Module](
             if device is not None
             else orig_weight.astype(jnp.float32)
         )
+        if layer_key is not None:
+            layer_key = _align_key_to_matrix(layer_key, w_phys)
         q_weight, lora_A, lora_B = _loftq_factorize_weight(
             w_phys,
             qspec,
@@ -390,6 +398,8 @@ def apply_loftq[M: eqx.Module](
             lora_B = jax.device_put(lora_B, device)
 
         q_module = eqx.tree_at(lambda layer: layer.weight, module, q_weight)
+        # Bound in-flight host transfers and SVD workspaces to one layer.
+        jax.block_until_ready((q_weight, lora_A, lora_B))
         q_module = _place_tree(q_module, device)
         wrapped = lora._build_lora_wrapper(
             q_module,

@@ -64,6 +64,11 @@ def is_quantized_weight(node: Any) -> bool:
     return isinstance(node, (lignax.QArray, lignax.FakeQuantized))
 
 
+def is_fixed_code_weight(node: Any) -> bool:
+    """Identify a trainable dequantizer without importing the quantize package."""
+    return bool(getattr(type(node), "_is_fixed_code_weight", False))
+
+
 def is_resolution_wrapper(node: Any) -> bool:
     """Return whether *node* is an ephemeral per-layer quantization resolution wrapper."""
 
@@ -105,7 +110,11 @@ def iter_qarray_children(qarray: Any) -> Iterator[tuple[str, Any]]:
 
 
 def _is_wrapper_or_quantized(node: Any) -> bool:
-    return is_resolution_wrapper(node) or is_quantized_weight(node)
+    return (
+        is_resolution_wrapper(node)
+        or is_quantized_weight(node)
+        or is_fixed_code_weight(node)
+    )
 
 
 def has_unwrapped_quantized_nodes(tree: Any) -> bool:
@@ -114,7 +123,7 @@ def has_unwrapped_quantized_nodes(tree: Any) -> bool:
     if "lignax" not in sys.modules:
         return False
     return any(
-        is_quantized_weight(leaf)
+        is_quantized_weight(leaf) or is_fixed_code_weight(leaf)
         for leaf in jtu.tree_leaves(tree, is_leaf=_is_wrapper_or_quantized)
     )
 
@@ -141,20 +150,22 @@ def resolve_unwrapped[T](
         return tree
 
     has_unwrapped = False
-    has_wrappers = False
+    needs_rewrite = False
     for leaf in jtu.tree_leaves(tree, is_leaf=_is_wrapper_or_quantized):
-        if is_quantized_weight(leaf):
+        if is_fixed_code_weight(leaf):
+            has_unwrapped = needs_rewrite = True
+        elif is_quantized_weight(leaf):
             has_unwrapped = True
         elif is_resolution_wrapper(leaf):
-            has_wrappers = True
-        if has_unwrapped and has_wrappers:
+            needs_rewrite = True
+        if has_unwrapped and needs_rewrite:
             break
     if not has_unwrapped:
         return tree
 
     import lignax
 
-    if not has_wrappers:
+    if not needs_rewrite:
         return lignax.resolve(
             tree,
             key=key,
@@ -165,6 +176,8 @@ def resolve_unwrapped[T](
     wrappers: list[Any] = []
 
     def _stash(node: Any) -> Any:
+        if is_fixed_code_weight(node):
+            return node.dequantize()
         if is_resolution_wrapper(node):
             idx = len(wrappers)
             wrappers.append(node)

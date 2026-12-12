@@ -396,16 +396,7 @@ def _host_array(tensor: Any) -> np.ndarray:
     if isinstance(tensor, jax.Array) and any(
         device.platform != "cpu" for device in tensor.devices()
     ):
-        # NumPy conversion caches an accelerator array's host copy on the
-        # array for as long as it lives, which would keep the whole model on
-        # the host after a save; transferring to a CPU device (or a throwaway
-        # copy when no CPU backend is registered) frees it once consumed.
-        try:
-            cpu_devices = jax.devices("cpu")
-        except RuntimeError:
-            cpu_devices = []
-        if cpu_devices:
-            tensor = jax.device_put(tensor, cpu_devices[0])
-        else:
-            tensor = jnp.copy(tensor)
+        # Even a transfer to a CPU device can cache the unpacked host buffer
+        # on the source. Keep that cache on a disposable leaf instead.
+        tensor = jnp.copy(tensor)
     return _as_contiguous_host(tensor)

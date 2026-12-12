@@ -176,16 +176,18 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   wrapper bases with `train_base=True` in `peft` mode, minus `freeze` targets and leaves tagged `peft.metadata`,
   `buffer`, or `quant.frozen` (`QArray` leaves and static `FakeQuantized` quantizer buffers), in every mode. Learned
   `FakeQuantized` scales and zero-points carry `quant.scale` / `quant.zero_point`, receive `quant_scale_no_decay` /
-  `quant_zero_point_no_decay` labels (`weight_decay=False`), and are isolated by `quant_scales_trainable_spec()`.
-  `extract_features` and `AttentionPoolingProbe` raise `TypeError` pointing to `meristax.quantize.call_resolved` when
-  called directly on unwrapped quantized models (`has_unwrapped_quantized_nodes`). All 12 public merging functions in
-  `merging.py` (including `TaskVector.delta`) reject quantized models with `ValueError`. A `freeze` target that matches
-  nothing raises `ValueError` unless it sets `allow_empty`, as the `embedding.patch` freeze that `full_ft_llrd` and
-  `partial_ft_last_k_blocks` apply by default (`freeze_patch_embed=True`) does, so those recipes run on models without a
-  patch embedding. An empty selection raises `ValueError` unless the mode is `frozen`;
-  `TrainableSpec.expected_logical_ids` must match the selection exactly [masks.py:resolve_trainable_paths]
-  [masks.py:\_base_trainable_paths] [masks.py:\_target_paths] [recipes.py:full_ft_llrd]
-  [recipes.py:partial_ft_last_k_blocks] [feature_extraction.py:extract_features] [merging.py:\_reject_quantized]
+  `quant_zero_point_no_decay` labels (`weight_decay=False`), and are isolated by `quant_scales_trainable_spec()`. The
+  same selector targets separate dequantizer parameters from `prepare_fixed_codes`. Only this representation keeps
+  integer codes fixed as the scale changes. `extract_features` and `AttentionPoolingProbe` raise `TypeError` pointing to
+  `meristax.quantize.call_resolved` when called directly on unwrapped quantized models
+  (`has_unwrapped_quantized_nodes`). All 12 public merging functions in `merging.py` (including `TaskVector.delta`)
+  reject quantized models with `ValueError`. A `freeze` target that matches nothing raises `ValueError` unless it sets
+  `allow_empty`, as the `embedding.patch` freeze that `full_ft_llrd` and `partial_ft_last_k_blocks` apply by default
+  (`freeze_patch_embed=True`) does, so those recipes run on models without a patch embedding. An empty selection raises
+  `ValueError` unless the mode is `frozen`; `TrainableSpec.expected_logical_ids` must match the selection exactly
+  [masks.py:resolve_trainable_paths] [masks.py:\_base_trainable_paths] [masks.py:\_target_paths]
+  [recipes.py:full_ft_llrd] [recipes.py:partial_ft_last_k_blocks] [feature_extraction.py:extract_features]
+  [merging.py:\_reject_quantized]
 - `TrainableSpec.method_name` matters only without a `target`. In `peft` mode it adds `method_name` and
   `peft.<method_name>` to the selected tags (`peft` and every PEFT method tag of the wrapper table in `peft/merge.py`)
   [peft/merge.py:\_MERGEABLE] [peft/merge.py:\_UNMERGEABLE]. In `surgical` mode it names the shift, default `output`:

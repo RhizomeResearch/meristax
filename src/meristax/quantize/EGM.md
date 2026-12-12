@@ -15,6 +15,9 @@ or `lignax`.
   on `ndim > 2` convolutions while skipping spatial `Block`/`Block2D` scales, escapes literal glob metacharacters in
   Lignax canonical paths, and groups matched paths by adapted `QSpec` into compact JSON-serializable `lignax.Rule`
   entries.
+- `prepare_fixed_codes(model, *, train_zero_points=False)` and `freeze_codes(model)` [\_fixed.py] expose separate
+  trainable FP32 scales and optional rounded zero points over frozen single-level integer QArrays. Only `call_resolved`
+  materializes the trainable dequantizer. Export restores QArrays with identical codes.
 - `call_resolved(model, fn, *, key=None, partition_axes=None, checkpoint=False) -> R` \[\_resolve.py:call_resolved\]:
   passes pure-float models and already-wrapped trees straight through to `fn(model)`, rejects packed
   `QArray(packed=True)` upfront, delegates unwrapped quantized leaves to `lignax.resolve` (preserving any outer
@@ -50,7 +53,8 @@ or `lignax`.
   `meristax.core._quantize.is_peft_wrapper`, rejects already-quantized models (`ValueError`), and rejects empty matches
   (`ValueError`). `apply_loftq` accepts only exact `LoRAConfig` / `RsLoRAConfig` with `init="kaiming_A_zero_B"`,
   `alpha > 0`, dynamic ranges, and `rounding="nearest"`, and requires `key` whenever `svd="lowrank"` or `target \ plan`
-  is non-empty.
+  is non-empty. Quantization and SVD compile per shape with a counted refinement loop, and each layer finishes before
+  the next transfer to bound device scratch.
 
 ## Verification
 

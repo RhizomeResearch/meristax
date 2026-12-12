@@ -13,6 +13,7 @@ import lignax
 import pytest
 
 import meristax.finetune as mxft
+import meristax.quantize as mxq
 from finetune.fixtures import FLAT_GRAPH_BUFFERS, FlatGraphModel, flat_graph_tagger
 from meristax.core import parameters
 from meristax.core.emamodel import update_ema_model
@@ -392,6 +393,66 @@ def test_selectors_layerscale_glob_does_not_collide_with_qarray_scale():
     )
     assert len(kept) == 2
     assert all(info.path[-3:] == ("qkv", "weight", "scale") for info in kept)
+
+
+def test_fixed_code_tuning_rejects_latents_and_unsupported_formats():
+    model = eqx.nn.Linear(32, 8, key=jr.key(9))
+    plan = mxq.weight_plan(model, lignax.presets.make_nf4(16), min_in_features=16)
+    qat = lignax.prepare(model, plan)
+    with pytest.raises(ValueError, match="lignax.convert"):
+        mxq.prepare_fixed_codes(qat)
+    with pytest.raises(ValueError, match="integer"):
+        mxq.prepare_fixed_codes(lignax.convert(qat))
+
+
+@pytest.mark.parametrize("train_zero_points", [False, True])
+def test_fixed_code_tuning_preserves_codes_and_dequantization_gradients(
+    train_zero_points,
+):
+    base = eqx.nn.Linear(8, 1, use_bias=False, key=jr.key(0))
+    spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            lignax.IntFormat(bits=4, signed=True),
+            (lignax.ScaleLevel(lignax.Block(-1, 8), "float32", False),),
+        ),
+        range=lignax.MinMax(),
+    )
+    weight = jnp.array([[-7.0, -4.0, -3.0, -1.0, 0.0, 2.0, 6.0, 8.0]])
+    q = lignax.quantize(weight, spec)
+    model = mxq.prepare_fixed_codes(
+        eqx.tree_at(lambda m: m.weight, base, q), train_zero_points=train_zero_points
+    )
+    plan = mxft.prepare_finetune(model, trainable=mxft.quant_scales_trainable_spec())
+    assert plan.report.trainable_params == 1 + train_zero_points
+    assert sum(plan.report.frozen_by_label.values()) == 8
+    assert (
+        sum(
+            x.size
+            for x in jax.tree.leaves(model)
+            if jnp.issubdtype(x.dtype, jnp.floating)
+        )
+        == 2 + train_zero_points
+    )
+
+    def loss(p, frozen, checkpoint):
+        m = eqx.combine(p, frozen)
+        return mxq.call_resolved(
+            m, lambda layer: layer(jnp.ones(8))[0], checkpoint=checkpoint
+        )
+
+    run = eqx.filter_jit(eqx.filter_value_and_grad(loss))
+    params = eqx.tree_at(lambda m: m.weight.scale, plan.trainable, q.scale * 1.17)
+    for checkpoint in (False, True):
+        y, grad = run(params, plan.frozen, checkpoint)
+        assert jnp.allclose(y, weight.sum() * 1.17)
+        assert jnp.allclose(grad.weight.scale, weight.sum())
+        if train_zero_points:
+            assert jnp.allclose(grad.weight.zero_point, -8 * 1.17)
+        else:
+            assert grad.weight.zero_point is None
+    frozen = mxq.freeze_codes(plan.combine(params))
+    assert jnp.array_equal(frozen.weight.values, q.values)
+    assert jnp.allclose(frozen.weight.dequantize(), weight * 1.17)
 
 
 def test_role_precedence_disjoint_llrd_groups_and_scale_only_selection():

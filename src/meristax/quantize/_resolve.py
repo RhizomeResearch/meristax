@@ -159,11 +159,9 @@ def call_resolved[M: eqx.Module, R](
     if not checkpoint:
         return fn(resolve_unwrapped(model, key=key, partition_axes=partition_axes))
 
-    import lignax
-
     stashed, selected = _stash_selected_projections(model)
     if has_quantized_nodes(stashed):
-        stashed = lignax.resolve(stashed, key=key, partition_axes=partition_axes)
+        stashed = resolve_unwrapped(stashed, key=key, partition_axes=partition_axes)
 
     if not selected:
         return fn(stashed)

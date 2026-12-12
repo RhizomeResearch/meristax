@@ -66,11 +66,12 @@ its submodule.
 - `[_quantize.py]`: shared lazy `lignax` bridge that checks `"lignax" in sys.modules` before importing `lignax`:
   `REMAT_SAVE_NAME` (the `jax.ad_checkpoint.checkpoint_name` tag preserved across `call_resolved` remat boundaries),
   `QARRAY_CHILD_FIELDS`, `iter_qarray_children`, `is_qarray`, `is_fake_quantized`, `is_quantized_weight`,
-  `is_resolution_wrapper`, `is_peft_wrapper`, `has_peft_wrappers`, `has_quantized_nodes`,
+  `is_resolution_wrapper`, `is_fixed_code_weight`, `is_peft_wrapper`, `has_peft_wrappers`, `has_quantized_nodes`,
   `has_unwrapped_quantized_nodes`, `resolve_unwrapped` (resolves unwrapped quantized leaves via `lignax.resolve` while
-  preserving existing resolution wrappers), `require_unpacked_qarray`, `logical_weight_shape`, `logical_weight_dtype`,
-  `logical_owner_slot`, `evaluate_tagger`, `logical_param_count`, `materialize_weight_deterministic`,
-  `canonical_quantized_bytes`, and `extract_quantization_fingerprint`.
+  preserving existing resolution wrappers and differentiating the scales of fixed-code weights),
+  `require_unpacked_qarray`, `logical_weight_shape`, `logical_weight_dtype`, `logical_owner_slot`, `evaluate_tagger`,
+  `logical_param_count`, `materialize_weight_deterministic`, `canonical_quantized_bytes`, and
+  `extract_quantization_fingerprint`.
 - `[factory.py:build_model_variant]`:
   `build_model_variant(model_cls, registry, variant, *, pretrained=False, inference_mode=True, key=None, deepcopy_cfg=False, pretrained_identifiers=None, pretrained_label=None, allow_pretrained_overrides=True, dtype=None, device=None, ignore_mismatched_head=False, verify=None, revision=None, limits=None, **overrides)`.
   - It builds `model_cls(**(base_cfg | variant_cfg | overrides), key=key)`, where `registry[variant]` is the pair

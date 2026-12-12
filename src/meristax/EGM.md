@@ -21,8 +21,8 @@ The subpackages layer as follows:
 - `finetune` operates on any of those models: trainable selection, PEFT wrappers, heads, merging, and delta
   serialization.
 - `quantize` integrates with `lignax` (`>=0.1.1,<0.2.0`): Equinox-aware `weight_plan`, per-layer rematerialized
-  `call_resolved`, and host-streamed `apply_loftq`. Imported explicitly as `meristax.quantize` (`mxq`);
-  `import meristax` and pure-float paths never import `lignax`.
+  `call_resolved`, fixed-code tuning with `prepare_fixed_codes` and `freeze_codes`, and streamed `apply_loftq`. Imported
+  explicitly as `meristax.quantize` (`mxq`); `import meristax` and pure-float paths never import `lignax`.
 - `conversion` ports PyTorch weights into Equinox models for the maintainer scripts in the repository's `models/`
   directory.
 
@@ -95,8 +95,9 @@ local path) and reads the files `[_hub.py:fetch_checkpoint]` puts in the Hugging
     `read_tensors` (one handle, one tensor at a time, invoking `put(name, array)`; with `expected_digest` it hashes the
     whole file as it reads, so the bytes checked are the bytes used), `read_exact` (64-byte-aligned host buffers),
     `write_safetensors(path, tensors, metadata, *, digest=None)`, `_host_array` (non-caching accelerator-to-CPU host
-    transfer supporting `.to_host_array()` writer proxies), `require_storable_dtype`, `plan_shards` (validates
-    `max_shard_bytes`), `shard_name` and `tensor_bytes`. `serialization.py` and `finetune/serialization.py` use it.
+    transfer through a disposable device leaf, supporting `.to_host_array()` writer proxies), `require_storable_dtype`,
+    `plan_shards` (validates `max_shard_bytes`), `shard_name` and `tensor_bytes`. `serialization.py` and
+    `finetune/serialization.py` use it.
   - `[_io.py]`: `sha256_file` (`hashlib.file_digest`), `read_verified`, `require_digest` (SHA-256, or a git blob SHA-1
     for small git-stored Hub files), `new_digest`, `validate_sha256`, `require_sha256`, the `.sha256` record helpers
     (`sha256_record_path`, `read_sha256_record`, `write_sha256_record`, `verify_cached_file`, which returns
@@ -137,13 +138,13 @@ local path) and reads the files `[_hub.py:fetch_checkpoint]` puts in the Hugging
   - quantized checkpoints pack sub-byte (`bits <= 4`) `QArray.values` into `uint8` lanes and widen sub-byte
     `QArray.zero_point` to `int8`/`uint8` one leaf at a time on host (`_PackedValuesProxy`, `_WidenedZeroPointProxy`)
     after checking concreteness and aliasing on the original arrays (`[serialization.py:_require_concrete_unaliased]`),
-    verifying exact Meristax-to-Lignax key-path bijection, and rejecting `FakeQuantized`, `QArray(packed=True)`, 0-D
-    sub-byte `QArray`, and quantized models holding `_is_peft_wrapper` submodules (`ValueError`). On inspect and load,
-    `[serialization.py:_validate_quantization_headers]` validates packed wire headers, rejects stray headers under
-    quantized paths, and enforces unpacked `CheckpointLimits` before reading tensor payloads; host decoding validates
-    trailing pad bits and code bounds, unpacks into 64-byte-aligned host buffers, preserves exact stored `QArray` leaf
-    dtypes under `dtype=` (updating `QArray.compute_dtype` via `lignax.with_compute_dtype`), and never imports `lignax`
-    on pure-float checkpoints;
+    verifying exact Meristax-to-Lignax key-path bijection, and rejecting active fixed-code tuning weights,
+    `FakeQuantized`, `QArray(packed=True)`, 0-D sub-byte `QArray`, and quantized models holding `_is_peft_wrapper`
+    submodules (`ValueError`). On inspect and load, `[serialization.py:_validate_quantization_headers]` validates packed
+    wire headers, rejects stray headers under quantized paths, and enforces unpacked `CheckpointLimits` before reading
+    tensor payloads; host decoding validates trailing pad bits and code bounds, unpacks into 64-byte-aligned host
+    buffers, preserves exact stored `QArray` leaf dtypes under `dtype=` (updating `QArray.compute_dtype` via
+    `lignax.with_compute_dtype`), and never imports `lignax` on pure-float checkpoints;
   - each weight file's `safetensors` metadata holds `format`, `format_version`, `model_signature` (`sha256:` over the
     sorted tensor names and shapes, not dtypes, so a bfloat16 copy keeps its signature; `[serialization.py:_signature]`
     over `[core/paths.py:named_arrays]`), `config_sha256` (binding it to its `config.json`) and `architecture`, plus

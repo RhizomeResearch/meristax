@@ -26,10 +26,12 @@ def quant_scales_trainable_spec(
     train_norm: bool = False,
     train_bias: bool = False,
 ) -> TrainableSpec:
-    """Return a ``TrainableSpec`` for scale-only QAT (EfficientQAT E2E-QP).
+    """Return a ``TrainableSpec`` for learned quantization parameters.
 
     Targets learned quantization scale and zero-point leaves while keeping task
-    heads frozen by default unless ``train_head=True`` is requested.
+    heads frozen by default unless ``train_head=True`` is requested. Fake
+    quantization still recomputes codes. For fixed integer codes use
+    ``meristax.quantize.prepare_fixed_codes`` on the converted model first.
     """
 
     return TrainableSpec(

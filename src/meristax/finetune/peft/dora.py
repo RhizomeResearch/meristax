@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import ClassVar, Literal
 
@@ -26,6 +27,10 @@ from . import _common
 from ._compat import linear_weight_dtype
 from .base import get_path, iter_wrappers, map_wrappers
 from .lora import ScalingMode, _init_lora, _scaling
+
+# A single small direction is cheaper than dispatching a cancellation check
+# and several contractions. Cap that fast path at 2 MiB of working storage.
+_DIRECT_NORM_BYTES = 2 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -121,18 +126,27 @@ class DoRALinear(eqx.Module):
             preferred_element_type=jnp.result_type(dtype, jnp.float32),
         )
         direction = self.base.weight + self.scaling * delta
-        return (direction * self._magnitude_scale()[:, None]).astype(
+        # Differentiating two separately rounded directions can leave a
+        # spurious gradient when the base and adapter nearly cancel.
+        return (direction * self._magnitude_scale(direction)[:, None]).astype(
             jnp.result_type(dtype, self.magnitude)
         )
 
-    def _magnitude_scale(self) -> jax.Array:
-        # Round the norm like the stored initial magnitude so a zero adapter
-        # reproduces the base projection. Form their ratio in working precision.
+    def _magnitude_scale(self, direction: jax.Array | None = None) -> jax.Array:
         dtype = jnp.result_type(self.magnitude, jnp.float32)
-        norm = self._direction_norm()
-        rounded = norm.astype(self.magnitude.dtype).astype(dtype)
-        norm = jnp.where(jnp.isfinite(rounded), rounded, norm)
-        return self.magnitude.astype(dtype) / jnp.maximum(norm, self.eps)
+        norm = self._direction_norm(direction)
+        magnitude = self.magnitude.astype(dtype)
+        # Compare in storage precision. XLA can elide a round trip through
+        # BF16, and even x / x can differ from one on accelerators.
+        same = norm.astype(self.magnitude.dtype) == self.magnitude
+        ratio = magnitude / jnp.maximum(norm, self.eps)
+        identity = (
+            same
+            & jnp.all(self.lora_B == 0, axis=1)
+            & jnp.isfinite(magnitude)
+            & (norm >= self.eps)
+        )
+        return ratio + jax.lax.stop_gradient(jnp.where(identity, 1 - ratio, 0))
 
     @property
     def _needs_key(self) -> bool:
@@ -146,37 +160,61 @@ class DoRALinear(eqx.Module):
         key: jax.Array | None = None,
         inference: bool | None = None,
     ) -> jax.Array:
+        # XLA can elide the BF16 rounding of a decoded weight when the
+        # direct norm and projection both consume it in FP32.
+        layer = self
+        if self._direct_norm and self.base.weight.dtype.itemsize < 4:
+            layer = eqx.tree_at(
+                lambda m: m.base.weight,
+                self,
+                jax.lax.optimization_barrier(self.base.weight),
+            )
         low_rank_input = (
-            _common.wrapper_dropout(x, self.dropout, key)
-            if self.dropout > 0.0 and not inference
+            _common.wrapper_dropout(x, layer.dropout, key)
+            if layer.dropout > 0.0 and not inference
             else x
         )
         dtype = jnp.result_type(
-            x, self.base.weight, self.lora_A, self.lora_B, jnp.float32
+            x, layer.base.weight, layer.lora_A, layer.lora_B, jnp.float32
         )
-        base = jax.ad_checkpoint.checkpoint_name(
-            jnp.matmul(self.base.weight, x, preferred_element_type=dtype),
-            REMAT_SAVE_NAME,
-        )
-        hidden = jnp.matmul(self.lora_A, low_rank_input, preferred_element_type=dtype)
-        delta = (self.lora_B @ hidden) * self.scaling
-        scale = self._magnitude_scale()
+        hidden = jnp.matmul(layer.lora_A, low_rank_input, preferred_element_type=dtype)
+        delta = (layer.lora_B @ hidden) * layer.scaling
+        scale = layer._magnitude_scale()
+
+        def project():
+            return jnp.matmul(layer.base.weight, x, preferred_element_type=dtype)
+
+        bias = layer.base.bias
+        if bias is not None and jnp.result_type(layer.base.weight, x) != dtype:
+            # Native bias fusion varies between GEMV and GEMM. Select one
+            # projection per layer and retain both adapter derivatives.
+            native = jnp.all(scale == 1) & jnp.all(layer.lora_B == 0)
+            base = jax.lax.cond(native, lambda: layer.base(x).astype(dtype), project)
+            # Cancel the scaled bias in the native branch, including its
+            # contribution to the magnitude gradient.
+            bias = jnp.where(native, (1 - scale) * bias, bias)
+        else:
+            base = project()
+        base = jax.ad_checkpoint.checkpoint_name(base, REMAT_SAVE_NAME)
         y = scale * (base + delta)
-        if self.base.bias is not None:
-            y = y + self.base.bias
-        if jnp.result_type(self.base.weight, x) != dtype:
-            # At identity, match the native low-precision dot and fused bias.
-            # Only correct rounding in the forward pass: the adapter and its
-            # magnitude must still receive their first gradient.
-            native = self.base(x)
-            identity = (scale == 1) & (delta == 0) & jnp.isfinite(native)
-            y = y + jax.lax.stop_gradient(jnp.where(identity, native - y, 0))
+        if bias is not None:
+            y = y + bias
         return _common.as_activation(y, x)
 
-    def _direction_norm(self) -> jax.Array:
+    @property
+    def _direct_norm(self) -> bool:
+        dtype = jnp.promote_types(self.base.weight.dtype, jnp.float32)
+        return (
+            self.norm_impl == "dense"
+            or self.base.weight.size * dtype.itemsize <= _DIRECT_NORM_BYTES
+        )
+
+    def _direction_norm(self, direction: jax.Array | None = None) -> jax.Array:
         """Row norms of the adapted weight in at least FP32."""
         acc_dtype = jnp.promote_types(self.base.weight.dtype, jnp.float32)
-        if self.norm_impl == "dense":
+        if direction is not None:
+            direction_norm = l2_norm(direction, axis=1)
+        elif self._direct_norm:
             weight = self.base.weight.astype(acc_dtype)
             lora_A = self.lora_A.astype(acc_dtype)
             lora_B = self.lora_B.astype(acc_dtype)
@@ -292,7 +330,7 @@ def _factored_norm(
     """Row norms of ``weight + scaling * lora_B @ lora_A`` without forming it."""
 
     base_sq = jax.ad_checkpoint.checkpoint_name(
-        jnp.einsum("ij,ij->i", weight, weight, preferred_element_type=acc_dtype),
+        jnp.sum(jnp.square(weight.astype(acc_dtype)), axis=1),
         REMAT_SAVE_NAME,
     )
     base_cross = jax.ad_checkpoint.checkpoint_name(
@@ -308,7 +346,31 @@ def _factored_norm(
     gram = lora_A_acc @ lora_A_acc.T
     cross = 2.0 * scaling * jnp.sum(lora_B_acc * base_cross, axis=1)
     delta_sq = (scaling**2) * jnp.einsum("or,rs,os->o", lora_B_acc, gram, lora_B_acc)
-    return sqrt_nonnegative(jnp.maximum(base_sq + cross + delta_sq, 0.0))
+    squared = base_sq + cross + delta_sq
+    # Subtracting nearly equal terms destroys the residual and its gradient.
+    # Recompute affected layers in row tiles, keeping dense scratch bounded.
+    cancellation = squared < 1e-3 * (base_sq + delta_sq)
+
+    def direct_norm():
+        rows = math.gcd(weight.shape[0], 64)
+
+        @jax.checkpoint
+        def tile_norm(tile):
+            w, b = tile
+            direction = w.astype(acc_dtype) + (b @ lora_A_acc) * scaling
+            return l2_norm(direction, axis=1)
+
+        tiles = (
+            weight.reshape(-1, rows, weight.shape[1]),
+            lora_B_acc.reshape(-1, rows, lora_B_acc.shape[1]),
+        )
+        return jax.lax.map(tile_norm, tiles).reshape(-1)
+
+    return jax.lax.cond(
+        jnp.any(cancellation),
+        direct_norm,
+        lambda: sqrt_nonnegative(squared),
+    )
 
 
 def _init_magnitude(base: eqx.nn.Linear, magnitude_init: str) -> jax.Array:

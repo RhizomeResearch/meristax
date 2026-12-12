@@ -166,6 +166,23 @@ def _assert_qarrays_exact(actual: Any, expected: Any) -> None:
             np.testing.assert_array_equal(np.asarray(a), np.asarray(e))
 
 
+def test_fixed_code_export_round_trips_without_requantizing(tmp_path: Path):
+    base = eqx.nn.Linear(32, 8, key=jr.key(3))
+    spec = _channel_qspec(lignax.IntFormat(bits=4, signed=True))
+    weight = lignax.quantize(base.weight, spec)
+    model = eqx.tree_at(lambda m: m.weight, base, weight)
+    tuning = mxq.prepare_fixed_codes(model)
+    with pytest.raises(ValueError, match="freeze_codes"):
+        save_model(tmp_path / "training", tuning, {})
+    updated = eqx.tree_at(lambda m: m.weight.scale, tuning, weight.scale * 1.17)
+    deployed = mxq.freeze_codes(updated)
+    path = save_model(tmp_path / "deployed", deployed, {})
+    loaded = load_weights(base, path=path)
+    assert jnp.array_equal(loaded.weight.values, weight.values)
+    assert jnp.array_equal(loaded.weight.scale, weight.scale * 1.17)
+    assert jnp.allclose(loaded.weight.dequantize(), weight.dequantize() * 1.17)
+
+
 def test_host_codec_bit_identity_alignment_and_float_checkpoints_untouched(
     tmp_path: Path,
 ) -> None:

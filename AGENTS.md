@@ -92,6 +92,8 @@ devenv shell -- uv run pytest -q                                                
   `devenv shell -- bash -c 'export LD_LIBRARY_PATH=/run/opengl-driver/lib:$LD_LIBRARY_PATH; uv run --with "jax[cuda12]==0.11.2" pytest ...'`,
   and set `JAX_DEFAULT_MATMUL_PRECISION=highest` on GPU when checking `float32` parity (avoiding TF32). On CPU, never
   assert bit-identity between eager and `jit`/`vmap` outputs (XLA transpose and FMA rewrites vary across CPU families).
+- **Accelerator checkpoints:** Even `jax.device_put(array, cpu)` can retain an unpacked host copy on the original device
+  array. Use `_host_array` for one-leaf transfers and check host memory growth across repeated layers.
 - **Physical multi-GPU BatchNorm parity:**
   `tests/vision/test_pmt.py::test_reference_batchnorm_synchronizes_across_devices` forces two CPU devices. To check the
   same outputs, gradients and running state on hardware, run

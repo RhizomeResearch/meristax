@@ -66,6 +66,7 @@ from meristax.core._quantize import (
     has_peft_wrappers,
     has_quantized_nodes,
     is_fake_quantized,
+    is_fixed_code_weight,
     is_qarray,
     iter_qarray_children,
     require_unpacked_qarray,
@@ -1608,8 +1609,14 @@ def _decode_quant_host(
     raise ValueError(f"Unknown quantization host codec {codec.kind!r} for {name!r}.")
 
 
-def _reject_fake_quantized(tree: Any, *, context: str) -> None:
-    for key_path, leaf in jtu.tree_leaves_with_path(tree, is_leaf=is_fake_quantized):
+def _reject_training_weights(tree: Any, *, context: str) -> None:
+    for key_path, leaf in jtu.tree_leaves_with_path(
+        tree, is_leaf=lambda x: is_fake_quantized(x) or is_fixed_code_weight(x)
+    ):
+        if is_fixed_code_weight(leaf):
+            raise ValueError(
+                f"Call meristax.quantize.freeze_codes(model) before {context}."
+            )
         if is_fake_quantized(leaf):
             loc = f" at {tensor_name(key_path)!r}" if key_path else ""
             raise ValueError(
@@ -1622,7 +1629,7 @@ def _validate_quantized_model_for_save(model: Any) -> None:
     import lignax
     import lignax.paths
 
-    _reject_fake_quantized(model, context="saving a checkpoint")
+    _reject_training_weights(model, context="saving a checkpoint")
     require_unpacked_qarray(model)
     if has_peft_wrappers(model):
         raise ValueError(
@@ -1958,7 +1965,7 @@ def _prepare_quantized_template(
     tagger: Tagger | None,
 ) -> tuple[Any, Any | None, dict[str, tuple[str, tuple[Any, ...]]], frozenset[str]]:
     if has_quantized_nodes(template):
-        _reject_fake_quantized(template, context="loading a checkpoint")
+        _reject_training_weights(template, context="loading a checkpoint")
         require_unpacked_qarray(template)
     manifest = checkpoint.quant_manifest
     if manifest is None:

@@ -185,7 +185,9 @@ def test_dora_magnitude_init_base_weight_norm(tiny_vision_transformer):
     )
 
 
-def test_dora_factored_norm_matches_dense_norm(tiny_vision_transformer):
+def test_dora_factored_norm_matches_dense_norm(tiny_vision_transformer, monkeypatch):
+    # Keep the tiny fixture on the same contraction path as large projections.
+    monkeypatch.setattr("meristax.finetune.peft.dora._DIRECT_NORM_BYTES", 0)
     x = jnp.ones((4,), dtype=jnp.float32)
     dense = mxft.apply_dora(
         tiny_vision_transformer,

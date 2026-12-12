@@ -24,8 +24,8 @@ to its rights holders and is not covered by Meristax's licenses.*
 - **Segmentation.** EoMT and PMT mask transformers, query-segmentation losses, and SAM 3.1 concept segmentation,
   interactive prompts, and video tracking ([segmentation](docs/segmentation.md), [SAM 3.1](docs/sam3.md)).
 - **Quantization (QAT, QLoRA, QDoRA, LoftQ).** Declarative `lignax` weight plans, per-layer rematerialized resolution
-  (`meristax.quantize`), QAT learned-scale routing, QLoRA/QDoRA/LoftQ adapters, and host-streamed packed `safetensors`
-  checkpoints ([quantization](docs/quantization.md)).
+  (`meristax.quantize`), learned-scale QAT and fixed-code tuning, QLoRA/QDoRA/LoftQ adapters, and host-streamed packed
+  `safetensors` checkpoints ([quantization](docs/quantization.md)).
 - **Fine-tuning on any Equinox model.** Trainability plans, layer-wise learning-rate decay, LoRA, DoRA, adapters,
   prompts and other PEFT methods, heads and probes, regularizers, model merging, and delta checkpoints
   ([fine-tuning](docs/finetuning/index.md)).

@@ -297,16 +297,19 @@ VPT, P-Tuning v2), and BitFit.
   computed in float32 [adapters.py:AdapterFusion] [prefix.py:PrefixAttention] [lora.py:LoRAFALinear]
   [lora.py:AdaLoRAModule] [adapters.py:OrthogonalLinear]. The LoRA-FA custom-VJP update casts A, B, `x`, the scaling,
   and the correction matrix to at least float32 (the hand-written cotangents need one dtype, and the corrected gradient
-  divides by `scaling**2`), DoRA row norms and the initial magnitude are computed in at least float32 and returned in
-  the magnitude dtype (so a wrapper is its base at initialization in bfloat16). DoRA divides magnitude by guarded norm
-  in wide precision before scaling projected activations or merged weights. Unchanged rows reproduce the native
-  low-precision dot and bias rounding while retaining adapter and magnitude gradients. Base-norm initialization stores
-  the magnitude in the base dtype, so initial row norms must fit that dtype. Zero rows have a finite norm derivative.
-  The OFT Cayley solve runs in at least float32 and is cast back to the skew dtype. `RandLoRALinear.delta_weight` and
-  `FourierFTLinear.delta_weight` (whose inverse DFT runs in at least complex64, cast back to the coefficient dtype) keep
-  the adapter's dtype, and `OrthogonalLinear.effective_weight` multiplies the base weight by the rotation without a
-  cast, so it returns their promoted dtype (float32 for a bfloat16 skew over a float32 base); merges cast to the base
-  weight dtype [lora.py:LoRAFALinear] [dora.py:DoRALinear] [dora.py:\_init_magnitude] [adapters.py:\_cayley]
+  divides by `scaling**2`), DoRA row norms use at least float32. Directions up to 2 MiB use a single direct norm. Larger
+  weights fall back to direct row tiles when the factored expansion risks cancellation. Direct projection and norm share
+  a rounding barrier for decoded low-precision weights. Materialized weights reuse their direction for the norm to avoid
+  subtracting separately rounded gradients. Unchanged low-precision layers with bias select the native projection to
+  preserve backend-specific fusion. DoRA divides magnitude by guarded norm in wide precision before scaling projected
+  activations or merged weights. Unchanged rows reproduce the native low-precision dot and bias rounding while retaining
+  adapter and magnitude gradients. Base-norm initialization stores the magnitude in the base dtype, so initial row norms
+  must fit that dtype. Zero rows have a finite norm derivative. The OFT Cayley solve runs in at least float32 and is
+  cast back to the skew dtype. `RandLoRALinear.delta_weight` and `FourierFTLinear.delta_weight` (whose inverse DFT runs
+  in at least complex64, cast back to the coefficient dtype) keep the adapter's dtype, and
+  `OrthogonalLinear.effective_weight` multiplies the base weight by the rotation without a cast, so it returns their
+  promoted dtype (float32 for a bfloat16 skew over a float32 base); merges cast to the base weight dtype
+  [lora.py:LoRAFALinear] [dora.py:DoRALinear] [dora.py:\_init_magnitude] [adapters.py:\_cayley]
   [lora.py:RandLoRALinear.delta_weight] [lora.py:FourierFTLinear.delta_weight]
   [adapters.py:OrthogonalLinear.effective_weight]
 - When the base attention has `implementation == "cudnn"`, `PrefixAttention` calls `_fused_attention` instead of the

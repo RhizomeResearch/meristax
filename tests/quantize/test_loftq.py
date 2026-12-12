@@ -276,14 +276,15 @@ def test_loftq_four_partitions_compute_dtype_and_device_placement():
     with pytest.raises(ValueError, match="key"):
         mxq.apply_loftq(model_bf16, plan, cfg, num_iters=1, svd="full", key=None)
 
-    cpu_dev = jax.devices()[0]
+    target_device = jax.devices()[0]
+    model_bf16 = jax.device_put(model_bf16, jax.devices("cpu")[0])
     out_bf16 = mxq.apply_loftq(
         model_bf16,
         plan,
         cfg,
         num_iters=2,
         svd="full",
-        device=cpu_dev,
+        device=target_device,
         key=jr.PRNGKey(21),
     )
     # 1. target ∩ plan: LoftQ quantized + LoRA in BF16 compute_dtype
@@ -304,7 +305,7 @@ def test_loftq_four_partitions_compute_dtype_and_device_placement():
     # 4. All array leaves placed on target device
     for leaf in jtu.tree_leaves(out_bf16):
         if eqx.is_array(leaf):
-            assert cpu_dev in leaf.devices()
+            assert target_device in leaf.devices()
 
     # Explicit compute_dtype=jnp.float32 overrides BF16
     out_fp32_cd = mxq.apply_loftq(
@@ -496,6 +497,7 @@ with jax.default_device(d0):
 """
     env = {
         **os.environ,
+        "JAX_PLATFORMS": "cpu",
         "XLA_FLAGS": "--xla_force_host_platform_device_count=2",
     }
     proc = subprocess.run(

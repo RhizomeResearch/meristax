@@ -399,6 +399,116 @@ def test_all_peft_methods_on_quantized_bases(use_bias: bool, spec: lignax.QSpec)
     _assert_peft_step_finite(m_conv, jr.normal(jr.PRNGKey(16), (8, 6, 6)))
 
 
+@pytest.mark.parametrize("policy", ["full", "detached"])
+@pytest.mark.parametrize("residual", [0.0, 1e-4])
+def test_factored_norm_preserves_cancelling_rows_and_gradients(policy, residual):
+    # Exercise multiple direct tiles inside the factored implementation.
+    base = eqx.nn.Linear(1024, 576, use_bias=False, key=jr.key(32))
+    w = lignax.quantize(base.weight, lignax.presets.nf4).dequantize()
+    base = eqx.tree_at(lambda m: m.weight, base, w)
+    layer = DoRALinear(
+        base,
+        rank=1,
+        alpha=1,
+        scaling="alpha_over_r",
+        dropout=0,
+        eps=1e-6,
+        train_base=False,
+        mergeable=True,
+        norm_impl="factored",
+        norm_gradient=policy,
+        # Put the small residual in A so a fused multiply-add and separately
+        # rounded product agree on the reference direction.
+        lora_A=-w[1:2] * (1 - residual),
+        lora_B=jnp.zeros((w.shape[0], 1)).at[1, 0].set(1),
+        key=jr.key(0),
+    )
+
+    def objective(a, b, *, dense):
+        adapted = eqx.tree_at(lambda m: (m.lora_A, m.lora_B), layer, (a, b))
+        if dense:
+            direction = w + b @ a
+            norm = jnp.sqrt(jnp.maximum(jnp.sum(direction**2, axis=1), layer.eps**2))
+            if policy == "detached":
+                norm = jax.lax.stop_gradient(norm)
+            return jnp.sum(direction * (layer.magnitude / norm)[:, None] * w)
+        return jnp.sum(adapted.weight() * w)
+
+    run = jax.jit(
+        jax.value_and_grad(objective, argnums=(0, 1)), static_argnames="dense"
+    )
+    actual = run(layer.lora_A, layer.lora_B, dense=False)
+    reference = run(layer.lora_A, layer.lora_B, dense=True)
+    for result, expected in zip(
+        jax.tree.leaves(actual), jax.tree.leaves(reference), strict=True
+    ):
+        assert jnp.allclose(result, expected, rtol=2e-4, atol=1e-3)
+
+    def row_norm(a, b):
+        adapted = eqx.tree_at(lambda m: (m.lora_A, m.lora_B), layer, (a, b))
+        return adapted._direction_norm()[1]
+
+    norm, (da, db) = jax.jit(jax.value_and_grad(row_norm, argnums=(0, 1)))(
+        layer.lora_A, layer.lora_B
+    )
+    direction = w[1] + layer.lora_A[0]
+    length = jnp.linalg.norm(direction)
+    unit = (
+        direction / length
+        if residual and policy == "full"
+        else jnp.zeros_like(direction)
+    )
+    assert jnp.allclose(norm, length, rtol=2e-4, atol=1e-7)
+    assert jnp.allclose(da, layer.lora_B[1] * unit, rtol=2e-4, atol=1e-6)
+    assert jnp.allclose(db[1], layer.lora_A @ unit, rtol=2e-4, atol=1e-6)
+
+    output = eqx.filter_jit(lambda m, x: m(x))(layer, w[1])[1]
+    expected = 0 if residual == 0 else jnp.sum(w[1] ** 2)
+    assert jnp.allclose(output, expected, atol=5e-4)
+
+
+@pytest.mark.parametrize("bias_dtype", [None, jnp.bfloat16, jnp.float32])
+def test_qdora_bf16_native_projection_and_first_gradients(bias_dtype):
+    base = eqx.nn.Linear(512, 64, use_bias=bias_dtype is not None, key=jr.key(0))
+    if bias_dtype is not None:
+        base = eqx.tree_at(lambda m: m.bias, base, base.bias.astype(bias_dtype))
+    base = eqx.tree_at(
+        lambda m: m.weight,
+        base,
+        lignax.quantize(base.weight, lignax.presets.nf4, compute_dtype=jnp.bfloat16),
+    )
+    quantized = apply_dora(
+        base,
+        DoRAConfig(rank=4, target=TargetSpec(include=("weight",))),
+        key=jr.key(1),
+    )
+    layer = lignax.resolve(quantized)
+    x = jr.normal(jr.key(2), (3, 512), dtype=jnp.bfloat16)
+
+    def evaluate(m, inputs):
+        return (
+            m._magnitude_scale(),
+            jax.vmap(m)(inputs),
+            jax.vmap(m.base)(inputs).astype(inputs.dtype),
+        )
+
+    for run in (evaluate, eqx.filter_jit(evaluate)):
+        scale, result, expected = run(layer, x)
+        assert jnp.all(scale == 1)
+        assert jnp.array_equal(result, expected)
+
+    @eqx.filter_jit
+    def single(model, value):
+        resolved = lignax.resolve(model)
+        return resolved(value), resolved.base(value).astype(value.dtype)
+
+    result, expected = single(quantized, x[0])
+    assert jnp.array_equal(result, expected)
+    grad = eqx.filter_jit(eqx.filter_grad(lambda m: jnp.sum(jax.vmap(m)(x))))(layer)
+    assert jnp.any(grad.lora_B != 0)
+    assert jnp.any(grad.magnitude != 0)
+
+
 def test_qdora_auto_factored_step0_stochastic_and_x64():
     k = jr.PRNGKey(21)
     float_model = _TinyTokenModel(dim=32, num_heads=4, depth=1, key=k)
@@ -455,6 +565,17 @@ def test_qdora_auto_factored_step0_stochastic_and_x64():
     base_bf16_out = lignax.resolve(q_model_bf16)(tokens)
     dora_bf16_out = lignax.resolve(dora_bf16)(tokens)
     assert jnp.allclose(dora_bf16_out, base_bf16_out, atol=1e-5)
+
+    from meristax.quantize import call_resolved
+
+    @eqx.filter_jit
+    def forward(model, checkpoint):
+        return call_resolved(model, lambda m: m(tokens), checkpoint=checkpoint)
+
+    for checkpoint in (False, True):
+        assert jnp.allclose(
+            forward(q_model_bf16, checkpoint), forward(dora_bf16, checkpoint), atol=1e-5
+        )
 
     # Deterministic init on stochastic FakeQuantized (no quantization key needed!)
     stoch_spec = dataclasses.replace(

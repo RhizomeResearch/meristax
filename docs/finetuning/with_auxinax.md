@@ -716,10 +716,12 @@ Learned quantization scales and zero-points are labeled `quant_scale_no_decay` a
 (`weight_decay=False`) and automatically route to zero-decay FP32 AdamW even inside structured matrix optimizers
 (`muon_adam_from_plan`) or low-precision moment policies (`PrecisionConfig(moment_dtype=jnp.bfloat16)`).
 
-- **ParetoQ zero-decay latents and scale cooldowns:** pass `axft.GroupRule(tag="quant.latent", weight_decay_value=0.0)`
-  to disable weight decay on quantized master weights, and `axft.GroupRule(tag="quant.scale", freeze_after_steps=...)`
-  (or `freeze_after_fraction=...`) to freeze quantizer scales after a cooldown horizon.
-- **Scale-only fine-tuning (E2E-QP):** `mxft.quant_scales_trainable_spec()` isolates learned scales and zero-points.
+- **Zero-decay latents and scale cooldowns:** pass `axft.GroupRule(tag="quant.latent", weight_decay_value=0.0)` to
+  disable weight decay on quantized master weights, and `axft.GroupRule(tag="quant.scale", freeze_after_steps=...)` (or
+  `freeze_after_fraction=...`) to freeze quantizer scales after a cooldown horizon.
+- **Scale tuning.** `mxft.quant_scales_trainable_spec()` isolates learned scales and zero points. Fake quantization
+  recomputes integer codes. For [fixed-code tuning](../quantization.md#fixed-code-scale-tuning), first call
+  `mxq.prepare_fixed_codes` on a converted integer model.
 - **Feasibility projection and stochastic QAT:** pass `project_params_fn=` to `axft.compile_optimizer` to clamp or
   project parameters after each applied update, and pass `pass_quantization_key=True` to
   `axft.make_finetune_update_step` (or `make_finetune_sam_step`) to forward Auxinax's dedicated `"quantization"` RNG
@@ -731,7 +733,7 @@ Learned quantization scales and zero-points are labeled `quant_scale_no_decay` a
 import lignax
 import meristax.quantize as mxq
 
-lsq_plus_stoch = lignax.QSpec(
+asymmetric_w4_stoch = lignax.QSpec(
     encoding=lignax.Encoding(
         format=lignax.IntFormat(bits=4, signed=True),
         scales=(
@@ -745,13 +747,13 @@ lsq_plus_stoch = lignax.QSpec(
     range=lignax.Learned(init="minmax", grad_scale="lsq"),
     rounding="stochastic",
 )
-qat_model = lignax.prepare(model, mxq.weight_plan(model, lsq_plus_stoch, min_in_features=16))
+qat_model = lignax.prepare(model, mxq.weight_plan(model, asymmetric_w4_stoch, min_in_features=16))
 qat_plan = mxft.prepare_finetune(
     qat_model, trainable=mxft.TrainableSpec(mode="full"), labels=mxft.LLRDConfig(decay=0.8)
 )
 
 # Muon+AdamW with BF16 moments keeps quant_scale / quant_zero_point on zero-decay FP32 AdamW,
-# disables decay on quantized latents (ParetoQ), freezes scales after step 2, and keeps
+# disables decay on quantized latents, freezes scales after step 2, and keeps
 # learned scales >= 1e-6 and normalized zero-points inside [0, 1]:
 def project_qat_params(params):
     return jax.tree.map(
@@ -773,7 +775,7 @@ qat_optim = axft.compile_optimizer(
     method=axft.MuonConfig(),
     precision=axft.PrecisionConfig(moment_dtype=jnp.bfloat16),
     group_rules=(
-        axft.GroupRule(tag="quant.latent", weight_decay_value=0.0, name="paretoq_no_wd"),
+        axft.GroupRule(tag="quant.latent", weight_decay_value=0.0, name="latent_no_decay"),
         axft.GroupRule(tag="quant.scale", freeze_after_steps=2, name="scale_cooldown"),
     ),
     project_params_fn=project_qat_params,
@@ -792,11 +794,11 @@ def qat_loss_fn(m, model_state, forward_key, batch_x, batch_y, *, quantization_k
 qat_step_state = axft.init_finetune_step_state(qat_optim, qat_plan.trainable, rng_seed=0)
 qat_step = eqx.filter_jit(
     axft.make_finetune_update_step(
-        qat_plan, qat_loss_fn, qat_optim, pass_quantization_key=True
+        qat_loss_fn, qat_optim, pass_quantization_key=True
     )
 )
 qat_trainable, qat_step_state, qat_info = qat_step(
-    qat_plan.trainable, qat_step_state, images, labels
+    qat_plan.trainable, qat_step_state, qat_plan.frozen, images, labels
 )
 assert bool(qat_info.update_applied) and jnp.isfinite(qat_info.value)
 assert qat_info.quantization_key is not None
@@ -814,18 +816,22 @@ qlora_optim = axft.adamw_from_plan(
 )
 
 
-def qlora_loss_fn(m, batch_x, batch_y):
+def qlora_loss_fn(m, model_state, key, batch_x, batch_y):
     logits = jax.vmap(
         lambda x: mxq.call_resolved(m, lambda mod: mod(x, inference=True), checkpoint=True)
     )(batch_x)
-    return optax.softmax_cross_entropy_with_integer_labels(logits, batch_y).mean()
+    return optax.softmax_cross_entropy_with_integer_labels(logits, batch_y).mean(), model_state
 
 
-qlora_step = eqx.filter_jit(axft.make_plan_update_step(qlora_plan, qlora_loss_fn, qlora_optim))
-qlora_trainable, qlora_state, qlora_loss = qlora_step(
-    qlora_plan.trainable, qlora_optim.init(qlora_plan.trainable), images, labels
+# Passing the frozen tree across JIT avoids embedding the backbone as constants.
+qlora_step = eqx.filter_jit(
+    axft.make_finetune_update_step(qlora_loss_fn, qlora_optim)
 )
-assert jnp.isfinite(qlora_loss)
+qlora_state = axft.init_finetune_step_state(qlora_optim, qlora_plan.trainable)
+qlora_trainable, qlora_state, info = qlora_step(
+    qlora_plan.trainable, qlora_state, qlora_plan.frozen, images, labels
+)
+assert bool(info.update_applied) and jnp.isfinite(info.value)
 ```
 
 See the [quantization guide](../quantization.md) for QDoRA, LoftQ, packed quantized checkpoints, and real dataset

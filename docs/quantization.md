@@ -107,8 +107,8 @@ dequantized once into full-precision device memory. Wrap forward calls with
 - With `checkpoint=False` (the default), unwrapped weights resolve once up front via `lignax.resolve` (ideal for
   inference and small models) while preserving any outer resolution wrappers already installed.
 - With `checkpoint=True`, each quantized layer resolves its weights inside a per-layer `jax.checkpoint` boundary,
-  rematerializing dequantization during the backward pass so peak activation memory stays constant with model depth
-  (recommended for QAT, QLoRA, and QDoRA training).
+  rematerializing dequantization during the backward pass to limit temporary weight storage. Activations and total
+  training memory still depend on depth, batch size, and the compiler.
 - Pass `key=` whenever `model` holds stochastic QAT (`rounding="stochastic"`) nodes; per-leaf keys derive
   deterministically from canonical PyTree paths so `checkpoint=True` and `checkpoint=False` produce identical draws.
 - `count_params` and `cost_analysis` work directly on quantized models, reporting logical parameter counts and
@@ -130,19 +130,21 @@ taggers automatically tag learned quantization scales as `quant.scale`, zero-poi
 from default weight decay), master weights as `quant.latent` (keeping normal decay unless overridden), and frozen anchor
 buffers such as `base_scale` as `quant.frozen` + `buffer`:
 
-- **LSQ / LSQ+:** use `lignax.Learned(init="absmax", grad_scale="lsq")` (symmetric LSQ) or
-  `lignax.Learned(init="minmax", grad_scale="lsq")` with `symmetric=False` (asymmetric LSQ+ with learned zero-points).
-- **ParetoQ:** pair low-bit `IntFormat` (such as 2-bit or 4-bit) with blockwise `lignax.Block` granularity and
-  `lignax.Learned(init="absmax")`, disabling weight decay on `quant.latent` (either via
-  `LLRDConfig.no_weight_decay_tags` or an Auxinax `GroupRule(tag="quant.latent", weight_decay_value=0.0)`).
+- [LSQ](https://arxiv.org/pdf/1902.08153) motivates `grad_scale="lsq"`. Lignax learns normalized scale multipliers with
+  absmax or min/max initialization. LSQ initializes its step from mean absolute weights. The asymmetric example learns
+  rounded integer zero points for weights. [LSQ+](https://arxiv.org/pdf/2004.09576) uses real offsets for activations
+  and symmetric weights.
+- To disable latent decay, include `quant.latent` in `LLRDConfig.no_weight_decay_tags` or use an Auxinax group rule.
+  This implements one optimizer choice from [ParetoQ](https://arxiv.org/pdf/2502.02631). Signed two-bit integer
+  quantization uses −2, −1, 0, 1 and differs from the paper's balanced two-bit SEQ grid.
 - **Stochastic QAT:** set `rounding="stochastic"` on the `QSpec` and pass a per-step PRNG key via
   `mxq.call_resolved(m, fn, key=q_key, checkpoint=True)`.
-- **E2E-QP (scale-only fine-tuning):** freeze base weights and optimize only the learned quantization scales using
+- **Learned quantizer parameters:** freeze base weights and optimize only the learned quantization scales using
   `mxft.quant_scales_trainable_spec()`, or combine PEFT adapters with trainable scales using
   `mxft.TrainableSpec(mode="peft", train_quant_scales=True)`.
 
 ```python
-lsq_plus = lignax.QSpec(
+asymmetric_w4 = lignax.QSpec(
     encoding=lignax.Encoding(
         format=lignax.IntFormat(bits=4, signed=True),
         scales=(
@@ -155,7 +157,7 @@ lsq_plus = lignax.QSpec(
     ),
     range=lignax.Learned(init="minmax", grad_scale="lsq"),
 )
-qat_model = lignax.prepare(model, mxq.weight_plan(model, lsq_plus, min_in_features=16))
+qat_model = lignax.prepare(model, mxq.weight_plan(model, asymmetric_w4, min_in_features=16))
 
 # Full QAT trains master weights, head, and learned scales/zero-points (scales stay in *_no_decay groups):
 qat_plan = mxft.prepare_finetune(qat_model, trainable=mxft.TrainableSpec(mode="full"))
@@ -176,16 +178,16 @@ assert jnp.isfinite(loss)
 
 # Stochastic QAT passes a per-step quantization key into call_resolved:
 stoch_qat = lignax.prepare(
-    model, mxq.weight_plan(model, dataclasses.replace(lsq_plus, rounding="stochastic"), min_in_features=16)
+    model, mxq.weight_plan(model, dataclasses.replace(asymmetric_w4, rounding="stochastic"), min_in_features=16)
 )
 stoch_out = mxq.call_resolved(
     stoch_qat, lambda m: m(image, inference=True), key=jr.PRNGKey(7), checkpoint=True
 )
 assert jnp.all(jnp.isfinite(stoch_out))
 
-# E2E-QP: freeze master weights and train only quantization scales (plus zero-points):
-e2eqp_plan = mxft.prepare_finetune(qat_model, trainable=mxft.quant_scales_trainable_spec())
-assert set(e2eqp_plan.group_specs) == {"quant_scale_no_decay", "quant_zero_point_no_decay"}
+# The frozen latent weights are requantized each time the scales change.
+scale_plan = mxft.prepare_finetune(qat_model, trainable=mxft.quant_scales_trainable_spec())
+assert set(scale_plan.group_specs) == {"quant_scale_no_decay", "quant_zero_point_no_decay"}
 
 # Hybrid QAT + LoRA: train LoRA adapters alongside learned quantization scales:
 hybrid_qat_lora = mxft.apply_lora(qat_model, mxft.LoRAConfig(rank=4, alpha=8.0), key=jr.PRNGKey(8))
@@ -200,6 +202,25 @@ assert any(label.startswith("lora_A") for label in hybrid_plan.group_specs)
 converted = lignax.convert(qat_model)
 ```
 
+### Fixed-code scale tuning
+
+For the fixed-code update in [EfficientQAT §3](https://arxiv.org/pdf/2407.11062), start with converted single-level
+integer weights with FP32 scales. `prepare_fixed_codes` retains the frozen QArray and creates a trainable copy of each
+scale. The forward pass only dequantizes. No latent weight or straight-through rounding of the weight is involved. The
+optimizer sees physical scales, so choose the learning rate accordingly and project scales to positive values.
+Asymmetric zero points stay frozen unless you opt into `train_zero_points=True`, which uses clipped, rounded zero points
+with a straight-through gradient. Use `call_resolved` during training and `freeze_codes` before deployment.
+
+```python
+tuning = mxq.prepare_fixed_codes(converted)
+fixed_plan = mxft.prepare_finetune(tuning, trainable=mxft.quant_scales_trainable_spec())
+assert set(fixed_plan.group_specs) == {"quant_scale_no_decay"}
+loss, grads = eqx.filter_value_and_grad(qat_loss)(fixed_plan.trainable, fixed_plan.frozen, images, labels)
+updated = jax.tree.map(lambda s, g: jnp.maximum(s - 1e-5 * g, 1e-8), fixed_plan.trainable, grads)
+deployed = mxq.freeze_codes(fixed_plan.combine(updated))
+assert jnp.isfinite(loss)
+```
+
 ## QLoRA, QDoRA, and Quantized PEFT
 
 Apply `mxft.apply_lora`, `mxft.apply_dora`, `mxft.apply_lora_fa`, or any other Meristax PEFT method directly on top of a
@@ -208,9 +229,11 @@ quantized base and trains only the adapters (and optional head).
 
 - **Compute precision (`with_compute_dtype`):** cast dequantized activations and compute to `bfloat16` via
   `lignax.with_compute_dtype(q_model, jnp.bfloat16)` while keeping quantized codes and FP32/E8M0 scales untouched.
-- **QDoRA (`norm_impl="auto"`):** `DoRAConfig` defaults to `norm_impl="auto"`, which selects `"factored"` row norms
-  whenever the wrapped base weight is a `QArray` or `FakeQuantized` (avoiding dense `W + s B A` materialization under
-  `call_resolved(..., checkpoint=True)`) and `"dense"` norms on float weights.
+- **QDoRA (`norm_impl="auto"`):** `DoRAConfig` defaults to `norm_impl="auto"`, which selects `"factored"` row norms for
+  `QArray` and `FakeQuantized` bases and dense norms for float weights. The factored implementation handles small
+  directions (up to 2 MiB) directly to avoid extra GPU dispatches. If the low-rank update nearly cancels a row, Meristax
+  computes the norms directly in bounded tiles. The default differentiates the norm. Select `norm_gradient="detached"`
+  for a stopped denominator. Dropout applies only to the low-rank input.
 - **Merging and lineage:** folding adapters into a frozen `QArray` base (`merge_lora`, `merge_peft`, and model-merging
   routines in `meristax.finetune.merging`) raises `ValueError`; keep adapters unmerged on quantized bases and save
   deltas with `mxft.save_delta`. Saved deltas record `ModelLineage.quantization_fingerprint` (excluding `compute_dtype`,
@@ -264,7 +287,8 @@ assert jnp.all(jnp.isfinite(loftq_out))
 Because `apply_loftq` streams weights from an in-memory host checkpoint into per-layer float32 SVD and quantization on
 `device`, running LoftQ on a 7B-class model requires roughly ~14 GB (BF16) to ~27 GB (FP32) of host RAM for the loaded
 float checkpoint (plus per-layer scratch buffers), while device memory stays near the final 4-bit model size plus one
-layer's SVD workspace (~5.1 GB analytically for NF4 on 7B).
+layer's conversion and SVD workspace. Allow additional room for the allocator and compiler. The exact peak depends on
+the largest layer, solver and backend.
 
 ### Save contracts for `T = 1` vs `T >= 2`
 
@@ -351,7 +375,7 @@ tags automatically drive optimizer routing and training-step hooks:
 - `quant.scale` and `quant.zero_point` groups automatically route to zero-decay FP32 AdamW even inside matrix-shaped
   structured optimizers (`axft.muon_adam_from_plan`) or low-precision moment policies
   (`axft.PrecisionConfig(moment_dtype=jnp.bfloat16)`).
-- `axft.GroupRule(tag="quant.latent", weight_decay_value=0.0)` configures ParetoQ zero-decay latents, and
+- `axft.GroupRule(tag="quant.latent", weight_decay_value=0.0)` disables latent weight decay, and
   `axft.GroupRule(tag="quant.scale", freeze_after_steps=...)` freezes quantizer scales after a cooldown horizon.
 - `axft.compile_optimizer(..., project_params_fn=...)` runs post-update parameter feasibility projection (for example
   clamping positive scales), and `axft.make_finetune_update_step(..., pass_quantization_key=True)` feeds Auxinax's
@@ -373,7 +397,7 @@ ax_optim = axft.muon_adam_from_plan(
     weight_decay=0.01,
     precision=axft.PrecisionConfig(moment_dtype=jnp.bfloat16),
     group_rules=(
-        axft.GroupRule(tag="quant.latent", weight_decay_value=0.0, name="paretoq_no_wd"),
+        axft.GroupRule(tag="quant.latent", weight_decay_value=0.0, name="latent_no_decay"),
         axft.GroupRule(tag="quant.scale", freeze_after_steps=2, name="scale_cooldown"),
     ),
 )
@@ -391,10 +415,10 @@ def ax_stoch_loss(m, model_state, forward_key, batch_x, batch_y, *, quantization
 step_state = axft.init_finetune_step_state(ax_optim, ax_plan.trainable, rng_seed=0)
 step_fn = eqx.filter_jit(
     axft.make_finetune_update_step(
-        ax_plan, ax_stoch_loss, ax_optim, pass_quantization_key=True
+        ax_stoch_loss, ax_optim, pass_quantization_key=True
     )
 )
-ax_trainable, step_state, step_info = step_fn(ax_plan.trainable, step_state, images, labels)
+ax_trainable, step_state, step_info = step_fn(ax_plan.trainable, step_state, ax_plan.frozen, images, labels)
 assert bool(step_info.update_applied) and jnp.isfinite(step_info.value)
 assert step_info.quantization_key is not None
 ```
