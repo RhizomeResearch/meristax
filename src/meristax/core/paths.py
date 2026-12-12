@@ -12,7 +12,8 @@ fields are not leaves.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
+import functools
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import equinox as eqx
@@ -178,6 +179,22 @@ def is_state_index(node: Any) -> bool:
     """Whether *node* is an ``eqx.nn.StateIndex``, for ``is_leaf=``."""
 
     return isinstance(node, eqx.nn.StateIndex)
+
+
+def static_table(method: Callable[[Any], jax.Array]) -> property:
+    """Make a property for a table that follows from static fields.
+
+    The table is evaluated even while tracing, so compiled and exported
+    programs (``jax.jit``, ONNX) hold it as a constant instead of recomputing
+    it on every call.
+    """
+
+    @functools.wraps(method)
+    def evaluate(self: Any) -> jax.Array:
+        with jax.ensure_compile_time_eval():
+            return method(self)
+
+    return property(evaluate)
 
 
 def computed_value_settings(model: Any) -> list[tuple[tuple[Any, ...], str, str]]:

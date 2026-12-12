@@ -15,16 +15,15 @@ pip install meristax
 The core install depends only on JAX, Equinox, and a few small libraries. Features that need heavier packages are
 optional extras, imported lazily: using one without its extra raises an `ImportError` that names the extra to install.
 
-| Extra      | Installs                         | Needed for                                                                                    |
-| ---------- | -------------------------------- | --------------------------------------------------------------------------------------------- |
-| `extras`   | Pillow, scikit-learn, matplotlib | `meristax.vision.io.load_image`, `meristax.utils.PCAVisualizer`, `plot_image_and_feature_map` |
-| `audio`    | torch, torchaudio                | Checkpoint-faithful AST waveform preprocessing (`meristax.audio`)                             |
-| `language` | tensorflow, tensorflow-text      | `meristax.language.SentencePieceTokenizer`; no Python 3.14 wheels upstream yet                |
-| `clip`     | ftfy, regex                      | `meristax.language.ClipBpeTokenizer`                                                          |
-| `torch`    | torch, timm                      | Converting PyTorch checkpoints with `meristax.conversion`                                     |
+| Extra        | Installs                         | Needed for                                                                                    |
+| ------------ | -------------------------------- | --------------------------------------------------------------------------------------------- |
+| `extras`     | Pillow, scikit-learn, matplotlib | `meristax.vision.io.load_image`, `meristax.utils.PCAVisualizer`, `plot_image_and_feature_map` |
+| `tokenizers` | `tokenizers` (Rust)              | `ClipBpeTokenizer`, `SentencePieceTokenizer`, `EmbeddingGemma2Tokenizer`                      |
+| `multimodal` | `meristax[tokenizers]`, Pillow   | EmbeddingGemma 2 image and video host preprocessing alongside text and audio                  |
+| `torch`      | torch, timm                      | Converting PyTorch checkpoints with `meristax.conversion`                                     |
 
 ```bash
-pip install "meristax[extras,language]"
+pip install "meristax[extras,multimodal]"
 ```
 
 To work on Meristax itself, clone the [repository](https://github.com/RhizomeResearch/meristax) and run
@@ -40,7 +39,8 @@ for its building blocks; shared layers live in `meristax.core`.
 | `meristax.core`          | Shared layers and registries, float32-safe ops, Deep Equilibrium layers, EMA, parameter masks  |
 | `meristax.vision`        | Vision models (`meristax.vision.models`), vision layers, image loading, segmentation utilities |
 | `meristax.language`      | Text encoders, the causal text transformer, and tokenizers                                     |
-| `meristax.audio`         | Audio Spectrogram Transformer, audio layers, and AST waveform preprocessing                    |
+| `meristax.audio`         | Audio Spectrogram Transformer, audio layers, and pure-NumPy waveform preprocessing             |
+| `meristax.multimodal`    | Fused multimodal architectures (`EmbeddingGemma2`) and JAX-free host preprocessing             |
 | `meristax.tabular`       | TabPFN-3 models and tabular layers                                                             |
 | `meristax.timeseries`    | The T0 forecaster and its layers (experimental)                                                |
 | `meristax.finetune`      | Trainability plans, heads, PEFT methods, model merging, and fine-tuning recipes                |

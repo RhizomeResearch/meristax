@@ -1,7 +1,5 @@
-import functools
 import math
-from collections.abc import Callable
-from typing import Any, ClassVar, Literal
+from typing import ClassVar, Literal
 
 import equinox as eqx
 import jax
@@ -19,6 +17,7 @@ from meristax.core.layers.rotary import (
     apply_rotary,
     insert_rotary_identity,
 )
+from meristax.core.paths import static_table as _static_table
 from meristax.vision.layers.convolution import SingleConvBlock
 
 _POSEMB_REGISTRY: dict[str, type[eqx.Module]] = {}
@@ -28,22 +27,6 @@ register_posemb = make_register(_POSEMB_REGISTRY)
 
 
 get_posemb = make_get(_POSEMB_REGISTRY)
-
-
-def _static_table(method: Callable[[Any], jax.Array]) -> property:
-    """Make a property for a table that follows from static fields.
-
-    The table is evaluated even while tracing, so compiled and exported
-    programs (``jax.jit``, ONNX) hold it as a constant instead of recomputing
-    it on every call.
-    """
-
-    @functools.wraps(method)
-    def evaluate(self: Any) -> jax.Array:
-        with jax.ensure_compile_time_eval():
-            return method(self)
-
-    return property(evaluate)
 
 
 def _rope_periods(

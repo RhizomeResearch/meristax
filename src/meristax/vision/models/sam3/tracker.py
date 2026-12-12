@@ -11,7 +11,11 @@ from jaxtyping import Array, Bool, Float, Int, Int8, PRNGKeyArray
 
 from meristax.core._prng import fold_in_for_mode, site_key, split_optional_key
 from meristax.core.layers._apply import _apply_linear
-from meristax.core.layers.attention import CrossAttention, _fused_attention
+from meristax.core.layers.attention import (
+    CrossAttention,
+    _fused_attention,
+    chunked_attention,
+)
 from meristax.core.layers.ffn import LinearStack, Mlp
 from meristax.core.layers.norm import LayerNorm2d, layer_norm
 from meristax.core.layers.rotary import RotaryFactors, apply_rotary
@@ -81,26 +85,18 @@ def _chunked_attention(
     k: Float[Array, "heads key head_dim"],
     v: Float[Array, "heads key head_dim"],
     key_lengths: Int[Array, ""],
+    *,
+    inference: bool | None = True,
 ) -> Float[Array, "heads query head_dim"]:
     """XLA attention over packed keys, one block of queries at a time."""
-    heads, num_queries, head_dim = q.shape
-    num_chunks = -(-num_queries // _ATTENTION_CHUNK_QUERIES)
-    padded_queries = num_chunks * _ATTENTION_CHUNK_QUERIES
-    chunks = jnp.pad(q, ((0, 0), (0, padded_queries - num_queries), (0, 0)))
-    chunks = jnp.moveaxis(
-        chunks.reshape(heads, num_chunks, _ATTENTION_CHUNK_QUERIES, head_dim), 1, 0
+    return chunked_attention(
+        q,
+        k,
+        v,
+        allowed=(jnp.arange(k.shape[1]) < key_lengths)[None, None, :],
+        chunk_size=_ATTENTION_CHUNK_QUERIES,
+        inference=inference,
     )
-    allowed = (jnp.arange(k.shape[1]) < key_lengths)[None, None, :]
-
-    def one_chunk(chunk: jax.Array) -> jax.Array:
-        logits = jnp.einsum(
-            "hqd,hkd->hqk", chunk, k, preferred_element_type=jnp.float32
-        ) / jnp.sqrt(head_dim)
-        weights = jax.nn.softmax(logits, axis=-1, where=allowed).astype(v.dtype)
-        return jnp.einsum("hqk,hkd->hqd", weights, v)
-
-    out = jnp.moveaxis(jax.lax.map(one_chunk, chunks), 0, 1)
-    return out.reshape(heads, padded_queries, head_dim)[:, :num_queries]
 
 
 def _attend_packed_memory(
@@ -136,7 +132,7 @@ def _attend_packed_memory(
     if attention.implementation == "cudnn":
         out = _fused_attention(q, k, v, key_value_seq_lengths=key_lengths)
     else:
-        out = _chunked_attention(q, k, v, key_lengths)
+        out = _chunked_attention(q, k, v, key_lengths, inference=inference)
     out = jnp.swapaxes(out, 0, 1).reshape(queries.shape[0], attention.internal_dim)
     return _apply_linear(attention.proj, out, site=3, **mode)
 

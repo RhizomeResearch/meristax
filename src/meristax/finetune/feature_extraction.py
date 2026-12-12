@@ -280,6 +280,16 @@ def extract_features(
             "quantized weights; invoke it inside meristax.quantize.call_resolved(...)."
         )
 
+    if feature_spec is None and pool == "auto":
+        default_spec_fn = getattr(model, "default_feature_spec", None)
+        if callable(default_spec_fn):
+            default_spec = default_spec_fn()
+            if not isinstance(default_spec, FeatureSpec):
+                raise ValueError(
+                    "model.default_feature_spec() must return a FeatureSpec."
+                )
+            feature_spec = default_spec
+
     if feature_spec is not None:
         _validate_explicit_pool(pool, feature_spec)
         policy = _compile_feature_spec(feature_spec)
@@ -519,11 +529,19 @@ def _resolve_spec_mask(endpoint, args: tuple, kwargs: dict, field: str | None):
         raise ValueError(
             f"FeatureSpec mask_field={field!r} could not be bound to the endpoint."
         ) from error
-    if field not in bound.arguments:
+    root_name, *attrs = field.split(".")
+    if root_name not in bound.arguments:
         raise ValueError(
             f"FeatureSpec mask_field={field!r} was not supplied to the endpoint."
         )
-    mask = bound.arguments[field]
+    mask = bound.arguments[root_name]
+    for attr in attrs:
+        if not hasattr(mask, attr):
+            raise ValueError(
+                f"FeatureSpec mask_field={field!r} is missing attribute "
+                f"{attr!r} on {type(mask).__name__}."
+            )
+        mask = getattr(mask, attr)
     if not eqx.is_array(mask):
         raise ValueError(f"FeatureSpec mask_field={field!r} must be an array.")
     return mask
@@ -632,6 +650,7 @@ def _apply_feature_policy(
             policy.spec.token_selection,
             feature_axis,
             sequence_axes,
+            mask_polarity=policy.spec.mask_polarity,
             exclude_prompt_tokens=policy.spec.exclude_prompt_tokens,
         )
     result, feature_axis = _pool_declared_features(
@@ -641,6 +660,7 @@ def _apply_feature_policy(
         pooling,
         feature_axis,
         sequence_axes,
+        mask_polarity=policy.spec.mask_polarity,
         tokens_are_patches=policy.spec.token_selection == "patches",
         exclude_prompt_tokens=policy.spec.exclude_prompt_tokens,
         key=key,
@@ -901,6 +921,7 @@ def _select_declared_tokens(
     feature_axis: int,
     sequence_axes: tuple[int, ...],
     *,
+    mask_polarity: Literal["padding", "valid"] = "padding",
     exclude_prompt_tokens: bool,
 ) -> tuple[jax.Array, int, tuple[int, ...]]:
     if selection in {"all", "frames"}:
@@ -927,7 +948,9 @@ def _select_declared_tokens(
             raise ValueError(
                 "FeatureSpec token_selection='last_valid' requires mask_field."
             )
-        result = _last_valid_token(features, mask, sequence_axis, feature_axis)
+        result = _last_valid_token(
+            features, mask, sequence_axis, feature_axis, mask_polarity=mask_polarity
+        )
         return result, result.ndim - 1, ()
     raise AssertionError(f"Uncompiled FeatureSpec token selection {selection!r}.")
 
@@ -940,6 +963,7 @@ def _pool_declared_features(
     feature_axis: int,
     sequence_axes: tuple[int, ...],
     *,
+    mask_polarity: Literal["padding", "valid"] = "padding",
     tokens_are_patches: bool,
     exclude_prompt_tokens: bool,
     key: jax.Array | None,
@@ -1002,7 +1026,13 @@ def _pool_declared_features(
         if mask is not None:
             if len(sequence_axes) != 1:
                 raise ValueError("Masked mean pooling requires one sequence axis.")
-            result = _masked_mean(features, mask, sequence_axes[0], feature_axis)
+            result = _masked_mean(
+                features,
+                mask,
+                sequence_axes[0],
+                feature_axis,
+                mask_polarity=mask_polarity,
+            )
         else:
             result = jnp.mean(features, axis=sequence_axes)
         return result, _axis_after_reduction(feature_axis, sequence_axes)
@@ -1021,7 +1051,13 @@ def _pool_declared_features(
         if mask is None:
             result = jnp.take(features, -1, axis=sequence_axes[0])
         else:
-            result = _last_valid_token(features, mask, sequence_axes[0], feature_axis)
+            result = _last_valid_token(
+                features,
+                mask,
+                sequence_axes[0],
+                feature_axis,
+                mask_polarity=mask_polarity,
+            )
         return result, result.ndim - 1
     if pooling == "attention":
         if key is None:
@@ -1030,13 +1066,23 @@ def _pool_declared_features(
             raise ValueError(
                 "FeatureSpec attention pooling requires one sequence axis."
             )
-        result = _attention_pool_explicit(
-            features,
-            mask,
-            sequence_axes[0],
-            feature_axis,
-            key,
-        )
+        if mask_polarity == "padding":
+            result = _attention_pool_explicit(
+                features,
+                mask,
+                sequence_axes[0],
+                feature_axis,
+                key,
+            )
+        else:
+            result = _attention_pool_explicit(
+                features,
+                mask,
+                sequence_axes[0],
+                feature_axis,
+                key,
+                mask_polarity=mask_polarity,
+            )
         return result, result.ndim - 1
     raise AssertionError(f"Uncompiled FeatureSpec pooling {pooling!r}.")
 
@@ -1096,13 +1142,22 @@ def _native_readout(
     )
 
 
+def _valid_mask(
+    mask: jax.Array, mask_polarity: Literal["padding", "valid"]
+) -> jax.Array:
+    bool_mask = mask.astype(bool)
+    return bool_mask if mask_polarity == "valid" else jnp.logical_not(bool_mask)
+
+
 def _masked_mean(
     features: jax.Array,
     padding_mask: jax.Array,
     sequence_axis: int,
     feature_axis: int,
+    *,
+    mask_polarity: Literal["padding", "valid"] = "padding",
 ) -> jax.Array:
-    valid = jnp.logical_not(padding_mask.astype(bool))
+    valid = _valid_mask(padding_mask, mask_polarity)
     weights = jnp.expand_dims(valid, axis=feature_axis)
     pooled = weighted_mean(features, weights, sequence_axis, 1)
     return jnp.where(jnp.any(weights, axis=sequence_axis), pooled, 0)
@@ -1113,9 +1168,11 @@ def _last_valid_token(
     padding_mask: jax.Array,
     sequence_axis: int,
     feature_axis: int,
+    *,
+    mask_polarity: Literal["padding", "valid"] = "padding",
 ) -> jax.Array:
     tokens = jnp.moveaxis(features, (sequence_axis, feature_axis), (-2, -1))
-    valid = jnp.logical_not(padding_mask.astype(bool))
+    valid = _valid_mask(padding_mask, mask_polarity)
     positions = jnp.arange(valid.shape[-1], dtype=jnp.int32)
     index = jnp.max(jnp.where(valid, positions, 0), axis=-1)
     selected = jnp.take_along_axis(tokens, index[..., None, None], axis=-2)[..., 0, :]
@@ -1128,6 +1185,8 @@ def _attention_pool_explicit(
     sequence_axis: int,
     feature_axis: int,
     key: jax.Array,
+    *,
+    mask_polarity: Literal["padding", "valid"] = "padding",
 ) -> jax.Array:
     tokens = jnp.moveaxis(features, (sequence_axis, feature_axis), (-2, -1))
     query = jr.normal(key, (tokens.shape[-1],), dtype=tokens.dtype) / jnp.sqrt(
@@ -1135,7 +1194,7 @@ def _attention_pool_explicit(
     )
     working_dtype = jnp.promote_types(tokens.dtype, jnp.float32)
     scores = tokens.astype(working_dtype) @ query.astype(working_dtype)
-    valid = None if padding_mask is None else ~padding_mask.astype(bool)
+    valid = None if padding_mask is None else _valid_mask(padding_mask, mask_polarity)
     weights = softmax(scores, axis=-1, where=valid).astype(tokens.dtype)
     return jnp.sum(tokens * weights[..., :, None], axis=-2)
 

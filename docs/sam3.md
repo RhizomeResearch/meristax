@@ -15,7 +15,7 @@ Fiction *(1994, Miramax), which belongs to its rights holders and is not covered
 ## Weights and license
 
 ```bash
-pip install "meristax[clip]"  # the tokenizer needs ftfy and regex
+pip install "meristax[tokenizers]"  # the tokenizer uses Rust tokenizers
 ```
 
 `sam31_multiplex(pretrained=True)` downloads the vision model (2.1 GB) and `sam31_text(pretrained=True)` the text model
@@ -56,7 +56,7 @@ output_size = (source.height, source.width)
 
 ## Finding every instance of a concept
 
-```python docs-test:network docs-test:requires=PIL,ftfy,regex
+```python docs-test:network docs-test:requires=PIL,tokenizers
 import equinox as eqx
 import jax.numpy as jnp
 from meristax.language import ClipBpeTokenizer, sam31_text
@@ -87,7 +87,7 @@ cap are dropped.
 Text is limited to 32 tokens, including the start and end tokens. Longer text is truncated with the end token kept.
 `ClipBpeTokenizer` reads the CLIP vocabulary shipped with Meristax, so it works offline:
 
-```python docs-test:requires=ftfy,regex
+```python docs-test:requires=tokenizers
 from meristax.language import ClipBpeTokenizer
 
 token_ids, padding_mask = ClipBpeTokenizer().encode(["yellow school bus"])
@@ -104,7 +104,7 @@ boxes are `x1 y1 x2 y2` and points `x y` in those original pixels. Labels defaul
 With exemplars and no concept, `encode_concept` encodes the placeholder text the reference uses, because an empty text
 gives substantially different detections:
 
-```python docs-test:network docs-test:requires=PIL,ftfy,regex
+```python docs-test:network docs-test:requires=PIL,tokenizers
 prompt = encode_concept(
     text,
     tokenizer,
@@ -122,7 +122,7 @@ The interactive head works from the features `encode_image` returned. Points and
 the 1008 x 1008 image, or in original pixels with `source_size`. Point labels are 1 for positive, 0 for negative and -1
 for padding, default to positive, and any other value raises.
 
-```python docs-test:network docs-test:requires=PIL,ftfy,regex
+```python docs-test:network docs-test:requires=PIL,tokenizers
 from meristax.vision.models.sam3 import InteractivePrompt
 from meristax.vision.ops import resize_bilinear
 

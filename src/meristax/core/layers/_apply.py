@@ -13,9 +13,45 @@ from typing import Any
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 import jax.random as jr
 
 from .._prng import site_key
+
+
+def _call_vector_module(
+    module: Any,
+    x: jax.Array,
+    *,
+    key: Any = None,
+    inference: bool | None = None,
+) -> jax.Array:
+    """Call a 1D vector module, passing key and mode only when it needs them."""
+    if _needs_key(module):
+        return module(x, key=key, inference=inference)
+    return module(x)
+
+
+def _layer_compute_dtype(module: Any) -> jnp.dtype:
+    """Return the logical compute dtype of a linear/conv module or wrapper."""
+    from .._quantize import logical_weight_dtype
+
+    current = module
+    seen: set[int] = set()
+    while id(current) not in seen:
+        seen.add(id(current))
+        if hasattr(current, "base"):
+            current = current.base
+        elif hasattr(current, "layer"):
+            current = current.layer
+        else:
+            break
+    if not hasattr(current, "weight"):
+        raise TypeError(
+            f"Cannot infer compute dtype from {type(module).__name__}: "
+            f"unwrapped {type(current).__name__} has no 'weight' attribute."
+        )
+    return logical_weight_dtype(current.weight)
 
 
 def _apply_linear(

@@ -31,6 +31,9 @@ MODEL_VARIANT_REGISTRIES = (
     ModelVariantRegistryCase(
         "causal_text_transformer", language, language._CAUSAL_TEXT_REGISTRY
     ),
+    ModelVariantRegistryCase(
+        "text_transformer_encoder", language, language._TIPS_TEXT_REGISTRY
+    ),
     ModelVariantRegistryCase("tabpfn", tabpfn, tabpfn._TABPFN_REGISTRY),
     ModelVariantRegistryCase("t0", t0, t0._T0_REGISTRY),
     ModelVariantRegistryCase("attnet", attnet, attnet._ATTNET_REGISTRY),

@@ -736,3 +736,121 @@ class _KeyedLinear(eqx.Module):
     def __call__(self, x, *, key=None, inference=None):
         y = self.linear(x)
         return y if inference is True else y + jr.normal(key, y.shape)
+
+
+def test_chunked_attention_gqa_masks_divisible_and_remat_gradients():
+    from meristax.core.layers.attention import chunked_attention
+
+    q = jr.normal(jr.PRNGKey(100), (4, 10, 8), dtype=jnp.float32)
+    k = jr.normal(jr.PRNGKey(101), (2, 12, 8), dtype=jnp.float32)
+    v = jr.normal(jr.PRNGKey(102), (2, 12, 8), dtype=jnp.float32)
+    key_mask = jnp.arange(12) < 9
+    q_mask = (jnp.arange(10)[:, None] <= jnp.arange(12)[None, :]) & key_mask[None, :]
+
+    # Reference dense attention (query_len <= chunk_size bypass).
+    ref_key = chunked_attention(
+        q,
+        k,
+        v,
+        allowed=key_mask[None, None, :],
+        chunk_size=16,
+        scale=1.0,
+        inference=True,
+    )
+    ref_q = chunked_attention(
+        q, k, v, allowed=q_mask[None, :, :], chunk_size=16, scale=1.0, inference=True
+    )
+
+    # Divisible chunk_size=5 (pad_q == 0) and non-divisible chunk_size=4 (pad_q > 0).
+    for cs in (5, 4):
+        out_key = chunked_attention(
+            q,
+            k,
+            v,
+            allowed=key_mask[None, None, :],
+            chunk_size=cs,
+            scale=1.0,
+            inference=True,
+        )
+        out_q = chunked_attention(
+            q,
+            k,
+            v,
+            allowed=q_mask[None, :, :],
+            chunk_size=cs,
+            scale=1.0,
+            inference=True,
+        )
+        np.testing.assert_allclose(
+            np.asarray(out_key), np.asarray(ref_key), rtol=1e-5, atol=1e-5
+        )
+        np.testing.assert_allclose(
+            np.asarray(out_q), np.asarray(ref_q), rtol=1e-5, atol=1e-5
+        )
+
+    # bfloat16 keeps output in v.dtype while accumulating logits/softmax in float32.
+    out_bf16 = chunked_attention(
+        q.astype(jnp.bfloat16),
+        k.astype(jnp.bfloat16),
+        v.astype(jnp.bfloat16),
+        allowed=key_mask[None, None, :],
+        chunk_size=4,
+        scale=1.0,
+        inference=None,
+    )
+    assert out_bf16.dtype == jnp.bfloat16
+
+    # inference=False remat gradients match inference=True gradients.
+    g_true = jax.grad(
+        lambda x: jnp.sum(
+            chunked_attention(
+                x, k, v, allowed=q_mask[None], chunk_size=4, inference=True
+            )
+        )
+    )(q)
+    g_false = jax.grad(
+        lambda x: jnp.sum(
+            chunked_attention(
+                x, k, v, allowed=q_mask[None], chunk_size=4, inference=False
+            )
+        )
+    )(q)
+    np.testing.assert_allclose(
+        np.asarray(g_false), np.asarray(g_true), rtol=1e-5, atol=1e-5
+    )
+
+    with pytest.raises(TypeError, match="Python bool or None"):
+        chunked_attention(q, k, v, chunk_size=4, inference=jnp.array(True))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="positive integer"):
+        chunked_attention(q, k, v, chunk_size=0)
+    with pytest.raises(ValueError, match="divisible"):
+        chunked_attention(q[:3], k, v, chunk_size=4)
+
+
+def test_fused_attention_scale_and_head_dim_guard_order():
+    from meristax.core.layers.attention import _fused_attention, chunked_attention
+
+    q = jr.normal(jr.PRNGKey(110), (2, 8, 16), dtype=jnp.bfloat16)
+    k = jr.normal(jr.PRNGKey(111), (2, 8, 16), dtype=jnp.bfloat16)
+    v = jr.normal(jr.PRNGKey(112), (2, 8, 16), dtype=jnp.bfloat16)
+    ref = chunked_attention(q, k, v, chunk_size=8, scale=1.0, inference=True)
+    fused = _fused_attention(q, k, v, scale=1.0, implementation="xla")
+    np.testing.assert_allclose(
+        np.asarray(fused, dtype=np.float32),
+        np.asarray(ref, dtype=np.float32),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+    # Dtype check fires BEFORE head_dim check on float32 wide-head inputs.
+    wide_f32 = jnp.zeros((2, 8, 256), dtype=jnp.float32)
+    with pytest.raises(ValueError, match="bfloat16 or float16"):
+        _fused_attention(wide_f32, wide_f32, wide_f32, implementation="cudnn")
+
+    # head_dim > 128 or head_dim % 8 != 0 rejected on bfloat16 cuDNN.
+    wide_bf16 = jnp.zeros((2, 8, 256), dtype=jnp.bfloat16)
+    with pytest.raises(ValueError, match="head_dim <= 128"):
+        _fused_attention(wide_bf16, wide_bf16, wide_bf16, implementation="cudnn")
+    odd_bf16 = jnp.zeros((2, 8, 12), dtype=jnp.bfloat16)
+    with pytest.raises(ValueError, match="divisible by 8"):
+        _fused_attention(odd_bf16, odd_bf16, odd_bf16, implementation="cudnn")

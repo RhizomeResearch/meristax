@@ -140,8 +140,7 @@ def test_exemplars_alone_keep_the_reference_detections(reference, models):
 
 
 def test_exemplar_placeholder_text_gives_the_reference_token_ids(reference):
-    pytest.importorskip("ftfy")
-    pytest.importorskip("regex")
+    pytest.importorskip("tokenizers")
 
     token_ids, padding_mask = ClipBpeTokenizer().encode(["<text placeholder>"])
 

@@ -3,11 +3,12 @@ import hashlib
 import html
 import importlib.resources
 import io
-import itertools
-import math
 import os
+import re
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import numpy as np
@@ -24,7 +25,7 @@ from meristax._io import (
     write_sha256_record,
 )
 
-# SentencePiece models are a few megabytes at most.
+# Tokenizer JSON files (including large multimodal vocabularies) stay under 64 MiB.
 _MAX_TOKENIZER_BYTES = 64 * 1024 * 1024
 
 _CLIP_VOCABULARY_FILE = "bpe_simple_vocab_16e6.txt.gz"
@@ -37,6 +38,13 @@ _CLIP_TOKEN_PATTERN = (
     r"<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d"
     r"|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+"
 )
+_WHITESPACE_RE = re.compile(r"\s+")
+
+__all__ = [
+    "ClipBpeTokenizer",
+    "SentencePieceTokenizer",
+    "load_tokenizer_json",
+]
 
 
 def _fetch_tokenizer(url: str, expected_sha256: str | None) -> tuple[Path, bytes]:
@@ -93,34 +101,91 @@ def _fetch_tokenizer(url: str, expected_sha256: str | None) -> tuple[Path, bytes
     return model_file_path, content
 
 
-def _require_tensorflow_text():
+def _require_tokenizers():
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     try:
-        import tensorflow as tf
-        import tensorflow_text
+        import tokenizers
     except ImportError as exc:
         raise ImportError(
-            "`tensorflow` and `tensorflow_text` are required for language "
-            "tokenizers. Install Meristax with the 'language' extra (for example, "
-            'pip install "meristax[language]").'
+            "`tokenizers` is required for Meristax tokenizers. Install Meristax "
+            "with the 'tokenizers' extra (for example, "
+            'pip install "meristax[tokenizers]").'
         ) from exc
-    return tf, tensorflow_text
+    return tokenizers
 
 
-def _require_clip():
+def load_tokenizer_json(
+    *,
+    identifier: str | None = None,
+    url: str | None = None,
+    path: str | os.PathLike[str] | None = None,
+    expected_sha256: str | None = None,
+) -> Any:
+    """Load a verified Hugging Face ``tokenizers`` JSON tokenizer.
+
+    Pass exactly one of *identifier*, *url*, or *path*:
+
+    - *identifier*: a tokenizer pinned in this release's manifest, downloaded
+      into the Hugging Face cache and verified against its pinned SHA-256.
+    - *url*: an ``http://`` or ``https://`` file cached under
+      ``~/.cache/meristax/tokenizers`` and verified against *expected_sha256*
+      or the server's SHA-256 ``ETag``.
+    - *path*: a local ``tokenizer.json`` file, optionally verified against
+      *expected_sha256*.
+
+    Raises:
+        ValueError: If source arguments are invalid, verification or size
+            limits fail, or the file is not valid ``tokenizer.json`` (including
+            legacy binary SentencePiece ``.model`` files).
+        FileNotFoundError: If *path* does not exist.
+        ImportError: If the ``tokenizers`` extra is not installed.
+    """
+    sources = {"identifier": identifier, "url": url, "path": path}
+    given = [name for name, value in sources.items() if value]
+    if len(given) != 1:
+        raise ValueError(
+            "Pass exactly one of identifier, url or path; got "
+            f"{', '.join(given) or 'none'}."
+        )
+    if identifier and expected_sha256 is not None:
+        raise ValueError(
+            "expected_sha256 applies to url= and path=: a published tokenizer "
+            "is checked against the SHA-256 this release pins."
+        )
+    if expected_sha256 is not None:
+        expected_sha256 = validate_sha256(expected_sha256, label="expected_sha256")
+    tokenizers_mod = _require_tokenizers()
+
+    if url:
+        _, content = _fetch_tokenizer(url, expected_sha256)
+        label = f"Tokenizer {url}"
+    else:
+        if identifier:
+            # download_single_file checked the cached file, but it can change
+            # before it is read, so the bytes loaded are hashed again.
+            file, expected_sha256 = _hub.download_single_file(identifier)
+            label = f"Tokenizer {identifier!r}"
+        else:
+            assert path is not None
+            file, label = Path(path).expanduser(), f"Tokenizer {path!s}"
+        content = bytes(
+            read_verified(
+                file, expected_sha256, max_bytes=_MAX_TOKENIZER_BYTES, label=label
+            )
+        )
+
     try:
-        import ftfy
-        import regex
-    except ImportError as exc:
-        raise ImportError(
-            "`ftfy` and `regex` are required for the CLIP tokenizer. Install "
-            "Meristax with the 'clip' extra (for example, "
-            'pip install "meristax[clip]").'
+        return tokenizers_mod.Tokenizer.from_buffer(content)
+    except Exception as exc:
+        raise ValueError(
+            f"{label} could not be parsed as a Hugging Face `tokenizer.json` "
+            "file. Binary SentencePiece `.model` files are not supported; "
+            "provide a Rust `tokenizers` JSON file (`tokenizer.json`)."
         ) from exc
-    return ftfy, regex
 
 
 class SentencePieceTokenizer:
-    """SentencePiece tokenizer wrapper used by Meristax language checkpoints."""
+    """SentencePiece-compatible tokenizer backed by Rust ``tokenizers`` JSON."""
 
     def __init__(
         self,
@@ -129,7 +194,7 @@ class SentencePieceTokenizer:
         path: str | os.PathLike[str] | None = None,
         expected_sha256: str | None = None,
     ):
-        """Load a published, downloaded or local SentencePiece model.
+        """Load a published, downloaded or local ``tokenizer.json`` model.
 
         Pass exactly one source:
 
@@ -141,52 +206,25 @@ class SentencePieceTokenizer:
           ``~/.cache/meristax/tokenizers`` and checked against
           *expected_sha256*, else against the SHA-256 the server sends as its
           ETag.
-        - *path*: a local file, checked against *expected_sha256* when given.
+        - *path*: a local ``tokenizer.json`` file, checked against
+          *expected_sha256* when given.
 
         Raises:
             ValueError: If not exactly one source is given, *expected_sha256*
                 is given with *identifier*, *identifier* is not published in
-                this release, or the file does not match its trusted SHA-256.
+                this release, the file does not match its trusted SHA-256, or
+                the payload is not valid ``tokenizer.json``.
             FileNotFoundError: If *path* does not exist.
-            ImportError: If the ``language`` extra is not installed.
+            ImportError: If the ``tokenizers`` extra is not installed.
         """
-        sources = {"identifier": identifier, "url": url, "path": path}
-        given = [name for name, value in sources.items() if value]
-        if len(given) != 1:
-            raise ValueError(
-                "Pass exactly one of identifier, url or path; got "
-                f"{', '.join(given) or 'none'}."
-            )
-        if identifier and expected_sha256 is not None:
-            raise ValueError(
-                "expected_sha256 applies to url= and path=: a published tokenizer "
-                "is checked against the SHA-256 this release pins."
-            )
-        _, tensorflow_text = _require_tensorflow_text()
-
-        if url:
-            _, model = _fetch_tokenizer(url, expected_sha256)
-        else:
-            if identifier:
-                # download_single_file checked the cached file, but it can
-                # change before it is read, so the bytes loaded are hashed again.
-                file, expected_sha256 = _hub.download_single_file(identifier)
-                label = f"Tokenizer {identifier!r}"
-            else:
-                assert path is not None
-                file, label = Path(path).expanduser(), f"Tokenizer {path!s}"
-                if expected_sha256 is not None:
-                    expected_sha256 = validate_sha256(
-                        expected_sha256, label="expected_sha256"
-                    )
-            model = bytes(
-                read_verified(
-                    file, expected_sha256, max_bytes=_MAX_TOKENIZER_BYTES, label=label
-                )
-            )
-        self.tokenizer = tensorflow_text.SentencepieceTokenizer(
-            model=model, add_eos=False, add_bos=False
+        self.tokenizer = load_tokenizer_json(
+            identifier=identifier,
+            url=url,
+            path=path,
+            expected_sha256=expected_sha256,
         )
+        self.tokenizer.no_padding()
+        self.tokenizer.no_truncation()
 
     def download(self, url: str, expected_sha256: str | None = None) -> Path:
         """Download and cache the tokenizer file at *url*.
@@ -199,33 +237,45 @@ class SentencePieceTokenizer:
         model_file_path, _ = _fetch_tokenizer(url, expected_sha256)
         return model_file_path
 
-    def encode(self, input_text, max_length: int = 64, lowercase: bool = True):
-        """Return ``(token_ids, padding_mask)`` arrays.
+    def encode(
+        self,
+        input_text: str | Sequence[str],
+        max_length: int = 64,
+        lowercase: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(token_ids, padding_mask)`` ``int32`` arrays.
 
         ``padding_mask`` uses ``1`` for padding tokens and ``0`` for valid
         tokens, matching :class:`TextTransformerEncoder`.
         """
-        tf, _ = _require_tensorflow_text()
-        text = tf.strings.lower(input_text) if lowercase else input_text
-        ragged_tokens = self.tokenizer.tokenize(text)
-        token_lengths = ragged_tokens.row_lengths()
-        tokens = ragged_tokens.to_tensor(default_value=0)
-        curr_len = tokens.shape[1]
-        if curr_len > max_length:
-            tokens = tokens[:, :max_length]
-        else:
-            padding_len = max_length - curr_len
-            tokens = tf.pad(tokens, [[0, 0], [0, padding_len]], constant_values=0)
-        valid_lengths = tf.minimum(token_lengths, max_length)
-        padding_mask = 1 - tf.sequence_mask(
-            valid_lengths,
-            maxlen=max_length,
-            dtype=tf.int32,
-        )
-        return tokens.numpy(), padding_mask.numpy()
+        if (
+            isinstance(max_length, bool)
+            or not isinstance(max_length, int)
+            or max_length <= 0
+        ):
+            raise ValueError("max_length must be a positive integer.")
+        texts = [input_text] if isinstance(input_text, str) else list(input_text)
+        if not texts:
+            return (
+                np.zeros((0, max_length), dtype=np.int32),
+                np.ones((0, max_length), dtype=np.int32),
+            )
+        if lowercase:
+            # Match TensorFlow `tf.strings.lower`: ASCII-only lowercasing.
+            texts = [text.encode("utf-8").lower().decode("utf-8") for text in texts]
+        encodings = self.tokenizer.encode_batch(texts, add_special_tokens=False)
+        token_ids = np.zeros((len(texts), max_length), dtype=np.int32)
+        padding_mask = np.ones((len(texts), max_length), dtype=np.int32)
+        for row, encoding in enumerate(encodings):
+            ids = encoding.ids[:max_length]
+            valid_len = len(ids)
+            if valid_len > 0:
+                token_ids[row, :valid_len] = ids
+                padding_mask[row, :valid_len] = 0
+        return token_ids, padding_mask
 
 
-# The CLIP helpers below and ClipBpeTokenizer are adapted from OpenAI CLIP's
+# The CLIP vocabulary symbol mapping below is adapted from OpenAI CLIP's
 # clip/simple_tokenizer.py (https://github.com/openai/CLIP), MIT License,
 # Copyright (c) 2021 OpenAI.
 def _clip_byte_encoder() -> dict[int, str]:
@@ -245,35 +295,23 @@ def _clip_byte_encoder() -> dict[int, str]:
     return dict(zip(printable, map(chr, characters), strict=True))
 
 
-def _clip_symbol_pairs(word: tuple[str, ...]) -> set[tuple[str, str]]:
-    return set(itertools.pairwise(word))
-
-
-def _clip_merge_pair(word: tuple[str, ...], pair: tuple[str, str]) -> tuple[str, ...]:
-    first, second = pair
-    merged = []
-    index = 0
-    while index < len(word):
-        if word[index : index + 2] == (first, second):
-            merged.append(first + second)
-            index += 2
-        else:
-            merged.append(word[index])
-            index += 1
-    return tuple(merged)
+def _clean_clip_text(text: str) -> str:
+    text = html.unescape(html.unescape(text))
+    text = unicodedata.normalize("NFC", text)
+    return _WHITESPACE_RE.sub(" ", text).strip().lower()
 
 
 class ClipBpeTokenizer:
-    """CLIP byte-level BPE tokenizer producing fixed-length token sequences.
+    """CLIP byte-level BPE tokenizer backed by Rust ``tokenizers``.
 
     Reads the CLIP vocabulary shipped with Meristax, or the gzipped merges file at
-    ``path``. Requires the ``clip`` extra.
+    ``path``. Requires the ``tokenizers`` extra.
     """
 
     def __init__(
         self, context_length: int = 32, path: str | os.PathLike[str] | None = None
     ):
-        _, regex = _require_clip()
+        tokenizers_mod = _require_tokenizers()
         vocabulary = (
             importlib.resources.files("meristax.language")
             / "data"
@@ -282,48 +320,49 @@ class ClipBpeTokenizer:
             else Path(path).expanduser()
         )
         lines = gzip.decompress(vocabulary.read_bytes()).decode("utf-8").split("\n")
-        merges = [tuple(line.split()) for line in lines[1 : _CLIP_MAX_MERGES + 1]]
+        merges = [
+            (parts[0], parts[1])
+            for line in lines[1 : _CLIP_MAX_MERGES + 1]
+            if len(parts := line.split()) == 2
+        ]
 
         self.context_length = context_length
-        self._byte_encoder = _clip_byte_encoder()
-        symbols = list(self._byte_encoder.values())
-        symbols += [symbol + "</w>" for symbol in symbols]
-        symbols += ["".join(merge) for merge in merges]
-        symbols += [_CLIP_START_TOKEN, _CLIP_END_TOKEN]
-        self._token_ids = {symbol: index for index, symbol in enumerate(symbols)}
-        self._merge_ranks = {merge: rank for rank, merge in enumerate(merges)}
-        self._bpe_cache = {
-            _CLIP_START_TOKEN: [_CLIP_START_TOKEN],
-            _CLIP_END_TOKEN: [_CLIP_END_TOKEN],
-        }
-        self._pattern = regex.compile(_CLIP_TOKEN_PATTERN, regex.IGNORECASE)
+        byte_symbols = list(_clip_byte_encoder().values())
+        symbols = [
+            *byte_symbols,
+            *(symbol + "</w>" for symbol in byte_symbols),
+            *("".join(merge) for merge in merges),
+            _CLIP_START_TOKEN,
+            _CLIP_END_TOKEN,
+        ]
+        vocab = {symbol: index for index, symbol in enumerate(symbols)}
+        self._start_id = vocab[_CLIP_START_TOKEN]
+        self._end_id = vocab[_CLIP_END_TOKEN]
 
-    def _bpe(self, token: str) -> list[str]:
-        if token in self._bpe_cache:
-            return self._bpe_cache[token]
-
-        word = (*token[:-1], token[-1] + "</w>")
-        pairs = _clip_symbol_pairs(word)
-        while pairs:
-            best = min(pairs, key=lambda pair: self._merge_ranks.get(pair, math.inf))
-            if best not in self._merge_ranks:
-                break
-            word = _clip_merge_pair(word, best)
-            pairs = _clip_symbol_pairs(word)
-
-        self._bpe_cache[token] = list(word)
-        return self._bpe_cache[token]
-
-    def _encode_text(self, text: str) -> list[int]:
-        ftfy, regex = _require_clip()
-        text = html.unescape(html.unescape(ftfy.fix_text(text))).strip()
-        text = regex.sub(r"\s+", " ", text).strip().lower()
-
-        token_ids = []
-        for token in self._pattern.findall(text):
-            encoded = "".join(self._byte_encoder[b] for b in token.encode("utf-8"))
-            token_ids.extend(self._token_ids[symbol] for symbol in self._bpe(encoded))
-        return token_ids
+        tokenizer = tokenizers_mod.Tokenizer(
+            tokenizers_mod.models.BPE(
+                vocab=vocab,
+                merges=merges,
+                end_of_word_suffix="</w>",
+            )
+        )
+        tokenizer.pre_tokenizer = tokenizers_mod.pre_tokenizers.Sequence(
+            [
+                tokenizers_mod.pre_tokenizers.Split(
+                    tokenizers_mod.Regex(_CLIP_TOKEN_PATTERN),
+                    behavior="removed",
+                    invert=True,
+                ),
+                tokenizers_mod.pre_tokenizers.ByteLevel(
+                    add_prefix_space=False,
+                    use_regex=False,
+                ),
+            ]
+        )
+        tokenizer.add_special_tokens([_CLIP_START_TOKEN, _CLIP_END_TOKEN])
+        tokenizer.no_padding()
+        tokenizer.no_truncation()
+        self._tokenizer = tokenizer
 
     def encode(self, texts: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(token_ids, padding_mask)`` arrays of shape ``(N, context_length)``.
@@ -334,14 +373,18 @@ class ClipBpeTokenizer:
         if isinstance(texts, str):
             raise TypeError("encode expects a sequence of strings, not a single str.")
 
-        start_id = self._token_ids[_CLIP_START_TOKEN]
-        end_id = self._token_ids[_CLIP_END_TOKEN]
+        cleaned = [_clean_clip_text(text) for text in texts]
+        encodings = (
+            self._tokenizer.encode_batch(cleaned, add_special_tokens=False)
+            if cleaned
+            else []
+        )
         token_ids = np.zeros((len(texts), self.context_length), dtype=np.int32)
         padding_mask = np.ones((len(texts), self.context_length), dtype=bool)
-        for row, text in enumerate(texts):
-            sequence = [start_id, *self._encode_text(text), end_id]
+        for row, encoding in enumerate(encodings):
+            sequence = [self._start_id, *encoding.ids, self._end_id]
             if len(sequence) > self.context_length:
-                sequence = [*sequence[: self.context_length - 1], end_id]
+                sequence = [*sequence[: self.context_length - 1], self._end_id]
             token_ids[row, : len(sequence)] = sequence
             padding_mask[row, : len(sequence)] = False
         return token_ids, padding_mask

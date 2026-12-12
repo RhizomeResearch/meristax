@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import wave
 from dataclasses import dataclass
 from os import PathLike
@@ -12,9 +13,12 @@ import numpy as np
 
 __all__ = [
     "AudioPreprocessingSpec",
+    "decode_pcm16_wav",
     "get_ast_preprocessing_spec",
     "load_ast_wav",
+    "mono_float32",
     "preprocess_ast_waveform",
+    "resample_sinc_interp_hann",
 ]
 
 
@@ -74,9 +78,7 @@ class AudioPreprocessingSpec:
                 "Only normalized float32 waveform amplitudes are supported."
             )
         if self.resampling_method != "sinc_interp_hann":
-            raise ValueError(
-                "Only TorchAudio's 'sinc_interp_hann' resampler is supported."
-            )
+            raise ValueError("Only the 'sinc_interp_hann' resampler is supported.")
         if self.resampling_lowpass_filter_width <= 0:
             raise ValueError("resampling_lowpass_filter_width must be positive.")
         if not 0.0 < self.resampling_rolloff <= 1.0:
@@ -89,6 +91,8 @@ class AudioPreprocessingSpec:
             raise ValueError(
                 "fft_length must be the next power of two covering one frame."
             )
+        if not self.snip_edges:
+            raise ValueError("Only snip_edges=True framing is supported.")
         if self.window_type != "hanning":
             raise ValueError(
                 "Checkpoint-faithful AST preprocessing uses a Hanning window."
@@ -211,21 +215,16 @@ def get_ast_preprocessing_spec(variant: str) -> AudioPreprocessingSpec:
         ) from exc
 
 
-def _require_audio_dependencies():
-    try:
-        import torch
-        from torchaudio.compliance.kaldi import fbank
-        from torchaudio.functional import resample
-    except ImportError as exc:
-        raise ImportError(
-            "PyTorch and TorchAudio are required for checkpoint-faithful AST waveform "
-            "preprocessing. Install Meristax with the 'audio' extra (for example, "
-            'pip install "meristax[audio]").'
-        ) from exc
-    return torch, fbank, resample
+def _validate_positive_int(value: int, name: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"{name} must be an integer.")
+    if value <= 0:
+        raise ValueError(f"{name} must be positive.")
+    return value
 
 
-def _mono_float32(waveform: np.ndarray) -> np.ndarray:
+def mono_float32(waveform: np.ndarray) -> np.ndarray:
+    """Validate and downmix a 1D ``(samples,)`` or 2D ``(channels, samples)`` waveform."""
     array = np.asarray(waveform)
     if array.ndim not in (1, 2):
         raise ValueError("waveform must have shape (samples,) or (channels, samples).")
@@ -244,6 +243,146 @@ def _mono_float32(waveform: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(array)
 
 
+def resample_sinc_interp_hann(
+    waveform: np.ndarray,
+    orig_freq: int,
+    new_freq: int,
+    *,
+    lowpass_filter_width: int = 6,
+    rolloff: float = 0.99,
+) -> np.ndarray:
+    """Pure-NumPy windowed-sinc (Hann) resampler matching TorchAudio's ``sinc_interp_hann``."""
+    _validate_positive_int(orig_freq, "orig_freq")
+    _validate_positive_int(new_freq, "new_freq")
+    _validate_positive_int(lowpass_filter_width, "lowpass_filter_width")
+    if isinstance(rolloff, bool) or not isinstance(rolloff, (int, float)):
+        raise TypeError("rolloff must be a float in (0, 1].")
+    if not 0.0 < rolloff <= 1.0:
+        raise ValueError("rolloff must be in (0, 1].")
+
+    array = np.asarray(waveform)
+    if array.ndim not in (1, 2):
+        raise ValueError("waveform must have shape (samples,) or (channels, samples).")
+
+    orig_len = array.shape[-1]
+    if orig_len == 0:
+        return np.empty((*array.shape[:-1], 0), dtype=np.float32)
+    if orig_freq == new_freq:
+        return np.array(array, dtype=np.float32, copy=True)
+
+    gcd = math.gcd(orig_freq, new_freq)
+    orig_g = orig_freq // gcd
+    new_g = new_freq // gcd
+    base_freq = min(orig_g, new_g) * float(rolloff)
+    width = math.ceil(lowpass_filter_width * orig_g / base_freq)
+    scale = base_freq / orig_g
+    target_length = math.ceil(new_freq * orig_len / orig_freq)
+
+    is_1d = array.ndim == 1
+    x = np.ascontiguousarray(array[None, :] if is_1d else array, dtype=np.float32)
+    channels = x.shape[0]
+    pad_left = width + 1
+    pad_right = width + 2
+    padded = np.pad(x, ((0, 0), (pad_left, pad_right)), mode="constant")
+
+    offsets = np.arange(-width, width + 2, dtype=np.int64)
+    out = np.empty((channels, target_length), dtype=np.float32)
+    chunk_size = 16_384
+    ratio = orig_g / new_g
+    for start in range(0, target_length, chunk_size):
+        stop = min(start + chunk_size, target_length)
+        n = np.arange(start, stop, dtype=np.int64)
+        exact = (n * orig_g) / new_g
+        base = np.floor(exact).astype(np.int64)
+        sample_idx = base[:, None] + offsets[None, :]
+        # dt = (i - n * orig_g / new_g) * base_freq / orig_g
+        t = (sample_idx - n[:, None] * ratio) * scale
+        t = np.clip(t, -lowpass_filter_width, lowpass_filter_width)
+        window = np.cos(t * (math.pi / (2.0 * lowpass_filter_width))) ** 2
+        t_pi = t * math.pi
+        sinc = np.where(
+            t_pi == 0.0, 1.0, np.sin(t_pi) / np.where(t_pi == 0.0, 1.0, t_pi)
+        )
+        weights = (sinc * window * scale).astype(np.float32)
+        gathered = padded[:, sample_idx + pad_left]
+        out[:, start:stop] = np.einsum("ckt,kt->ck", gathered, weights)
+
+    return out[0] if is_1d else out
+
+
+def _kaldi_mel(freq_hz: np.ndarray | float) -> np.ndarray:
+    return 1127.0 * np.log(1.0 + np.asarray(freq_hz, dtype=np.float64) / 700.0)
+
+
+def _kaldi_fbank(waveform: np.ndarray, *, spec: AudioPreprocessingSpec) -> np.ndarray:
+    """Compute pure-NumPy Kaldi log-power mel filterbanks matching ``spec``."""
+    window_size = int(spec.sample_rate * spec.frame_length_ms * 0.001)
+    window_shift = int(spec.sample_rate * spec.frame_shift_ms * 0.001)
+    num_samples = waveform.shape[0]
+    num_frames = 1 + (num_samples - window_size) // window_shift
+
+    stride = waveform.strides[0]
+    frames = np.lib.stride_tricks.as_strided(
+        waveform,
+        shape=(num_frames, window_size),
+        strides=(window_shift * stride, stride),
+    ).astype(np.float32, copy=True)
+
+    if spec.remove_dc_offset:
+        frames -= np.mean(frames, axis=1, keepdims=True)
+
+    if spec.preemphasis_coefficient != 0.0:
+        coeff = np.float32(spec.preemphasis_coefficient)
+        prev = np.concatenate((frames[:, :1], frames[:, :-1]), axis=1)
+        frames = frames - coeff * prev
+
+    hann = (
+        0.5
+        - 0.5
+        * np.cos(
+            (2.0 * math.pi / (window_size - 1))
+            * np.arange(window_size, dtype=np.float64)
+        )
+    ).astype(np.float32)
+    frames *= hann[None, :]
+
+    spectrum = np.fft.rfft(frames, n=spec.fft_length, axis=-1)
+    power = (spectrum.real**2 + spectrum.imag**2).astype(np.float32)
+
+    num_fft_bins = spec.fft_length // 2
+    nyquist = 0.5 * spec.sample_rate
+    low_freq = spec.low_frequency_hz
+    high_freq = (
+        spec.high_frequency_hz
+        if spec.high_frequency_hz > 0.0
+        else nyquist + spec.high_frequency_hz
+    )
+    mel_low = float(_kaldi_mel(low_freq))
+    mel_high = float(_kaldi_mel(high_freq))
+    mel_delta = (mel_high - mel_low) / (spec.num_mel_bins + 1)
+
+    bins = np.arange(spec.num_mel_bins, dtype=np.float64)[:, None]
+    left_mel = mel_low + bins * mel_delta
+    center_mel = mel_low + (bins + 1.0) * mel_delta
+    right_mel = mel_low + (bins + 2.0) * mel_delta
+
+    fft_bin_width = spec.sample_rate / spec.fft_length
+    mel_f = _kaldi_mel(fft_bin_width * np.arange(num_fft_bins, dtype=np.float64))[
+        None, :
+    ]
+    up_slope = (mel_f - left_mel) / (center_mel - left_mel)
+    down_slope = (right_mel - mel_f) / (right_mel - center_mel)
+    mel_banks = np.zeros((num_fft_bins + 1, spec.num_mel_bins), dtype=np.float32)
+    mel_banks[:num_fft_bins, :] = np.maximum(0.0, np.minimum(up_slope, down_slope)).T
+
+    mel_energies = power @ mel_banks
+    mel_energies = np.maximum(mel_energies, np.finfo(np.float32).eps)
+    features = np.log(mel_energies).astype(np.float32, copy=False)
+    if spec.subtract_mean:
+        features = features - np.mean(features, axis=0, keepdims=True)
+    return features
+
+
 def preprocess_ast_waveform(
     waveform: np.ndarray,
     sampling_rate: int,
@@ -256,76 +395,59 @@ def preprocess_ast_waveform(
     ``(channels, samples)``. Multi-channel inputs are averaged to mono. This is
     a deterministic CPU boundary and is not JAX-jittable.
     """
-    if not isinstance(sampling_rate, int) or isinstance(sampling_rate, bool):
-        raise TypeError("sampling_rate must be an integer.")
-    if sampling_rate <= 0:
-        raise ValueError("sampling_rate must be positive.")
+    _validate_positive_int(sampling_rate, "sampling_rate")
 
-    array = _mono_float32(waveform)
+    array = mono_float32(waveform)
     frame_samples = round(spec.sample_rate * spec.frame_length_ms / 1000)
     if sampling_rate == spec.sample_rate and array.size < frame_samples:
         raise ValueError(
             f"waveform must contain at least {frame_samples} samples after resampling."
         )
-    torch, fbank, resample = _require_audio_dependencies()
-    tensor = torch.from_numpy(array)
     if sampling_rate != spec.sample_rate:
-        tensor = resample(
-            tensor,
+        array = resample_sinc_interp_hann(
+            array,
             sampling_rate,
             spec.sample_rate,
             lowpass_filter_width=spec.resampling_lowpass_filter_width,
             rolloff=spec.resampling_rolloff,
-            resampling_method=spec.resampling_method,
         )
-    if tensor.numel() < frame_samples:
+    if array.size < frame_samples:
         raise ValueError(
             f"waveform must contain at least {frame_samples} samples after resampling."
         )
 
-    features = fbank(
-        tensor.unsqueeze(0),
-        dither=spec.dither,
-        energy_floor=spec.energy_floor,
-        frame_length=spec.frame_length_ms,
-        frame_shift=spec.frame_shift_ms,
-        high_freq=spec.high_frequency_hz,
-        htk_compat=False,
-        low_freq=spec.low_frequency_hz,
-        min_duration=0.0,
-        num_mel_bins=spec.num_mel_bins,
-        preemphasis_coefficient=spec.preemphasis_coefficient,
-        raw_energy=spec.raw_energy,
-        remove_dc_offset=spec.remove_dc_offset,
-        round_to_power_of_two=spec.round_to_power_of_two,
-        sample_frequency=spec.sample_rate,
-        snip_edges=spec.snip_edges,
-        subtract_mean=spec.subtract_mean,
-        use_energy=spec.use_energy,
-        use_log_fbank=spec.use_log_fbank,
-        use_power=spec.use_power,
-        window_type=spec.window_type,
-    )
+    features = _kaldi_fbank(array, spec=spec)
     features = features[: spec.max_frames]
     if features.shape[0] < spec.max_frames:
-        features = torch.nn.functional.pad(
+        features = np.pad(
             features,
-            (0, 0, 0, spec.max_frames - features.shape[0]),
-            value=spec.padding_value,
+            ((0, spec.max_frames - features.shape[0]), (0, 0)),
+            mode="constant",
+            constant_values=spec.padding_value,
         )
     features = (features - spec.normalization_mean) / (
         spec.normalization_std * spec.normalization_scale
     )
-    return features.numpy().astype(np.float32, copy=False)
+    return features.astype(np.float32, copy=False)
 
 
-def _decode_pcm16_wav(path: str | PathLike[str]) -> tuple[np.ndarray, int]:
-    with wave.open(str(Path(path)), "rb") as wav:
-        if wav.getcomptype() != "NONE" or wav.getsampwidth() != 2:
-            raise ValueError("Only uncompressed 16-bit PCM WAV files are supported.")
-        sample_rate = wav.getframerate()
-        channels = wav.getnchannels()
-        frames = wav.readframes(wav.getnframes())
+def decode_pcm16_wav(path: str | PathLike[str]) -> tuple[np.ndarray, int]:
+    """Decode an uncompressed 16-bit PCM WAV file into ``((channels, samples), sample_rate)``."""
+    try:
+        with wave.open(str(Path(path)), "rb") as wav:
+            if wav.getcomptype() != "NONE" or wav.getsampwidth() != 2:
+                raise ValueError(
+                    "Only uncompressed 16-bit PCM WAV files are supported."
+                )
+            sample_rate = wav.getframerate()
+            channels = wav.getnchannels()
+            frames = wav.readframes(wav.getnframes())
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(
+            "Only uncompressed 16-bit PCM WAV files are supported."
+        ) from exc
+    if channels <= 0 or sample_rate <= 0:
+        raise ValueError("Only uncompressed 16-bit PCM WAV files are supported.")
     samples = np.frombuffer(frames, dtype="<i2").reshape(-1, channels)
     waveform = samples.astype(np.float32).T / 32768.0
     return waveform, sample_rate
@@ -335,5 +457,5 @@ def load_ast_wav(
     path: str | PathLike[str], *, spec: AudioPreprocessingSpec
 ) -> np.ndarray:
     """Decode a local 16-bit PCM WAV file and preprocess it for AST."""
-    waveform, sampling_rate = _decode_pcm16_wav(path)
+    waveform, sampling_rate = decode_pcm16_wav(path)
     return preprocess_ast_waveform(waveform, sampling_rate, spec=spec)

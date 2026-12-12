@@ -110,4 +110,6 @@ def _import_builtin_models(modality: str | None) -> None:
     if registry_modality in (None, "tabular"):
         import meristax.tabular.models
     if registry_modality in (None, "timeseries"):
-        import meristax.timeseries.models  # noqa: F401
+        import meristax.timeseries.models
+    if registry_modality in (None, "multimodal"):
+        import meristax.multimodal.models  # noqa: F401

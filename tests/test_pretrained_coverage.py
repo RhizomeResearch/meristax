@@ -78,12 +78,9 @@ def test_every_pretrained_family_and_converter_path_has_a_representative_case():
 def test_pretrained_path_is_published_with_a_public_factory(case):
     assert case.identifier in PUBLISHED
 
-    if case.factory is None:
-        assert case.identifier == "tips_vits14_hr_text"
-    else:
-        assert callable(case.factory)
-        parameters = inspect.signature(case.factory).parameters
-        assert "pretrained" in parameters or any(
-            parameter.kind is inspect.Parameter.VAR_KEYWORD
-            for parameter in parameters.values()
-        )
+    assert callable(case.factory)
+    parameters = inspect.signature(case.factory).parameters
+    assert "pretrained" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )

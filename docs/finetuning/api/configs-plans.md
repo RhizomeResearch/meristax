@@ -101,7 +101,7 @@ Defined in `meristax.finetune.calibration`.
 ## `FeatureSpec`
 
 ```python
-class meristax.finetune.FeatureSpec(endpoint: 'str', output_layout: "Literal['BNC', 'BCHW', 'BTC', 'BCT', 'BC']", token_selection: "Literal['all', 'cls', 'patches', 'frames', 'last_valid', 'custom']", pooling: 'str | None', mask_field: 'str | None' = None, exclude_prompt_tokens: 'bool' = True, normalize: "Literal['none', 'l2', 'standardize']" = 'none', layer_aggregation: 'Mapping[str, Any] | None' = None, preprocessing_fingerprint: 'str | None' = None, endpoint_options: 'Mapping[str, Any] | None' = None, return_metadata: 'bool' = False) -> None
+class meristax.finetune.FeatureSpec(endpoint: 'str', output_layout: "Literal['BNC', 'BCHW', 'BTC', 'BCT', 'BC']", token_selection: "Literal['all', 'cls', 'patches', 'frames', 'last_valid', 'custom']", pooling: 'str | None', mask_field: 'str | None' = None, mask_polarity: "Literal['padding', 'valid']" = 'padding', exclude_prompt_tokens: 'bool' = True, normalize: "Literal['none', 'l2', 'standardize']" = 'none', layer_aggregation: 'Mapping[str, Any] | None' = None, preprocessing_fingerprint: 'str | None' = None, endpoint_options: 'Mapping[str, Any] | None' = None, return_metadata: 'bool' = False) -> None
 ```
 
 Defined in `meristax.finetune.config`.
@@ -295,7 +295,7 @@ Defined in `meristax.finetune.config`.
 ## `ParamInfo`
 
 ```python
-class meristax.finetune.ParamInfo(path: 'Path' = (), logical_id: 'str' = '', tags: 'frozenset[str]' = frozenset(), role: 'str' = '', depth: 'int | None' = None, is_array: 'bool' = False, is_inexact_array: 'bool' = False, trainable: 'bool' = False, weight_decay: 'bool' = False, lr_multiplier: 'float | None' = None, label: 'str | None' = None, layout: 'WeightLayout | None' = None, segment: 'ProjectionSegment | None' = None) -> None
+class meristax.finetune.ParamInfo(path: 'Path' = (), logical_id: 'str' = '', tags: 'frozenset[str]' = frozenset(), role: 'str' = '', depth: 'int | None' = None, depth_scope: 'str | None' = None, is_array: 'bool' = False, is_inexact_array: 'bool' = False, trainable: 'bool' = False, weight_decay: 'bool' = False, lr_multiplier: 'float | None' = None, label: 'str | None' = None, layout: 'WeightLayout | None' = None, segment: 'ProjectionSegment | None' = None) -> None
 ```
 
 Defined in `meristax.finetune.config`.

@@ -47,9 +47,10 @@ print(batch.shape)  # (2, 32)
 
 When a spec is present it controls endpoint traversal, selection, pooling, normalization, and aggregation. `pool` may
 stay at its default `"auto"` or name the same policy as the spec; a contradictory value raises `ValueError`. Without a
-spec, `extract_features` falls back to heuristics: it calls the first of `forward_features`, `features`, or the model
-itself, and infers pooling from the model's structure. Keep that route for third-party models without a declared
-contract.
+spec and under `pool="auto"`, `extract_features` first consults an optional `model.default_feature_spec()` method (used
+by `EmbeddingGemma2` and its sub-towers so readout returns the pooled embedding rather than falling back to `<bos>`),
+and otherwise falls back to heuristics: it calls the first of `forward_features`, `features`, or the model itself, and
+infers pooling from the model's structure. Keep that route for third-party models without a declared contract.
 
 ## Common vision readouts
 
@@ -107,8 +108,11 @@ print(mxft.extract_features(model, image, feature_spec=last_two_cls).shape)  # (
 
 ## Padding masks and preprocessing fingerprints
 
-Padded sequence models name their padding-mask argument in `mask_field`. A `preprocessing_fingerprint` binds the spec to
-one tokenizer or image pipeline; extraction then requires the same `observed_preprocessing_fingerprint` (or a
+Padded sequence models name their mask argument in `mask_field`—either a top-level argument name (`"padding_mask"`) or a
+dotted attribute path into a structured argument such as a `NamedTuple` (`"inputs.attention_mask"`). By default
+`mask_polarity="padding"` treats nonzero/`True` entries as padding; set `mask_polarity="valid"` when `True` marks real
+tokens (as in `EmbeddingGemma2Input.attention_mask`). A `preprocessing_fingerprint` binds the spec to one tokenizer or
+image pipeline; extraction then requires the same `observed_preprocessing_fingerprint` (or a
 `model.preprocessing_fingerprint` attribute):
 
 ```python
@@ -163,10 +167,12 @@ except ValueError as error:
   `mean_frame`, `attention`, `gem`, and `last_token`. `native` requires `model.global_pool` and runs that declared
   readout; `PromptedModel` exposes its base's `global_pool`, and the readout follows the prompt layout. `attention`
   draws a fresh random query from the `key` on every call and raises without one.
-- `mask_field` names one endpoint argument. Its polarity is fixed: zero means valid and nonzero means padding. Its shape
-  must equal the feature tensor with the feature axis removed. Masked mean and last-valid operations return a zero
-  vector for an all-padding example, including under JIT. (Pooling modules and heads use the opposite convention: their
-  `mask` marks valid tokens.)
+- `mask_field` names one endpoint argument or a dotted attribute path inside a structured argument (for example
+  `"inputs.attention_mask"`). `mask_polarity` controls how that mask is interpreted: `"padding"` (the default) treats
+  zero as valid and nonzero as padding, while `"valid"` treats nonzero as valid and zero as padding (`"valid"` requires
+  a non-`None` `mask_field`). Its shape must equal the feature tensor with the feature axis removed. Masked mean and
+  last-valid operations return a zero vector for an all-padding example, including under JIT. (Pooling modules and heads
+  always use the valid-token convention: their `mask` marks valid tokens.)
 - `exclude_prompt_tokens` controls whether patch selection and patch/native pooling omit declared prompt tokens. Base
   prefix and register tokens are always excluded from patch reductions.
 - `normalize` applies `l2` or `standardize` across the feature axis only, computing in float32 and returning the
@@ -193,17 +199,19 @@ except ValueError as error:
 
 Every built-in registered model family has a characterized explicit contract:
 
-| Registry family                                                                              | Endpoint                | Layout | Selection and pooling                                              |
-| -------------------------------------------------------------------------------------------- | ----------------------- | ------ | ------------------------------------------------------------------ |
-| `vit`                                                                                        | `forward_features`      | `BNC`  | `cls` with no pool, or `patches` with `mean_patch`                 |
-| `ast`                                                                                        | `forward_features`      | `BNC`  | `frames` with `mean_frame`, or `all` with `native`                 |
-| `fastervit`, `partialformer`, `mlla`, `vssd`, `pmt`                                          | `features`              | `BNC`  | `all` with `global_avg`                                            |
-| `eomt`                                                                                       | `features`              | `BNC`  | `all` with `global_avg` over the joint query and backbone tokens   |
-| `attnet`, `convnext`, `iformer`, `lowformer`, `mobilenetv3`, `reduceformer`, `shvit`, `sam3` | `features`              | `BCHW` | `all` with `global_avg`                                            |
-| `text_transformer_encoder`, `causal_text_transformer`                                        | `features`              | `BTC`  | `all` with `mean_token` and `mask_field="padding_mask"`            |
-| `t0`                                                                                         | `features`              | `BNC`  | `all` with `mean_token`                                            |
-| `tabpfn`                                                                                     | `__call__`              | `BC`   | `all` with no pooling                                              |
-| `deq`                                                                                        | `intermediate_features` | `BCHW` | `all` with `global_avg` and `layer_aggregation={"method": "last"}` |
+| Registry family                                                                              | Endpoint                | Layout | Selection and pooling                                                                                                     |
+| -------------------------------------------------------------------------------------------- | ----------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `vit`                                                                                        | `forward_features`      | `BNC`  | `cls` with no pool, or `patches` with `mean_patch`                                                                        |
+| `ast`                                                                                        | `forward_features`      | `BNC`  | `frames` with `mean_frame`, or `all` with `native`                                                                        |
+| `fastervit`, `partialformer`, `mlla`, `vssd`, `pmt`                                          | `features`              | `BNC`  | `all` with `global_avg`                                                                                                   |
+| `eomt`                                                                                       | `features`              | `BNC`  | `all` with `global_avg` over the joint query and backbone tokens                                                          |
+| `attnet`, `convnext`, `iformer`, `lowformer`, `mobilenetv3`, `reduceformer`, `shvit`, `sam3` | `features`              | `BCHW` | `all` with `global_avg`                                                                                                   |
+| `text_transformer_encoder`, `causal_text_transformer`                                        | `features`              | `BTC`  | `all` with `mean_token` and `mask_field="padding_mask"`                                                                   |
+| `t0`                                                                                         | `features`              | `BNC`  | `all` with `mean_token`                                                                                                   |
+| `tabpfn`                                                                                     | `__call__`              | `BC`   | `all` with no pooling                                                                                                     |
+| `embeddinggemma2`                                                                            | `__call__`              | `BC`   | `all` with no pooling (or `features`, `BTC`, `mean_token`, `mask_field="inputs.attention_mask"`, `mask_polarity="valid"`) |
+| `embeddinggemma2_vision_tower`, `embeddinggemma2_audio_tower`                                | `__call__`              | `BTC`  | `all` with no pooling                                                                                                     |
+| `deq`                                                                                        | `intermediate_features` | `BCHW` | `all` with `global_avg` and `layer_aggregation={"method": "last"}`                                                        |
 
 The DEQ contract passes `n_last_blocks=1` because its `features` endpoint returns both the feature map and solver
 diagnostics. TabPFN callers must keep `n_train` static when JIT-compiling, as for a direct model call. Named sizes and
@@ -221,7 +229,8 @@ invalid declarations are not silently redirected to that fallback.
 
 ## Serialization
 
-`FineTuneBundle.feature_spec` uses a versioned, strict codec. Version 2 stores endpoint options and metadata-return
-behavior; version 1 remains readable with those disabled. Pass `feature_spec=` to `save_delta` to store the executable
-contract and bind its preprocessing fingerprint into bundle lineage (see [serialization](serialization.md)). Unknown
-codec versions, fields, layouts, selections, pools, normalizations, and aggregation values are rejected on load.
+`FineTuneBundle.feature_spec` uses a versioned, strict codec. Version 2 stores endpoint options, metadata-return
+behavior, and `mask_polarity` (omitted `mask_polarity` decodes as `"padding"` for backward compatibility); version 1
+remains readable with those disabled. Pass `feature_spec=` to `save_delta` to store the executable contract and bind its
+preprocessing fingerprint into bundle lineage (see [serialization](serialization.md)). Unknown codec versions, fields,
+layouts, selections, pools, normalizations, and aggregation values are rejected on load.

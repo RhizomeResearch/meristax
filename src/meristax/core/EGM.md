@@ -16,7 +16,8 @@ This is the code that every modality shares. The direct files provide:
 - validation of the indices used to select intermediate features.
 
 The subdirectories hold the shared layers, the numerical kernels and the Deep Equilibrium layers. The vision, language,
-audio, tabular and timeseries packages build on `core`; only `vision`'s `DEQ` uses the Deep Equilibrium layers.
+audio, tabular, timeseries, and multimodal packages build on `core`; only `vision`'s `DEQ` uses the Deep Equilibrium
+layers.
 
 ## Interface
 
@@ -34,18 +35,21 @@ its submodule.
   `[tags.py:_add_attention_tags]`. `conv` goes to leaves with a path part containing `conv`, `conv.depthwise` to parts
   named `dwconv`, `depthwise_conv` or `depthwise`, and `conv.pointwise` to `pointwise_conv`, `pointwise` or parts
   starting with `pwconv`, all in any case (`Conv_0`, `DWConv`, `PWConv1`) `[tags.py:_add_conv_stage_tags]`.
-  `[tags.py:CANONICAL_TAGS]` lists documented tag names (including `quant.latent`, `quant.frozen`, `quant.scale`, and
-  `quant.zero_point`); `canonical_tags_for_path` also emits names outside it, such as `block.N`, `backbone`, `bias`,
-  `weight`, and those from `[tags.py:_add_peft_tags]` (`lora`, `adapter`). `[tags.py:Path]` is the
-  `tuple[str | int, ...]` path type and `[tags.py:Tagger]` the `(path, leaf) -> Iterable[str]` type.
-  `[tags.py:infer_block_depth]` returns the innermost index under `blocks` or `block`, `[tags.py:infer_depth]` returns
-  that index or falls back to the index that follows `stages`, `[tags.py:infer_depth_from_tags]` returns the `N` of
-  `block.N` (or `stage.N` with `axis="stage"`) tags and raises `ValueError` when they name several indices or `axis` is
-  neither `"block"` nor `"stage"`, and `[tags.py:key_path_to_path]` converts a JAX key path to the path form.
-  `[tags.py:resolve_tagger]` returns an explicit tagger, else the tree's own `parameter_tags(path, leaf)` method (how a
-  model declares its tagger), else `None`; only the object passed is read, not wrappers or containers of models.
-  `meristax.finetune` re-exports `canonical_tags_for_path`, `CANONICAL_TAGS`, `infer_depth`, and
-  `infer_depth_from_tags`; `key_path_to_path` is available from `meristax.finetune.paths`.
+  `[tags.py:CANONICAL_TAGS]` lists documented tag names (including `embedding.stem`, `mlp.gate`, `mlp.up`, `mlp.down`,
+  `block.mlp.{gate,up,down}`, `multimodal.{text,vision,audio,projector}`, `quant.latent`, `quant.frozen`, `quant.scale`,
+  and `quant.zero_point`); `canonical_tags_for_path` also emits names outside it, such as `block.N`, `backbone`, `bias`,
+  `weight`, and those from `[tags.py:_add_peft_tags]` (`lora`, `adapter`). `[tags.py:_add_mlp_tags]` matches `mlp`,
+  `ffn`, `ffn1`, `ffn2`, and `feed_forward` containers and tags `fc1`, `fc2`, `gate`, `up`, and `down` sub-parts
+  (emitting `mlp.hidden`/`block.mlp.hidden` on `fc1`, `gate`, and `up`). `[tags.py:Path]` is the `tuple[str | int, ...]`
+  path type and `[tags.py:Tagger]` the `(path, leaf) -> Iterable[str]` type. `[tags.py:infer_block_depth]` returns the
+  innermost index under `blocks` or `block`, `[tags.py:infer_depth]` returns that index or falls back to the index that
+  follows `stages`, `[tags.py:infer_depth_from_tags]` returns the `N` of `block.N` (or `stage.N` with `axis="stage"`)
+  tags and raises `ValueError` when they name several indices or `axis` is neither `"block"` nor `"stage"`, and
+  `[tags.py:key_path_to_path]` converts a JAX key path to the path form. `[tags.py:resolve_tagger]` returns an explicit
+  tagger, else the tree's own `parameter_tags(path, leaf)` method (how a model declares its tagger), else `None`; only
+  the object passed is read, not wrappers or containers of models. `meristax.finetune` re-exports
+  `canonical_tags_for_path`, `CANONICAL_TAGS`, `infer_depth`, and `infer_depth_from_tags`; `key_path_to_path` is
+  available from `meristax.finetune.paths`.
 - `[parameters.py:tagged]`: `tagged(*tags, when=None, **field_kwargs)` declares an Equinox field whose leaves carry
   `tags`, optionally only when `when(module)` is true, and raises `ValueError` without tags. `[parameters.py:buffer]` is
   `tagged("buffer", ...)`: an array the module stores but never trains.
@@ -69,7 +73,9 @@ its submodule.
   `is_resolution_wrapper`, `is_fixed_code_weight`, `is_peft_wrapper`, `has_peft_wrappers`, `has_quantized_nodes`,
   `has_unwrapped_quantized_nodes`, `resolve_unwrapped` (resolves unwrapped quantized leaves via `lignax.resolve` while
   preserving existing resolution wrappers and differentiating the scales of fixed-code weights),
-  `require_unpacked_qarray`, `logical_weight_shape`, `logical_weight_dtype`, `logical_owner_slot`, `evaluate_tagger`,
+  `require_unpacked_qarray`, `logical_weight_shape`, `logical_weight_dtype` (returns `weight.dtype` for plain arrays and
+  `ShapeDtypeStruct`, `weight.compute_dtype` for unpacked `QArray`s, `weight.compute_dtype` else `weight.weight.dtype`
+  for `FakeQuantized`, and recurses on `weight.base` for fixed-code weights), `logical_owner_slot`, `evaluate_tagger`,
   `logical_param_count`, `materialize_weight_deterministic`, `canonical_quantized_bytes`, and
   `extract_quantization_fingerprint`.
 - `[factory.py:build_model_variant]`:
@@ -86,7 +92,9 @@ its submodule.
   `tensor_name` (a checkpoint tensor name from a JAX key path), `named_arrays(tree, prefix=())` (every array leaf by
   tensor name), `state_index_paths(model)`, `state_arrays(paths, state)` and `bind_state(paths, state, arrays)` (an
   `eqx.nn.State` stored as `{tensor_name(StateIndex path + subpath): array}` and bound back), `require_state` (the
-  `TypeError` check the others share, which `serialization.py` runs before fetching), `is_state_index`, and
+  `TypeError` check the others share, which `serialization.py` runs before fetching), `is_state_index`,
+  `static_table(method)` (a `property` wrapper evaluating a static-config table under `jax.ensure_compile_time_eval()`
+  so compiled and exported graphs hold the table as a constant without storing it as a leaf), and
   `computed_value_settings(model)`, which lists the static fields of modules declaring `_has_computed_tables` for
   identity hashes. `meristax.finetune.paths` re-exports the path helpers. `serialization.py`,
   `finetune/serialization.py`, `finetune/peft/_compat.py` and `vision/_encoder_identity.py` use it.

@@ -15,6 +15,9 @@ import jax.random as jr
 import meristax.finetune as mxft
 from meristax.audio.models import AudioSpectrogramTransformer
 from meristax.language.models import CausalTextTransformer, TextTransformerEncoder
+from meristax.multimodal.models import EmbeddingGemma2, EmbeddingGemma2Input
+from meristax.multimodal.models.embeddinggemma2.audio import EmbeddingGemma2AudioTower
+from meristax.multimodal.models.embeddinggemma2.vision import EmbeddingGemma2VisionTower
 from meristax.tabular.models import TabPFN
 from meristax.timeseries.models import T0
 from meristax.vision.models import (
@@ -43,7 +46,7 @@ from support.init_signal import with_signal
 @dataclass(frozen=True)
 class ModelInvocation:
     model: Any
-    args: tuple[jax.Array, ...]
+    args: tuple[Any, ...]
     kwargs: dict[str, Any]
     spec: mxft.FeatureSpec
     native_features: Callable[[], jax.Array]
@@ -729,6 +732,148 @@ def _build_sam3(key: jax.Array) -> ModelInvocation:
     )
 
 
+def _tiny_vision_grid(width: int, height: int) -> jax.Array:
+    gx, gy = jnp.meshgrid(
+        jnp.arange(width, dtype=jnp.int32),
+        jnp.arange(height, dtype=jnp.int32),
+        indexing="xy",
+    )
+    return jnp.stack((gx, gy), axis=-1).reshape(-1, 2)
+
+
+def _build_embeddinggemma2(key: jax.Array) -> ModelInvocation:
+    model_key, img_key, vid_key, aud_key = _keys(key, 4)
+    model = EmbeddingGemma2(
+        text_config={
+            "vocab_size": 64,
+            "dim": 16,
+            "embedding_dim": 16,
+            "depth": 2,
+            "intermediate_size": 32,
+            "num_heads": 2,
+            "sliding_head_dim": 8,
+            "sliding_num_kv_heads": 1,
+            "full_head_dim": 8,
+            "full_num_kv_heads": 1,
+            "full_attention_interval": 2,
+            "sliding_window": 4,
+            "ple_dim": 8,
+            "mrl_dims": (8, 16),
+            "sliding_window_block_size": 4,
+            "full_attention_chunk_size": 4,
+        },
+        vision_config={
+            "dim": 16,
+            "out_dim": 16,
+            "depth": 2,
+            "intermediate_size": 32,
+            "num_heads": 2,
+            "head_dim": 8,
+            "patch_size": 2,
+            "pooling_kernel_size": 3,
+            "position_embedding_size": 16,
+            "attention_chunk_size": 9,
+        },
+        audio_config={
+            "num_mel_bins": 16,
+            "subsampling_conv_channels": (4, 4),
+            "dim": 16,
+            "output_proj_dims": 16,
+            "out_dim": 16,
+            "depth": 2,
+            "num_heads": 2,
+            "ffn_mult": 2,
+            "conv_kernel_size": 3,
+            "attention_chunk_size": 4,
+            "attention_context_left": 5,
+            "attention_context_right": 0,
+        },
+        image_token_id=60,
+        audio_token_id=61,
+        video_token_id=62,
+        pad_token_id=0,
+        key=model_key,
+    )
+    sample = EmbeddingGemma2Input(
+        input_ids=jnp.array([2, 5, 60, 60, 7, 62, 61, 61, 61, 61, 1], dtype=jnp.int32),
+        attention_mask=jnp.ones((11,), dtype=jnp.bool_),
+        pixel_values=jr.uniform(img_key, (1, 18, 12), dtype=jnp.float32),
+        image_position_ids=_tiny_vision_grid(6, 3)[None],
+        video_pixel_values=jr.uniform(vid_key, (1, 9, 12), dtype=jnp.float32),
+        video_position_ids=_tiny_vision_grid(3, 3)[None],
+        audio_features=jr.normal(aud_key, (1, 16, 16), dtype=jnp.float32),
+        audio_mask=jnp.ones((1, 16), dtype=jnp.bool_),
+    )
+    return ModelInvocation(
+        model=model,
+        args=(sample,),
+        kwargs={},
+        spec=model.default_feature_spec(),
+        native_features=lambda: model(sample, key=model_key, inference=True),
+        key=model_key,
+    )
+
+
+def _build_embeddinggemma2_vision_tower(key: jax.Array) -> ModelInvocation:
+    model_key, sample_key = _keys(key)
+    model = EmbeddingGemma2VisionTower(
+        dim=16,
+        out_dim=16,
+        depth=2,
+        intermediate_size=32,
+        num_heads=2,
+        head_dim=8,
+        patch_size=2,
+        pooling_kernel_size=3,
+        position_embedding_size=16,
+        attention_chunk_size=9,
+        key=model_key,
+    )
+    pv = jr.uniform(sample_key, (18, 12), dtype=jnp.float32)
+    pos = _tiny_vision_grid(6, 3)
+    return ModelInvocation(
+        model=model,
+        args=(pv, pos),
+        kwargs={},
+        spec=mxft.FeatureSpec("__call__", "BTC", "all", "mean_token"),
+        native_features=lambda: jnp.mean(
+            model(pv, pos, key=model_key, inference=True), axis=0
+        ),
+        key=model_key,
+    )
+
+
+def _build_embeddinggemma2_audio_tower(key: jax.Array) -> ModelInvocation:
+    model_key, sample_key = _keys(key)
+    model = EmbeddingGemma2AudioTower(
+        num_mel_bins=16,
+        subsampling_conv_channels=(4, 4),
+        dim=16,
+        output_proj_dims=16,
+        out_dim=16,
+        depth=2,
+        num_heads=2,
+        ffn_mult=2,
+        conv_kernel_size=3,
+        attention_chunk_size=4,
+        attention_context_left=5,
+        attention_context_right=0,
+        key=model_key,
+    )
+    feats = jr.normal(sample_key, (16, 16), dtype=jnp.float32)
+    mask = jnp.ones((16,), dtype=jnp.bool_)
+    return ModelInvocation(
+        model=model,
+        args=(feats, mask),
+        kwargs={},
+        spec=mxft.FeatureSpec("__call__", "BTC", "all", "mean_token"),
+        native_features=lambda: jnp.mean(
+            model(feats, mask, key=model_key, inference=True), axis=0
+        ),
+        key=model_key,
+    )
+
+
 MODEL_CASES = (
     ModelCase("audio", "ast", _build_ast),
     ModelCase("language", "text_transformer_encoder", _build_text_transformer),
@@ -751,12 +896,23 @@ MODEL_CASES = (
     ModelCase("vision", "pmt", _build_pmt),
     ModelCase("language", "causal_text_transformer", _build_causal_text_transformer),
     ModelCase("vision", "sam3", _build_sam3),
+    ModelCase("multimodal", "embeddinggemma2", _build_embeddinggemma2),
+    ModelCase(
+        "multimodal",
+        "embeddinggemma2_vision_tower",
+        _build_embeddinggemma2_vision_tower,
+    ),
+    ModelCase(
+        "multimodal",
+        "embeddinggemma2_audio_tower",
+        _build_embeddinggemma2_audio_tower,
+    ),
 )
 
 
 def extract_features(
     invocation: ModelInvocation,
-    *args: jax.Array,
+    *args: Any,
     key: jax.Array | None,
 ) -> jax.Array:
     return mxft.extract_features(
@@ -797,5 +953,13 @@ TRANSFORM_CASES = tuple(
     case
     for case in MODEL_CASES
     if case.registry_name
-    in {"mlla", "convnext", "text_transformer_encoder", "tabpfn", "t0", "deq"}
+    in {
+        "mlla",
+        "convnext",
+        "text_transformer_encoder",
+        "tabpfn",
+        "t0",
+        "deq",
+        "embeddinggemma2",
+    }
 )

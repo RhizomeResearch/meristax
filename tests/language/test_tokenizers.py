@@ -7,24 +7,22 @@ import httpx
 import numpy as np
 import pytest
 
-from meristax.language import ClipBpeTokenizer, SentencePieceTokenizer
+from meristax.language import (
+    ClipBpeTokenizer,
+    SentencePieceTokenizer,
+    load_tokenizer_json,
+)
 from support.hub import REVISION, install_fake_hub, use_manifest
 from support.optional import require_extra
 
 
-def _require_language_extra():
-    for module in ("tensorflow", "tensorflow_text"):
-        require_extra(module, "language")
-
-
-def _require_clip_extra():
-    for module in ("ftfy", "regex"):
-        require_extra(module, "clip")
+def _require_tokenizers_extra():
+    require_extra("tokenizers", ("tokenizers", "multimodal"))
 
 
 def test_sentencepiece_token_ids_truncation_and_padding():
-    _require_language_extra()
-    model_path = Path(__file__).parents[1] / "data" / "tiny_sentencepiece.model"
+    _require_tokenizers_extra()
+    model_path = Path(__file__).parents[1] / "data" / "tiny_sentencepiece.json"
     tokenizer = SentencePieceTokenizer(path=str(model_path))
 
     token_ids, padding_mask = tokenizer.encode(["Hello world"], max_length=16)
@@ -34,14 +32,25 @@ def test_sentencepiece_token_ids_truncation_and_padding():
     assert token_ids.dtype == np.int32
     assert padding_mask.dtype == np.int32
 
+    single_ids, single_mask = tokenizer.encode("Hello world", max_length=16)
+    np.testing.assert_array_equal(single_ids, token_ids)
+    np.testing.assert_array_equal(single_mask, padding_mask)
+
+    empty_ids, empty_mask = tokenizer.encode([], max_length=8)
+    assert empty_ids.shape == empty_mask.shape == (0, 8)
+    assert empty_ids.dtype == empty_mask.dtype == np.int32
+
     truncated_ids, truncated_mask = tokenizer.encode(["Hello world"], max_length=4)
     assert truncated_ids.tolist() == [expected_ids[:4]]
     assert truncated_mask.tolist() == [[0, 0, 0, 0]]
 
+    with pytest.raises(ValueError, match="positive integer"):
+        tokenizer.encode(["Hello"], max_length=0)
+
 
 def test_sentencepiece_unknown_id_is_not_treated_as_padding():
-    _require_language_extra()
-    model_path = Path(__file__).parents[1] / "data" / "tiny_sentencepiece.model"
+    _require_tokenizers_extra()
+    model_path = Path(__file__).parents[1] / "data" / "tiny_sentencepiece.json"
     tokenizer = SentencePieceTokenizer(path=str(model_path))
 
     token_ids, padding_mask = tokenizer.encode(["☃"], max_length=8, lowercase=False)
@@ -50,6 +59,15 @@ def test_sentencepiece_unknown_id_is_not_treated_as_padding():
     assert valid_length > 0
     assert 0 in token_ids[0, :valid_length]
     assert padding_mask[0, :valid_length].tolist() == [0] * valid_length
+
+
+def test_sentencepiece_binary_model_raises_actionable_error(tmp_path):
+    _require_tokenizers_extra()
+    binary_model = tmp_path / "legacy.model"
+    binary_model.write_bytes(b"\x08\x00\x12\x04\x00\xffbinary-spm")
+
+    with pytest.raises(ValueError, match="tokenizer\\.json"):
+        SentencePieceTokenizer(path=str(binary_model))
 
 
 class _FakeResponse:
@@ -73,7 +91,7 @@ class _FakeResponse:
 
 
 def _downloader():
-    # ``download`` does not use instance state; skip the TensorFlow-backed constructor.
+    # ``download`` does not use instance state; skip the tokenizers-backed constructor.
     return object.__new__(SentencePieceTokenizer)
 
 
@@ -95,8 +113,8 @@ def _serve(monkeypatch, response):
 def test_tokenizer_cache_is_keyed_by_full_url(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     contents = {
-        "https://example.test/rev-a/tok.model": b"revision a",
-        "https://example.test/rev-b/tok.model": b"revision b",
+        "https://example.test/rev-a/tokenizer.json": b"revision a",
+        "https://example.test/rev-b/tokenizer.json": b"revision b",
     }
     monkeypatch.setattr(
         httpx, "stream", lambda method, url, **kwargs: _FakeResponse(contents[url])
@@ -114,39 +132,69 @@ def test_tokenizer_cache_is_keyed_by_full_url(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "source",
-    [{"identifier": "sentencepiece_tips"}, {"url": "https://example.test/t.model"}],
+    [{"identifier": "sentencepiece_tips"}, {"url": "https://example.test/t.json"}],
 )
-def test_missing_language_extra_fails_before_downloading(tmp_path, monkeypatch, source):
+def test_missing_tokenizers_extra_fails_before_downloading(
+    tmp_path, monkeypatch, source
+):
     monkeypatch.setenv("HOME", str(tmp_path))
 
     def missing_extra():
-        raise ImportError("language extra missing")
+        raise ImportError("tokenizers extra missing")
 
     def unexpected_download(*args, **kwargs):
-        raise AssertionError("download attempted without the language extra")
+        raise AssertionError("download attempted without the tokenizers extra")
 
     monkeypatch.setattr(
-        "meristax.language.tokenizers._require_tensorflow_text", missing_extra
+        "meristax.language.tokenizers._require_tokenizers", missing_extra
     )
     monkeypatch.setattr(httpx, "stream", unexpected_download)
     monkeypatch.setattr("meristax._hub.download_single_file", unexpected_download)
 
-    with pytest.raises(ImportError, match="language extra missing"):
+    with pytest.raises(ImportError, match="tokenizers extra missing"):
         SentencePieceTokenizer(**source)
 
 
-class _FakeSentencepieceTokenizer:
-    def __init__(self, model, **kwargs):
-        self.model = model
+@pytest.mark.parametrize(
+    "source",
+    [{"path": "t.json"}, {"url": "https://example.test/t.json"}],
+)
+def test_invalid_expected_sha256_fails_before_missing_tokenizers_extra(
+    monkeypatch, source
+):
+    def missing_extra():
+        raise ImportError("tokenizers extra missing")
+
+    monkeypatch.setattr(
+        "meristax.language.tokenizers._require_tokenizers", missing_extra
+    )
+
+    with pytest.raises(ValueError, match="expected_sha256"):
+        load_tokenizer_json(**source, expected_sha256="not-a-hex-digest")
+
+
+class _FakeRustTokenizer:
+    def __init__(self, payload: bytes):
+        self.payload = payload
+
+    @classmethod
+    def from_buffer(cls, content: bytes):
+        return cls(content)
+
+    def no_padding(self):
+        pass
+
+    def no_truncation(self):
+        pass
 
 
 @pytest.fixture
-def fake_tensorflow_text(tmp_path, monkeypatch):
+def fake_tokenizers(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    module = type("tensorflow_text", (), {})
-    module.SentencepieceTokenizer = _FakeSentencepieceTokenizer
+    module = type("tokenizers", (), {})
+    module.Tokenizer = _FakeRustTokenizer
     monkeypatch.setattr(
-        "meristax.language.tokenizers._require_tensorflow_text", lambda: (None, module)
+        "meristax.language.tokenizers._require_tokenizers", lambda: module
     )
 
 
@@ -155,13 +203,13 @@ def fake_tensorflow_text(tmp_path, monkeypatch):
     [
         ({}, "none"),
         (
-            {"identifier": "sentencepiece_tips", "url": "https://example.test/t.model"},
+            {"identifier": "sentencepiece_tips", "url": "https://example.test/t.json"},
             "identifier, url",
         ),
-        ({"url": "https://example.test/t.model", "path": "t.model"}, "url, path"),
+        ({"url": "https://example.test/t.json", "path": "t.json"}, "url, path"),
     ],
 )
-def test_sentencepiece_takes_exactly_one_source(fake_tensorflow_text, source, given):
+def test_sentencepiece_takes_exactly_one_source(fake_tokenizers, source, given):
     with pytest.raises(
         ValueError, match=f"exactly one of identifier, url or path; got {given}"
     ):
@@ -169,40 +217,48 @@ def test_sentencepiece_takes_exactly_one_source(fake_tensorflow_text, source, gi
 
 
 def _publish_tokenizer(tmp_path, monkeypatch, content: bytes, *, pinned: bytes):
-    """Serve *content* as the ``text/sentencepiece.model`` of a fake Hub
+    """Serve *content* as the ``text/tokenizer.json`` of a fake Hub
     repository, and pin the SHA-256 of *pinned* for it in the manifest."""
 
     hub = install_fake_hub(tmp_path, monkeypatch)
     directory = tmp_path / "text"
     directory.mkdir(exist_ok=True)
-    (directory / "sentencepiece.model").write_bytes(content)
+    (directory / "tokenizer.json").write_bytes(content)
     hub.publish("RhizomeResearch/tips", directory, subfolder="text")
     entry = {
         "repo_id": "RhizomeResearch/tips",
         "subfolder": "text",
         "revision": REVISION,
-        "files": {"text/sentencepiece.model": hashlib.sha256(pinned).hexdigest()},
+        "files": {"text/tokenizer.json": hashlib.sha256(pinned).hexdigest()},
     }
     use_manifest(monkeypatch, tokenizers={"sentencepiece_tips": entry})
     return hub
 
 
 def test_sentencepiece_identifier_loads_the_file_the_manifest_pins(
-    fake_tensorflow_text, tmp_path, monkeypatch
+    fake_tokenizers, tmp_path, monkeypatch
 ):
     hub = _publish_tokenizer(tmp_path, monkeypatch, b"model", pinned=b"model")
     _serve(monkeypatch, _FakeResponse(b"never fetched by URL"))
 
     tokenizer = SentencePieceTokenizer(identifier="sentencepiece_tips")
 
-    assert tokenizer.tokenizer.model == b"model"
+    assert tokenizer.tokenizer.payload == b"model"
     assert hub.downloads == [
-        ("RhizomeResearch/tips", "text/sentencepiece.model", REVISION, False)
+        ("RhizomeResearch/tips", "text/tokenizer.json", REVISION, False)
     ]
 
 
+def test_load_tokenizer_json_returns_verified_payload(
+    fake_tokenizers, tmp_path, monkeypatch
+):
+    _publish_tokenizer(tmp_path, monkeypatch, b"json-bytes", pinned=b"json-bytes")
+    loaded = load_tokenizer_json(identifier="sentencepiece_tips")
+    assert loaded.payload == b"json-bytes"
+
+
 def test_sentencepiece_identifier_rejects_a_file_that_differs_from_its_pin(
-    fake_tensorflow_text, tmp_path, monkeypatch
+    fake_tokenizers, tmp_path, monkeypatch
 ):
     _publish_tokenizer(tmp_path, monkeypatch, b"tampered", pinned=b"model")
 
@@ -211,9 +267,9 @@ def test_sentencepiece_identifier_rejects_a_file_that_differs_from_its_pin(
 
 
 def test_sentencepiece_identifier_hashes_the_bytes_it_loads(
-    fake_tensorflow_text, tmp_path, monkeypatch
+    fake_tokenizers, tmp_path, monkeypatch
 ):
-    replaced = tmp_path / "sentencepiece.model"
+    replaced = tmp_path / "tokenizer.json"
     replaced.write_bytes(b"replaced after verification")
     monkeypatch.setattr(
         "meristax._hub.download_single_file",
@@ -225,7 +281,7 @@ def test_sentencepiece_identifier_hashes_the_bytes_it_loads(
 
 
 def test_sentencepiece_stale_pinned_cache_is_downloaded_again(
-    fake_tensorflow_text, tmp_path, monkeypatch
+    fake_tokenizers, tmp_path, monkeypatch
 ):
     _publish_tokenizer(tmp_path, monkeypatch, b"old model", pinned=b"old model")
     SentencePieceTokenizer(identifier="sentencepiece_tips")
@@ -233,12 +289,12 @@ def test_sentencepiece_stale_pinned_cache_is_downloaded_again(
     hub = _publish_tokenizer(tmp_path, monkeypatch, b"new model", pinned=b"new model")
     tokenizer = SentencePieceTokenizer(identifier="sentencepiece_tips")
 
-    assert tokenizer.tokenizer.model == b"new model"
+    assert tokenizer.tokenizer.payload == b"new model"
     assert [force for *_, force in hub.downloads] == [False, True]
 
 
 def test_sentencepiece_unpublished_identifier_fails_before_any_download(
-    fake_tensorflow_text, tmp_path, monkeypatch
+    fake_tokenizers, tmp_path, monkeypatch
 ):
     hub = install_fake_hub(tmp_path, monkeypatch)
     use_manifest(monkeypatch)
@@ -248,7 +304,7 @@ def test_sentencepiece_unpublished_identifier_fails_before_any_download(
     assert hub.downloads == []
 
 
-def test_sentencepiece_identifier_rejects_expected_sha256(fake_tensorflow_text):
+def test_sentencepiece_identifier_rejects_expected_sha256(fake_tokenizers):
     with pytest.raises(ValueError, match="expected_sha256 applies to url= and path="):
         SentencePieceTokenizer(
             identifier="sentencepiece_tips", expected_sha256="0" * 64
@@ -256,26 +312,26 @@ def test_sentencepiece_identifier_rejects_expected_sha256(fake_tensorflow_text):
 
 
 def test_sentencepiece_download_without_a_trusted_digest_is_rejected(
-    fake_tensorflow_text, monkeypatch
+    fake_tokenizers, monkeypatch
 ):
     _serve(monkeypatch, _FakeResponse(b"model", headers={"ETag": '"not-a-digest"'}))
 
     with pytest.raises(ValueError, match="expected_sha256"):
-        SentencePieceTokenizer(url="https://example.com/tokenizer.model")
+        SentencePieceTokenizer(url="https://example.com/tokenizer.json")
     assert not _cached_tokenizers()
 
 
 def test_sentencepiece_download_verifies_and_reuses_its_cache(
-    fake_tensorflow_text, monkeypatch
+    fake_tokenizers, monkeypatch
 ):
-    url = "https://example.com/tokenizer.model"
+    url = "https://example.com/tokenizer.json"
     requests_made = _serve(monkeypatch, _FakeResponse(b"model"))
 
     tokenizer = SentencePieceTokenizer(
         url=url, expected_sha256=hashlib.sha256(b"model").hexdigest()
     )
-    assert tokenizer.tokenizer.model == b"model"
-    assert SentencePieceTokenizer(url=url).tokenizer.model == b"model"
+    assert tokenizer.tokenizer.payload == b"model"
+    assert SentencePieceTokenizer(url=url).tokenizer.payload == b"model"
     assert requests_made == [url]
 
     (cached,) = _cached_tokenizers()
@@ -285,7 +341,7 @@ def test_sentencepiece_download_verifies_and_reuses_its_cache(
 
 
 def _cached_tokenizers():
-    return list(Path("~/.cache/meristax/tokenizers").expanduser().rglob("*.model"))
+    return list(Path("~/.cache/meristax/tokenizers").expanduser().rglob("*.json"))
 
 
 def _seed_tokenizer_cache(url, content):
@@ -298,9 +354,9 @@ def _seed_tokenizer_cache(url, content):
 
 
 def test_sentencepiece_cache_without_a_trusted_digest_is_rejected(
-    fake_tensorflow_text, monkeypatch
+    fake_tokenizers, monkeypatch
 ):
-    url = "https://example.com/tokenizer.model"
+    url = "https://example.com/tokenizer.json"
     requests_made = _serve(monkeypatch, _FakeResponse(b"model"))
     _seed_tokenizer_cache(url, b"model")
 
@@ -310,24 +366,24 @@ def test_sentencepiece_cache_without_a_trusted_digest_is_rejected(
 
 
 def test_sentencepiece_cache_verified_with_a_digest_is_trusted_without_one_later(
-    fake_tensorflow_text, monkeypatch
+    fake_tokenizers, monkeypatch
 ):
-    url = "https://example.com/tokenizer.model"
+    url = "https://example.com/tokenizer.json"
     requests_made = _serve(monkeypatch, _FakeResponse(b"model"))
     _seed_tokenizer_cache(url, b"model")
 
     digest = hashlib.sha256(b"model").hexdigest()
-    assert SentencePieceTokenizer(url=url, expected_sha256=digest).tokenizer.model == (
-        b"model"
-    )
-    assert SentencePieceTokenizer(url=url).tokenizer.model == b"model"
+    assert SentencePieceTokenizer(
+        url=url, expected_sha256=digest
+    ).tokenizer.payload == (b"model")
+    assert SentencePieceTokenizer(url=url).tokenizer.payload == b"model"
     assert requests_made == [url]
 
 
 def test_sentencepiece_oversized_cache_is_downloaded_again_with_a_digest(
-    fake_tensorflow_text, monkeypatch
+    fake_tokenizers, monkeypatch
 ):
-    url = "https://example.com/tokenizer.model"
+    url = "https://example.com/tokenizer.json"
     _serve(monkeypatch, _FakeResponse(b"x" * 10))
     _downloader().download(url, expected_sha256=hashlib.sha256(b"x" * 10).hexdigest())
     monkeypatch.setattr("meristax.language.tokenizers._MAX_TOKENIZER_BYTES", 8)
@@ -339,18 +395,16 @@ def test_sentencepiece_oversized_cache_is_downloaded_again_with_a_digest(
     tokenizer = SentencePieceTokenizer(
         url=url, expected_sha256=hashlib.sha256(b"model").hexdigest()
     )
-    assert tokenizer.tokenizer.model == b"model"
+    assert tokenizer.tokenizer.payload == b"model"
     assert requests_made == [url]
     (cached,) = _cached_tokenizers()
     assert cached.read_bytes() == b"model"
 
 
-def test_sentencepiece_loads_the_cached_bytes_it_verified(
-    fake_tensorflow_text, monkeypatch
-):
+def test_sentencepiece_loads_the_cached_bytes_it_verified(fake_tokenizers, monkeypatch):
     from meristax.language import tokenizers
 
-    url = "https://example.com/tokenizer.model"
+    url = "https://example.com/tokenizer.json"
     _serve(monkeypatch, _FakeResponse(b"model"))
     _downloader().download(url, expected_sha256=hashlib.sha256(b"model").hexdigest())
     verify = tokenizers.verify_cached_file
@@ -361,10 +415,10 @@ def test_sentencepiece_loads_the_cached_bytes_it_verified(
         return verified
 
     monkeypatch.setattr(tokenizers, "verify_cached_file", verify_then_replace)
-    assert SentencePieceTokenizer(url=url).tokenizer.model == b"model"
+    assert SentencePieceTokenizer(url=url).tokenizer.payload == b"model"
 
 
-def test_sentencepiece_download_enforces_size_limit(fake_tensorflow_text, monkeypatch):
+def test_sentencepiece_download_enforces_size_limit(fake_tokenizers, monkeypatch):
     content = b"x" * 10
     _serve(
         monkeypatch,
@@ -373,21 +427,21 @@ def test_sentencepiece_download_enforces_size_limit(fake_tensorflow_text, monkey
     monkeypatch.setattr("meristax.language.tokenizers._MAX_TOKENIZER_BYTES", 4)
 
     with pytest.raises(ValueError, match="size limit"):
-        SentencePieceTokenizer(url="https://example.com/tokenizer.model")
+        SentencePieceTokenizer(url="https://example.com/tokenizer.json")
     assert not _cached_tokenizers()
 
 
 @pytest.mark.parametrize("matches", [True, False])
 def test_sentencepiece_local_path_is_checked_against_expected_sha256(
-    fake_tensorflow_text, tmp_path, matches
+    fake_tokenizers, tmp_path, matches
 ):
-    path = tmp_path / "tokenizer.model"
+    path = tmp_path / "tokenizer.json"
     path.write_bytes(b"local model")
     digest = hashlib.sha256(b"local model" if matches else b"other").hexdigest()
 
     if matches:
         tokenizer = SentencePieceTokenizer(path=str(path), expected_sha256=digest)
-        assert tokenizer.tokenizer.model == b"local model"
+        assert tokenizer.tokenizer.payload == b"local model"
     else:
         with pytest.raises(ValueError, match="checksum mismatch"):
             SentencePieceTokenizer(path=str(path), expected_sha256=digest)
@@ -395,9 +449,9 @@ def test_sentencepiece_local_path_is_checked_against_expected_sha256(
 
 @pytest.mark.parametrize("checked", [True, False])
 def test_sentencepiece_local_path_is_bounded_by_the_size_limit(
-    fake_tensorflow_text, tmp_path, monkeypatch, checked
+    fake_tokenizers, tmp_path, monkeypatch, checked
 ):
-    path = tmp_path / "tokenizer.model"
+    path = tmp_path / "tokenizer.json"
     path.write_bytes(b"local model")
     digest = hashlib.sha256(b"local model").hexdigest() if checked else None
     monkeypatch.setattr("meristax.language.tokenizers._MAX_TOKENIZER_BYTES", 4)
@@ -407,7 +461,7 @@ def test_sentencepiece_local_path_is_bounded_by_the_size_limit(
 
 
 def test_sentencepiece_download_reads_the_digest_from_the_redirect(
-    fake_tensorflow_text, monkeypatch
+    fake_tokenizers, monkeypatch
 ):
     redirect = _FakeResponse(
         b"",
@@ -418,8 +472,8 @@ def test_sentencepiece_download_reads_the_digest_from_the_redirect(
         _FakeResponse(b"model", headers={"ETag": f'"{"b" * 64}"'}, history=[redirect]),
     )
 
-    tokenizer = SentencePieceTokenizer(url="https://example.com/tokenizer.model")
-    assert tokenizer.tokenizer.model == b"model"
+    tokenizer = SentencePieceTokenizer(url="https://example.com/tokenizer.json")
+    assert tokenizer.tokenizer.payload == b"model"
 
 
 CLIP_START = 49406
@@ -428,7 +482,7 @@ A_PHOTO_OF_A_CAT = [CLIP_START, 320, 1125, 539, 320, 2368, CLIP_END]
 
 
 def test_clip_tokenizer_token_ids_and_padding_mask():
-    _require_clip_extra()
+    _require_tokenizers_extra()
 
     token_ids, padding_mask = ClipBpeTokenizer().encode(["a photo of a cat"])
 
@@ -444,7 +498,7 @@ def test_clip_tokenizer_token_ids_and_padding_mask():
     ["A PHOTO OF A CAT", "  a\tphoto\n of   a cat ", "a photo of a &#99;at"],
 )
 def test_clip_tokenizer_cleans_case_whitespace_and_html(text):
-    _require_clip_extra()
+    _require_tokenizers_extra()
 
     token_ids, _ = ClipBpeTokenizer().encode([text])
 
@@ -452,7 +506,7 @@ def test_clip_tokenizer_cleans_case_whitespace_and_html(text):
 
 
 def test_clip_tokenizer_encodes_accents_and_emoji():
-    _require_clip_extra()
+    _require_tokenizers_extra()
 
     token_ids, _ = ClipBpeTokenizer().encode(["Tom's Café &amp; 😀"])
 
@@ -468,7 +522,7 @@ def test_clip_tokenizer_encodes_accents_and_emoji():
 
 
 def test_clip_tokenizer_truncation_keeps_the_end_token():
-    _require_clip_extra()
+    _require_tokenizers_extra()
     tokenizer = ClipBpeTokenizer()
 
     token_ids, padding_mask = tokenizer.encode(["a " * 40, "cat"])
@@ -479,7 +533,7 @@ def test_clip_tokenizer_truncation_keeps_the_end_token():
 
 
 def test_clip_tokenizer_marks_real_token_id_zero_as_valid():
-    _require_clip_extra()
+    _require_tokenizers_extra()
 
     token_ids, padding_mask = ClipBpeTokenizer().encode(["!@#$%^&*()"])
 
@@ -489,7 +543,7 @@ def test_clip_tokenizer_marks_real_token_id_zero_as_valid():
 
 
 def test_clip_tokenizer_reads_merges_from_path_and_honors_context_length(tmp_path):
-    _require_clip_extra()
+    _require_tokenizers_extra()
     path = tmp_path / "merges.txt.gz"
     path.write_bytes(gzip.compress(b"#version: 0.2\nc a\nca t</w>"))
 
@@ -503,14 +557,14 @@ def test_clip_tokenizer_reads_merges_from_path_and_honors_context_length(tmp_pat
 
 
 def test_clip_tokenizer_rejects_a_single_string():
-    _require_clip_extra()
+    _require_tokenizers_extra()
 
     with pytest.raises(TypeError, match="sequence of strings"):
         ClipBpeTokenizer().encode("a photo of a cat")
 
 
 def test_clip_tokenizer_matches_the_reference_ids():
-    _require_clip_extra()
+    _require_tokenizers_extra()
     data = Path(__file__).parents[1] / "data"
     reference = json.loads((data / "clip_tokenizer_reference.json").read_text())
 

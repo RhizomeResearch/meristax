@@ -188,20 +188,29 @@ def _paths_in_depth_range(
     infos: tuple[ParamInfo, ...],
     depth_range: tuple[int, int] | None,
 ) -> set[Path]:
-    depths = {info.depth for info in infos if info.depth is not None}
-    if not depths:
+    depths_by_scope: dict[str | None, set[int]] = {}
+    for info in infos:
+        if info.depth is not None:
+            depths_by_scope.setdefault(info.depth_scope, set()).add(info.depth)
+    all_depths = {depth for depths in depths_by_scope.values() for depth in depths}
+    if not all_depths:
         if depth_range is not None:
             raise ValueError("Partial depth range requires model blocks.")
         return set()
 
     if depth_range is None:
-        start, stop = max(depths), max(depths) + 1
-    else:
-        start, stop = depth_range
-        if start < 0 or start >= stop or not set(range(start, stop)) <= depths:
-            raise ValueError(
-                f"Partial depth range {depth_range!r} does not match model blocks."
-            )
+        top_by_scope = {scope: max(depths) for scope, depths in depths_by_scope.items()}
+        return {
+            info.path
+            for info in infos
+            if info.depth is not None and info.depth == top_by_scope[info.depth_scope]
+        }
+
+    start, stop = depth_range
+    if start < 0 or start >= stop or not set(range(start, stop)) <= all_depths:
+        raise ValueError(
+            f"Partial depth range {depth_range!r} does not match model blocks."
+        )
 
     return {
         info.path
@@ -214,32 +223,55 @@ def _surgical_paths(
     infos: tuple[ParamInfo, ...],
     shift: str | None,
 ) -> set[Path]:
-    depths = sorted({info.depth for info in infos if info.depth is not None})
-    if not depths:
+    depths_by_scope: dict[str | None, list[int]] = {}
+    for info in infos:
+        if info.depth is not None:
+            depths_by_scope.setdefault(info.depth_scope, []).append(info.depth)
+    sorted_by_scope = {
+        scope: sorted(set(depths)) for scope, depths in depths_by_scope.items()
+    }
+    if not sorted_by_scope:
         return set()
 
-    first_depth = depths[0]
-    middle_depth = depths[len(depths) // 2]
-    last_depth = depths[-1]
     shift = "output" if shift is None else shift
+    first_by_scope = {scope: depths[0] for scope, depths in sorted_by_scope.items()}
+    middle_by_scope = {
+        scope: depths[len(depths) // 2] for scope, depths in sorted_by_scope.items()
+    }
+    last_by_scope = {scope: depths[-1] for scope, depths in sorted_by_scope.items()}
 
     if shift == "input":
         return {
             info.path
             for info in infos
-            if info.depth == first_depth or "embedding.patch" in info.tags
+            if (
+                info.depth is not None
+                and info.depth == first_by_scope.get(info.depth_scope)
+            )
+            or "embedding.patch" in info.tags
         }
     if shift == "corruption":
         return {
             info.path
             for info in infos
-            if info.depth == first_depth
+            if info.depth is not None
+            and info.depth == first_by_scope.get(info.depth_scope)
             and ("norm" in info.tags or "block" in info.tags)
         }
     if shift in {"feature", "subpopulation"}:
-        return {info.path for info in infos if info.depth == middle_depth}
+        return {
+            info.path
+            for info in infos
+            if info.depth is not None
+            and info.depth == middle_by_scope.get(info.depth_scope)
+        }
     if shift in {"output", "label_space"}:
-        return {info.path for info in infos if info.depth == last_depth}
+        return {
+            info.path
+            for info in infos
+            if info.depth is not None
+            and info.depth == last_by_scope.get(info.depth_scope)
+        }
 
     raise ValueError(
         "Unsupported surgical shift "

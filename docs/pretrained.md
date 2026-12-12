@@ -16,7 +16,7 @@ or pull request.
 
 ## Load a Checkpoint
 
-Every identifier below except the TIPS text encoders has a factory function of the same name. Pass `pretrained=True`:
+Every identifier below has a factory function of the same name. Pass `pretrained=True`:
 
 ```python docs-test:network
 import meristax.vision.models as mxvm
@@ -144,10 +144,10 @@ Vision image encoders in `meristax.vision.models` (`VisionTransformer`) and pair
 | `tips_vits14_hr`      | TIPS ViT-S/14 high-res (448×448)      |
 | `tips_vitso400m14_hr` | TIPS ViT-SO400M/14 high-res (448×448) |
 
-The text encoders have no factory; load them with `meristax.from_pretrained`
-([next section](#load-weights-without-a-factory)), which builds a `TextTransformerEncoder` with the configuration below.
-All six use `vocab_size=32000`, `scale_sqrt_depth=True`, and `act_layer="relu"`, and pair with the image encoder whose
-identifier they extend.
+The paired text encoders live in `meristax.language.models` (re-exported from `meristax.language`) under the same names
+as the identifiers below, and accept `pretrained=True`. All six build a `TextTransformerEncoder` with
+`vocab_size=32000`, `scale_sqrt_depth=True`, and `act_layer="relu"`, and pair with the image encoder whose identifier
+they extend.
 
 | Identifier                 | `dim` | `num_heads` | `depth` | `mlp_ratio`   | `temperature`          |
 | -------------------------- | ----: | ----------: | ------: | ------------- | ---------------------- |

@@ -14,7 +14,11 @@ import jax.random as jr
 
 from ...core._prng import split_optional_key
 from ...core._quantize import is_quantized_weight, logical_owner_slot
-from ...core.layers._apply import _apply_module_last_dim, _needs_key
+from ...core.layers._apply import (
+    _apply_module_last_dim,
+    _call_vector_module,
+    _needs_key,
+)
 from .._typing import Path, PyTree
 from ..config import ParamInfo, ProjectionSegment, TargetSpec
 from ..paths import path_to_str
@@ -40,9 +44,7 @@ def call_base(base: Any, x: jax.Array, *, key: Any, inference: bool | None):
     Any other base is called exactly as it was before it was wrapped, so
     wrapping adds no key requirement and changes no traced program.
     """
-    if _needs_key(base):
-        return base(x, key=key, inference=inference)
-    return base(x)
+    return _call_vector_module(base, x, key=key, inference=inference)
 
 
 def wrapper_keys(

@@ -5,10 +5,10 @@ Repository-specific reference for `Meristax` (`meristax`, Python 3.12–3.14 mul
 ## Blueprints, Specs, And Docs
 
 - **Codebase map & invariants:** Read [src/meristax/EGM.md](src/meristax/EGM.md) for package topology (`core`, `vision`,
-  `language`, `audio`, `tabular`, `timeseries`, `finetune`, `conversion`), global invariants, and links (directly or
-  through each package's contract) to the other 26 per-directory `EGM.md` contracts. Read the target directory's
-  `EGM.md` (including its `## Verification` command) before modifying code in it. Note that `models/` holds maintainer
-  conversion and reference-generation scripts, not the installed package.
+  `language`, `audio`, `multimodal`, `tabular`, `timeseries`, `finetune`, `quantize`, `conversion`), global invariants,
+  and links (directly or through each package's contract) to the other 29 per-directory `EGM.md` contracts. Read the
+  target directory's `EGM.md` (including its `## Verification` command) before modifying code in it. Note that `models/`
+  holds maintainer conversion and reference-generation scripts, not the installed package.
 - **Design specs & references:** Authoritative specs live under [docs/designs/SITEMAP.md](docs/designs/SITEMAP.md).
   Mutate existing `docs/designs/0X-*.md` specs in place when behavior evolves—changes to `docs/designs/` require prior
   approval. See [docs/testing.md](docs/testing.md) and [tests/data/README.md](tests/data/README.md) for test tiers and
@@ -104,11 +104,12 @@ devenv shell -- uv run pytest -q                                                
 - **Executable docs:** `tests/test_docs_snippets.py` executes every `python` fence in `README.md` and `docs/`. Keep
   untagged blocks offline and tiny; tag downloads `docs-test:network` (run with `MERISTAX_DOCS_NETWORK=1`), optional
   modules `docs-test:requires=<module>`, and never let an untagged block depend on a tagged one. Examples use
-  `mx`-prefixed aliases (`mxvm`, `mxam`, `mxtm`, `mxtsm`, `mxft` for `meristax.finetune`), never Equimo-era names such
-  as `eqft` or `em`. Verify the Auxinax guide with `PYTHONPATH=<auxinax checkout>/src`, since Auxinax is not a
-  dependency. To run Auxinax's cross-process integration tests, install both checkouts editable in the same isolated
-  environment. The fingerprint worker replaces `PYTHONPATH` when it restarts. Count committed Auxinax updates with
-  `update_with_status(...)` and `status.update_applied`; a finite forward loss can have a nonfinite gradient.
+  `mx`-prefixed aliases (`mxvm`, `mxam`, `mxmm`, `mxtm`, `mxtsm`, `mxft` for `meristax.finetune`, `mxq` for
+  `meristax.quantize`), never Equimo-era names such as `eqft` or `em`. Verify the Auxinax guide with
+  `PYTHONPATH=<auxinax checkout>/src`, since Auxinax is not a dependency. To run Auxinax's cross-process integration
+  tests, install both checkouts editable in the same isolated environment. The fingerprint worker replaces `PYTHONPATH`
+  when it restarts. Count committed Auxinax updates with `update_with_status(...)` and `status.update_applied`; a finite
+  forward loss can have a nonfinite gradient.
 - **Pretrained weights & publishing:** `src/meristax/_hub_manifest.json` pins every published checkpoint (repository,
   subfolder, 40-character commit, per-file SHA-256); `pretrained=True` accepts exactly the variants it lists, and
   `models/hub_publish.py` is its only writer. Publish staged `save_model` directories (one per variant under

@@ -115,18 +115,14 @@ speech_spec = get_ast_preprocessing_spec(
 print(speech_spec.max_frames)  # 128
 ```
 
-Computing features needs the `audio` extra (`torch` and `torchaudio`):
-
-```bash
-pip install "meristax[audio]"
-```
+Computing features runs in pure NumPy and needs no optional extra:
 
 Waveforms must be float amplitudes in `[-1, 1]`. Channels are averaged to mono, other sample rates are resampled to 16
-kHz, and the result is truncated or end-padded to `spec.max_frames` frames. Preprocessing is a host-side NumPy and
-TorchAudio step and is not jittable; run it before handing arrays to JAX. This example builds a one-second stereo tone
-at 44.1 kHz, preprocesses it directly, and also writes and reloads it as a WAV file:
+kHz with pure-NumPy polyphase Hann-sinc resampling, and the result is truncated or end-padded to `spec.max_frames`
+frames. Preprocessing is a host-side NumPy step and is not jittable; run it before handing arrays to JAX. This example
+builds a one-second stereo tone at 44.1 kHz, preprocesses it directly, and also writes and reloads it as a WAV file:
 
-```python docs-test:requires=torch,torchaudio
+```python
 import wave
 
 import numpy as np
@@ -157,7 +153,7 @@ dependency choice, and measured parity are documented in [AST waveform preproces
 
 Preprocess the waveform with the spec that matches the checkpoint, then call the model:
 
-```python docs-test:network docs-test:requires=torch,torchaudio
+```python docs-test:network
 import jax
 import numpy as np
 

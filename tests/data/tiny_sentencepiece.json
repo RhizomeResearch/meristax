@@ -1,0 +1,122 @@
+{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [],
+  "normalizer": {
+    "type": "Sequence",
+    "normalizers": [
+      {
+        "type": "Replace",
+        "pattern": {
+          "Regex": "^ +| +$"
+        },
+        "content": ""
+      },
+      {
+        "type": "Replace",
+        "pattern": {
+          "Regex": " {2,}"
+        },
+        "content": " "
+      }
+    ]
+  },
+  "pre_tokenizer": {
+    "type": "Metaspace",
+    "replacement": "▁",
+    "prepend_scheme": "always",
+    "split": true
+  },
+  "post_processor": null,
+  "decoder": {
+    "type": "Sequence",
+    "decoders": [
+      {
+        "type": "Metaspace",
+        "replacement": "▁",
+        "prepend_scheme": "always",
+        "split": true
+      }
+    ]
+  },
+  "model": {
+    "type": "Unigram",
+    "unk_id": 0,
+    "vocab": [
+      [
+        "<unk>",
+        0.0
+      ],
+      [
+        "▁equimo",
+        -1.6801338195800781
+      ],
+      [
+        "s",
+        -2.17863392829895
+      ],
+      [
+        "w",
+        -2.1787338256835938
+      ],
+      [
+        "u",
+        -2.1788337230682373
+      ],
+      [
+        "r",
+        -2.17893385887146
+      ],
+      [
+        "q",
+        -2.1790337562561035
+      ],
+      [
+        "n",
+        -2.179133892059326
+      ],
+      [
+        "m",
+        -2.1792337894439697
+      ],
+      [
+        "k",
+        -2.1793339252471924
+      ],
+      [
+        "i",
+        -2.179433822631836
+      ],
+      [
+        "h",
+        -2.1795337200164795
+      ],
+      [
+        "d",
+        -2.179633855819702
+      ],
+      [
+        "t",
+        -2.1797337532043457
+      ],
+      [
+        "l",
+        -2.1798338890075684
+      ],
+      [
+        "e",
+        -2.179933786392212
+      ],
+      [
+        "o",
+        -2.1800339221954346
+      ],
+      [
+        "▁",
+        -2.180133819580078
+      ]
+    ],
+    "byte_fallback": false
+  }
+}

@@ -31,6 +31,7 @@ CANONICAL_TAGS: tuple[str, ...] = (
     "embedding.register_token",
     "embedding.distillation_token",
     "embedding.mask_token",
+    "embedding.stem",
     "embedding.token",
     "block",
     "block.attention",
@@ -49,6 +50,9 @@ CANONICAL_TAGS: tuple[str, ...] = (
     "block.mlp.hidden",
     "block.mlp.fc1",
     "block.mlp.fc2",
+    "block.mlp.gate",
+    "block.mlp.up",
+    "block.mlp.down",
     "block.norm.pre",
     "block.norm.post",
     "block.drop_path",
@@ -57,6 +61,9 @@ CANONICAL_TAGS: tuple[str, ...] = (
     "mlp.hidden",
     "mlp.fc1",
     "mlp.fc2",
+    "mlp.gate",
+    "mlp.up",
+    "mlp.down",
     "stem",
     "stage",
     "stage.block",
@@ -94,6 +101,10 @@ CANONICAL_TAGS: tuple[str, ...] = (
     "tabular.tokenizer",
     "tabular.block",
     "tabular.head",
+    "multimodal.text",
+    "multimodal.vision",
+    "multimodal.audio",
+    "multimodal.projector",
     "ssm",
     "buffer",
     "vector",
@@ -296,7 +307,7 @@ def _add_attention_tags(parts: tuple[str, ...], tags: set[str]) -> None:
 
 
 def _add_mlp_tags(parts: tuple[str, ...], tags: set[str]) -> None:
-    mlp_like = bool({"mlp", "ffn", "feed_forward"}.intersection(parts))
+    mlp_like = bool({"mlp", "ffn", "ffn1", "ffn2", "feed_forward"}.intersection(parts))
     if not mlp_like:
         return
     tags.update(("mlp", "block.mlp"))
@@ -304,6 +315,12 @@ def _add_mlp_tags(parts: tuple[str, ...], tags: set[str]) -> None:
         tags.update(("mlp.hidden", "block.mlp.hidden", "mlp.fc1", "block.mlp.fc1"))
     if "fc2" in parts:
         tags.update(("mlp.fc2", "block.mlp.fc2"))
+    if "gate" in parts:
+        tags.update(("mlp.hidden", "block.mlp.hidden", "mlp.gate", "block.mlp.gate"))
+    if "up" in parts:
+        tags.update(("mlp.hidden", "block.mlp.hidden", "mlp.up", "block.mlp.up"))
+    if "down" in parts:
+        tags.update(("mlp.down", "block.mlp.down"))
 
 
 def _add_norm_tags(parts: tuple[str, ...], tags: set[str]) -> None:

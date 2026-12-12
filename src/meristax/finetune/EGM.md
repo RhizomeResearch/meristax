@@ -194,20 +194,19 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   `input` selects the first block depth and `embedding.patch` leaves, `corruption` the `norm` and `block` leaves of the
   first depth, `feature` and `subpopulation` the middle depth (index `len(depths) // 2`), and `output` and `label_space`
   the last depth; any other value raises `ValueError` [masks.py:\_base_trainable_paths] [masks.py:\_surgical_paths]
-- `partial` mode with `depth_range=None` selects the last block depth; an explicit `(start, stop)` is half-open, must
-  name existing depths (`ValueError` otherwise), and is intersected with `target` when one is set. Without block depths,
-  `partial` raises `ValueError` if a range is given and otherwise selects nothing, as `surgical` does without a `target`
-  [masks.py:\_paths_in_depth_range] [masks.py:\_surgical_paths]
-- `partial_ft_last_k_blocks` and `partial_unfreeze` train the selected block depths, the head when `train_head`, and,
-  when `train_norm`, only the `norm` leaves that come after the last depth-bearing leaf in PyTree order (module field
-  order, with dictionary keys sorted) and carry no `head` or `embedding`/`embedding.*` tag, such as a final `norm` or
-  `ln_final`. They never train the norms of frozen blocks or norms before the first block (SAM 3 `ln_pre`). In a
-  dictionary-keyed graph, a final norm whose key sorts before the block keys (`encoder.layer_norm` beside
-  `encoder.layers.N`) is not added. In a model with several block stacks, only norms after the last stack count (in SAM
-  3, the tracker mask-decoder norms). Both recipes build a `surgical` `TrainableSpec` whose `info_predicate` selects
-  these leaves and leave its `train_norm` at `False`, unlike `TrainableSpec(train_norm=True)`, which adds every `norm`
-  leaf [recipes.py:partial_ft_last_k_blocks] [recipes.py:partial_unfreeze] [recipes.py:\_block_selector]
-  [recipes.py:\_trailing_norm_paths]
+- `partial` mode with `depth_range=None` selects the last block depth of each active `depth_scope` (`None` for
+  single-stack models; `"text"`/`"vision"`/`"audio"` derived from `multimodal.*` module tags on multi-tower models);
+  `surgical` mode resolves its shift depth per active `depth_scope` as well. An explicit `(start, stop)` is half-open,
+  must name existing depths (`ValueError` otherwise), and is intersected with `target` when one is set. Without block
+  depths, `partial` raises `ValueError` if a range is given and otherwise selects nothing, as `surgical` does without a
+  `target` [masks.py:\_paths_in_depth_range] [masks.py:\_surgical_paths]
+- `partial_ft_last_k_blocks` and `partial_unfreeze` scope block selection (validating `1 <= k <= max_scope_len` before
+  per-scope clamping for integer `k`, and `max(1, len(depths) // 3)` per scope for `k="one_third"`) and trailing norms
+  independently per `depth_scope`: they train the selected `(depth_scope, depth)` blocks, the head when `train_head`,
+  and, when `train_norm`, only the `norm` leaves after the last depth-bearing leaf of each `depth_scope` in PyTree order
+  carrying no `head` or `embedding`/`embedding.*` tag. Both recipes build a `surgical` `TrainableSpec` whose
+  `info_predicate` selects these leaves and leave its `train_norm` at `False` [recipes.py:partial_ft_last_k_blocks]
+  [recipes.py:partial_unfreeze] [recipes.py:\_block_selector] [recipes.py:\_trailing_norm_paths]
 - `ParamInfo` records built from a model (`iter_param_infos`, `make_tag_tree`, selectors, masks, labels) combine path
   tags with the tags modules give a leaf (`meristax.core.parameters.module_tags`): `norm` for leaves of registered
   normalization layers, `block.layer_scale` and `ssm` from field declarations, and `buffer`. `make_param_info` adds
@@ -259,13 +258,20 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   because the canonical tagger writes `block.N` from a stage index for stage-only paths; `module` has no tag form
   [tags.py:make_param_info] [labels.py:\_llrd_depth]
 - Labels are `<base>_decay` or `<base>_no_decay`, and leaves sharing a label must agree on multiplier and weight decay.
-  PEFT leaves use the method as base (`lora_A`, `vera`, ...); unless every multiplier below is 1.0, the base also names
-  the location, as other leaves are labeled (`lora_A_block_03`, `lora_B_head`), so each label keeps one rate. LLRD
-  multipliers: head leaves use `head_lr_multiplier`; block leaves use
-  `top_block_lr_multiplier * decay ** (max_depth - depth)`; embedding leaves use `embedding_lr_multiplier`, or
-  `top_block_lr_multiplier * decay ** (max_depth + 1)` when it is `None`; other leaves use 1.0. `max_depth` is the
-  deepest trainable block with `rebase_selected_depth=True` and the deepest block otherwise [labels.py:\_label_base]
-  [labels.py:\_uniform_learning_rates] [labels.py:\_lr_multiplier] [labels.py:\_merge_group_spec]
+  `ParamInfo.depth_scope` is derived inside `tags.py:make_param_info` from `multimodal.{text,vision,audio}` module tags
+  (`None` for single-stack models; `ValueError` if a leaf carries more than one tower tag). `labels.py` keys
+  `all_depths` and `selected_depths` by `depth_scope` so `max_depth` computes independently per tower, orders
+  `_location_label` as `head -> depth -> embedding.* -> multimodal.projector ("projector") -> norm -> bias -> param`
+  prefixed with `{depth_scope}_` when scoped, and under `_uniform_learning_rates(config)` suffixes uniform-LR PEFT and
+  quantization groups with `_{depth_scope}` (preserving LoRA+ `lora_A`/`lora_B` prefixes and `multimodal.*` tags in
+  `GroupSpec.tags`). PEFT leaves use the method as base (`lora_A`, `vera`, ...); unless every multiplier below is 1.0,
+  the base also names the location, as other leaves are labeled (`lora_A_block_03`, `lora_B_head`, or
+  `lora_B_vision_projector`), so each label keeps one rate. LLRD multipliers: head leaves use `head_lr_multiplier`;
+  block leaves use `top_block_lr_multiplier * decay ** (max_depth - depth)`; embedding leaves use
+  `embedding_lr_multiplier`, or `top_block_lr_multiplier * decay ** (max_depth + 1)` when it is `None`; other leaves use
+  1.0. `max_depth` is the deepest trainable block with `rebase_selected_depth=True` and the deepest block otherwise
+  [labels.py:\_label_base] [labels.py:\_uniform_learning_rates] [labels.py:\_lr_multiplier]
+  [labels.py:\_merge_group_spec] [tags.py:make_param_info] [tags.py:infer_role]
 - `GroupSpec.tags` is the intersection of the group's leaf tags and `tags_all` their union; `role` is the first leaf's
   role and `roles` every leaf's role [labels.py:\_merge_group_spec]
 - `validate_plan` recomputes the report from `plan.combine()` and raises `ValueError` on any mismatch in fingerprint,
@@ -307,10 +313,16 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   `AttentionPoolingClassifierHead` and `FeatureSpec(pooling="attention")` cast the probabilities back to the value
   dtype, and `AttentionPool` (float32 query) returns the pooled features in the feature dtype
   [heads.py:AttentionPoolingClassifierHead] [pooling.py:AttentionPool] [feature_extraction.py:\_attention_pool_explicit]
-- The two mask conventions are opposite: the endpoint argument named by `FeatureSpec.mask_field` is a padding mask (True
-  marks padding), while the `mask` argument of `pool_features` modules and heads marks valid tokens (True keeps the
-  token) [feature_extraction.py:\_masked_mean] [feature_extraction.py:\_attention_pool_explicit]
-  [pooling.py:MeanTokenPool] [pooling.py:AttentionPool] [pooling.py:LastTokenPool]
+- `FeatureSpec.mask_polarity: Literal["padding", "valid"] = "padding"` controls how the mask named by
+  `FeatureSpec.mask_field` is interpreted (`"padding"` means `True` marks padding; `"valid"` means `True` marks valid
+  tokens and requires non-`None` `mask_field`), while the `mask` argument of `pool_features` modules and heads always
+  marks valid tokens. `FeatureSpec.mask_field` accepts dotted attribute paths (such as `"inputs.attention_mask"`) for
+  structured `NamedTuple` arguments, and `serialization.py:_feature_spec_from_payload` defaults omitted `mask_polarity`
+  to `"padding"` on a non-mutating copy for backward compatibility with earlier bundles [config.py:FeatureSpec]
+  [feature_extraction.py:\_resolve_spec_mask] [feature_extraction.py:\_masked_mean]
+  [feature_extraction.py:\_last_valid_token] [feature_extraction.py:\_attention_pool_explicit]
+  [serialization.py:\_feature_spec_from_payload] [pooling.py:MeanTokenPool] [pooling.py:AttentionPool]
+  [pooling.py:LastTokenPool]
 - `extract_features` with `FeatureSpec(pooling="attention")` raises `ValueError` without a key and draws a fresh random
   query from the key on every call [feature_extraction.py:\_pool_declared_features]
   [feature_extraction.py:\_attention_pool_explicit]
@@ -324,20 +336,22 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   `FeatureSpec.pooling`. When `preprocessing_fingerprint` is set, it also raises unless the fingerprint equals
   `observed_preprocessing_fingerprint`, or `model.preprocessing_fingerprint` when none is passed
   [feature_extraction.py:\_validate_explicit_pool] [feature_extraction.py:\_check_preprocessing_fingerprint]
-- Without a `FeatureSpec`, `extract_features` calls the first of `forward_features` (unless unpooled), `features`,
-  `forward_features`, or the model itself. `pool="auto"` is inferred from the model: audio-like (`ast` or `audio` in the
-  class name, a `dist_token` attribute, or `modality="audio"`) and ViT-like (`patch_embed` and `blocks`) models use
-  their native `global_pool`. For array features, text models use `cls` with a `pooler` or `cls_token` and mean tokens
-  otherwise, ConvNets (`stem` and `stages`, no `patch_embed`) global average, MAE-like models mean patches, features of
-  at most one axis no pooling, and anything else `cls`. For array features of ViT-like or prefix-metadata models (for
-  example `PMT`, which forwards its backbone's `num_prefix_tokens`), named `cls`, `mean_patch` and `cls_patch_mean`
-  resolve to the model's token layout, the same one `FeatureSpec` uses: `num_leading_tokens` (EoMT queries), the CLS,
-  distillation and register prefix from `prefix_token_count`, `num_suffix_tokens` trailing tokens (ViT-5 registers), and
-  prompts placed by `prepend_to` (`after_cls` prompts follow the first token even without a prefix token), pooled only
-  when `exclude_prompt_tokens_from_pool=False`. A model has a class token per `has_cls_token`, else its `cls_token`,
-  else (for models declaring a layout) a nonzero prefix count; `_reads_cls_token` additionally reads token 0 of models
-  that declare no layout, while `AttentionPoolingProbe(prepend_cls_token=True)` requires a declared class token. Without
-  one, `cls`, `cls_patch_mean`, FeatureSpec CLS selection and token readouts raise `ValueError`. For array features of
+- Without a `FeatureSpec`, when `pool == "auto"` and the model defines a `default_feature_spec()` method,
+  `extract_features` uses the returned `FeatureSpec` (raising `ValueError` if it returns a non-`FeatureSpec`).
+  Otherwise, `extract_features` calls the first of `forward_features` (unless unpooled), `features`, `forward_features`,
+  or the model itself. `pool="auto"` is inferred from the model: audio-like (`ast` or `audio` in the class name, a
+  `dist_token` attribute, or `modality="audio"`) and ViT-like (`patch_embed` and `blocks`) models use their native
+  `global_pool`. For array features, text models use `cls` with a `pooler` or `cls_token` and mean tokens otherwise,
+  ConvNets (`stem` and `stages`, no `patch_embed`) global average, MAE-like models mean patches, features of at most one
+  axis no pooling, and anything else `cls`. For array features of ViT-like or prefix-metadata models (for example `PMT`,
+  which forwards its backbone's `num_prefix_tokens`), named `cls`, `mean_patch` and `cls_patch_mean` resolve to the
+  model's token layout, the same one `FeatureSpec` uses: `num_leading_tokens` (EoMT queries), the CLS, distillation and
+  register prefix from `prefix_token_count`, `num_suffix_tokens` trailing tokens (ViT-5 registers), and prompts placed
+  by `prepend_to` (`after_cls` prompts follow the first token even without a prefix token), pooled only when
+  `exclude_prompt_tokens_from_pool=False`. A model has a class token per `has_cls_token`, else its `cls_token`, else
+  (for models declaring a layout) a nonzero prefix count; `_reads_cls_token` additionally reads token 0 of models that
+  declare no layout, while `AttentionPoolingProbe(prepend_cls_token=True)` requires a declared class token. Without one,
+  `cls`, `cls_patch_mean`, FeatureSpec CLS selection and token readouts raise `ValueError`. For array features of
   layout-declaring models, `pool="auto"` uses a declared `global_pool`, else the CLS, or the patch mean without one
   (timm's `global_pool='avg'`). `prefix_token_count` excludes leading tokens; only `_token_layout` adds
   `num_leading_tokens`. For array features of a prompted model (any model declaring `num_prompt_tokens`, zero included),

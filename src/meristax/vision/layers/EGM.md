@@ -156,8 +156,9 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
   `get_factors(H, W, num_prefix_tokens, key, inference)` and `__call__`,
   `CompositeVisionRoPE(patch_rope, reg_rope, num_prefix_tokens, num_registers, reg_grid)` for
   `[CLS | registers | patches]` layouts, whose `get_factors(*, H, W, key=None, inference=True)` gives identity rows for
-  prefix tokens, and for registers when `reg_rope` is `None`. `[posemb.py:RoPE]`, `[posemb.py:DinoRoPE]`,
-  `[posemb.py:VisionRoPE]`, `[posemb.py:CompositeVisionRoPE]`
+  prefix tokens, and for registers when `reg_rope` is `None`. Computed static tables use
+  `meristax.core.paths.static_table`. `[posemb.py:RoPE]`, `[posemb.py:DinoRoPE]`, `[posemb.py:VisionRoPE]`,
+  `[posemb.py:CompositeVisionRoPE]`
 - `PosCNN` (tokens, square grid), `PosCNN2D` (`[C, H, W]`). `[posemb.py:PosCNN]`, `[posemb.py:PosCNN2D]`
 - `VisionRoPE.width_first_factors(grid)`: factors for a square grid that rotate width before height, evaluated while
   tracing. `[posemb.py:VisionRoPE.width_first_factors]`
@@ -287,9 +288,10 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
   `_has_computed_tables: ClassVar[bool] = True`, so `meristax.core.paths.computed_value_settings` adds its static fields
   to model-identity hashes (fine-tuning bundles, LoRA deltas, PMT digests). `[posemb.py:VisionRoPE]`,
   `[posemb.py:PosEmbMLPSwinv2D]`
-- `[posemb.py:_static_table]` evaluates those tables even while tracing, so `jax.jit` programs and ONNX exports hold
-  them as constants; `tests/interop/test_onnx_export.py::test_posemb_tables_export_as_constants` checks that each table
-  exports as a constant. Exporting `RoPE` and the Swin tables needs jax2onnx 0.19.0 or newer (enpasos/jax2onnx#291).
+- `[posemb.py:_static_table]` (importing `[../../core/paths.py:static_table]`) evaluates those tables even while
+  tracing, so `jax.jit` programs and ONNX exports hold them as constants;
+  `tests/interop/test_onnx_export.py::test_posemb_tables_export_as_constants` checks that each table exports as a
+  constant. Exporting `RoPE` and the Swin tables needs jax2onnx 0.19.0 or newer (enpasos/jax2onnx#291).
   `LinearAttention` applies its `RoPE` to queries and keys in one call, so programs hold one table per block.
   `[attention.py:LinearAttention]`
 - jax2onnx (0.19.0 to 0.19.2) lowers `nearest`, `linear` and `cubic` `jax.image.resize` calls to an ONNX `Resize`, and

@@ -1,4 +1,5 @@
 import dataclasses
+import math
 from collections.abc import Callable
 from typing import Literal
 
@@ -87,6 +88,185 @@ def _check_cudnn_dropout(
         )
 
 
+def _prepare_chunked_mask(
+    allowed: jax.Array,
+    *,
+    leading: tuple[int, ...],
+    q_heads: int,
+    kv_heads: int,
+    query_len: int,
+    key_len: int,
+) -> jax.Array:
+    mask = jnp.asarray(allowed) != 0
+    if mask.ndim == 0:
+        raise ValueError("Attention mask must have at least 1 dimension.")
+    if mask.shape[-1] not in (1, key_len):
+        raise ValueError(
+            f"Attention mask key axis {mask.shape[-1]} does not match key_len={key_len}."
+        )
+    query_indexed = mask.ndim >= 2 and mask.shape[-2] != 1
+    if query_indexed and mask.shape[-2] != query_len:
+        raise ValueError(
+            f"Attention mask query axis {mask.shape[-2]} does not match query_len={query_len}."
+        )
+    q_axis = query_len if query_indexed else 1
+    head_indexed = mask.ndim >= 3 and mask.shape[-3] != 1
+    if head_indexed and mask.shape[-3] != q_heads:
+        raise ValueError(
+            f"Attention mask head axis {mask.shape[-3]} must be 1 or q_heads={q_heads}."
+        )
+    h_axis = q_heads if head_indexed else 1
+    target_shape = (*leading, h_axis, q_axis, key_len)
+    try:
+        mask = jnp.broadcast_to(mask, target_shape)
+    except ValueError as error:
+        raise ValueError(
+            f"Attention mask shape {allowed.shape} is not broadcastable to {target_shape}."
+        ) from error
+    batch = math.prod(leading)
+    if head_indexed:
+        return mask.reshape(batch, kv_heads, q_heads // kv_heads, q_axis, key_len)
+    return mask.reshape(batch, 1, 1, q_axis, key_len)
+
+
+def chunked_attention(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    allowed: jax.Array | None = None,
+    *,
+    chunk_size: int,
+    scale: float | None = None,
+    inference: bool | None = True,
+) -> jax.Array:
+    """Memory-bounded XLA dot-product attention over ``(*leading, heads, seq, head_dim)``.
+
+    Supports native GQA/MQA (``q_heads % kv_heads == 0``) without repeating KV
+    tensors, accumulates logits and softmax in float32, casts attention weights
+    to ``v.dtype`` before ``weights @ v``, skips padding and ``jax.lax.map``
+    when ``query_len <= chunk_size``, skips query padding when divisible, and
+    rematerializes per-chunk backward activations strictly when
+    ``inference is False``.
+    """
+    if inference is not None and not isinstance(inference, bool):
+        raise TypeError(
+            f"inference must be a Python bool or None, got {type(inference).__name__}."
+        )
+    if (
+        isinstance(chunk_size, bool)
+        or not isinstance(chunk_size, int)
+        or chunk_size <= 0
+    ):
+        raise ValueError(f"chunk_size must be a positive integer, got {chunk_size!r}.")
+    if q.ndim < 3 or k.ndim != q.ndim or v.ndim != q.ndim:
+        raise ValueError(
+            f"q, k, v must have matching rank >= 3, got {q.shape}, {k.shape}, {v.shape}."
+        )
+
+    *leading, q_heads, query_len, head_dim = q.shape
+    *k_leading, kv_heads, key_len, k_head_dim = k.shape
+    *v_leading, v_heads, v_key_len, value_dim = v.shape
+    if (
+        tuple(leading) != tuple(k_leading)
+        or tuple(leading) != tuple(v_leading)
+        or k_head_dim != head_dim
+        or v_heads != kv_heads
+        or v_key_len != key_len
+    ):
+        raise ValueError(
+            f"Incompatible attention shapes q={q.shape}, k={k.shape}, v={v.shape}."
+        )
+    if q_heads % kv_heads != 0:
+        raise ValueError(
+            f"q_heads ({q_heads}) must be divisible by kv_heads ({kv_heads})."
+        )
+
+    groups = q_heads // kv_heads
+    batch = math.prod(leading)
+    q_5d = q.reshape(batch, kv_heads, groups, query_len, head_dim)
+    k_4d = k.reshape(batch, kv_heads, key_len, head_dim)
+    v_4d = v.reshape(batch, kv_heads, key_len, value_dim)
+    mask_5d = (
+        None
+        if allowed is None
+        else _prepare_chunked_mask(
+            allowed,
+            leading=tuple(leading),
+            q_heads=q_heads,
+            kv_heads=kv_heads,
+            query_len=query_len,
+            key_len=key_len,
+        )
+    )
+    resolved_scale = head_dim**-0.5 if scale is None else float(scale)
+
+    def attend(q_chunk: jax.Array, mask_chunk: jax.Array | None) -> jax.Array:
+        logits = jnp.einsum(
+            "bhgqd,bhkd->bhgqk", q_chunk, k_4d, preferred_element_type=jnp.float32
+        )
+        if resolved_scale != 1.0:
+            logits = logits * jnp.asarray(resolved_scale, dtype=jnp.float32)
+        weights = jax.nn.softmax(logits, axis=-1, where=mask_chunk).astype(v_4d.dtype)
+        return jnp.einsum("bhgqk,bhkd->bhgqd", weights, v_4d)
+
+    if query_len <= chunk_size:
+        out = attend(q_5d, mask_5d)
+        return out.reshape(*leading, q_heads, query_len, value_dim)
+
+    pad_q = (-query_len) % chunk_size
+    padded_q = query_len + pad_q
+    num_chunks = padded_q // chunk_size
+    if pad_q > 0:
+        q_5d = jnp.pad(q_5d, ((0, 0), (0, 0), (0, 0), (0, pad_q), (0, 0)))
+    q_chunks = jnp.moveaxis(
+        q_5d.reshape(batch, kv_heads, groups, num_chunks, chunk_size, head_dim), 3, 0
+    )
+
+    if mask_5d is not None and mask_5d.shape[3] == query_len:
+        if pad_q > 0:
+            mask_5d = jnp.pad(
+                mask_5d,
+                ((0, 0), (0, 0), (0, 0), (0, pad_q), (0, 0)),
+                constant_values=False,
+            )
+        mask_chunks = jnp.moveaxis(
+            mask_5d.reshape(
+                batch,
+                mask_5d.shape[1],
+                mask_5d.shape[2],
+                num_chunks,
+                chunk_size,
+                key_len,
+            ),
+            3,
+            0,
+        )
+
+        def chunk_body(pair: tuple[jax.Array, jax.Array]) -> jax.Array:
+            return attend(pair[0], pair[1])
+
+        body = jax.checkpoint(chunk_body) if inference is False else chunk_body
+        out_chunks = jax.lax.map(body, (q_chunks, mask_chunks))
+    else:
+
+        def chunk_body_static_mask(q_chunk: jax.Array) -> jax.Array:
+            return attend(q_chunk, mask_5d)
+
+        body = (
+            jax.checkpoint(chunk_body_static_mask)
+            if inference is False
+            else chunk_body_static_mask
+        )
+        out_chunks = jax.lax.map(body, q_chunks)
+
+    out = jnp.moveaxis(out_chunks, 0, 3).reshape(
+        batch, kv_heads, groups, padded_q, value_dim
+    )
+    if pad_q > 0:
+        out = out[:, :, :, :query_len, :]
+    return out.reshape(*leading, q_heads, query_len, value_dim)
+
+
 def _fused_attention(
     q: jax.Array,
     k: jax.Array,
@@ -94,6 +274,7 @@ def _fused_attention(
     allowed: jax.Array | None = None,
     *,
     bias: jax.Array | None = None,
+    scale: float | None = None,
     key_value_seq_lengths: jax.Array | None = None,
     implementation: AttentionImplementation = "cudnn",
 ) -> jax.Array:
@@ -123,6 +304,11 @@ def _fused_attention(
             f"got {q.dtype}. Cast the model or use implementation='xla'."
         )
     *leading, heads, query_len, head_dim = q.shape
+    if implementation == "cudnn" and (head_dim > 128 or head_dim % 8 != 0):
+        raise ValueError(
+            "implementation='cudnn' requires head_dim <= 128 and divisible by 8, "
+            f"got head_dim={head_dim}. Use implementation='xla'."
+        )
     key_len = k.shape[-2]
     padded_query = query_len + -query_len % _CUDNN_SEQUENCE_MULTIPLE
     padded_key = key_len + -key_len % _CUDNN_SEQUENCE_MULTIPLE
@@ -157,6 +343,7 @@ def _fused_attention(
             k,
             v,
             bias=bias,
+            scale=scale,
             query_seq_lengths=jnp.full((batch,), query_len, jnp.int32),
             key_value_seq_lengths=lengths,
             implementation=implementation,
@@ -167,7 +354,7 @@ def _fused_attention(
     else:
         mask = batch_scores(allowed)
         out = jax.nn.dot_product_attention(
-            q, k, v, bias=bias, mask=mask, implementation=implementation
+            q, k, v, bias=bias, mask=mask, scale=scale, implementation=implementation
         )
         # cuDNN returns the mean value for fully masked rows instead of zeros.
         has_key = jnp.swapaxes(jnp.any(mask, axis=-1), 1, 2)

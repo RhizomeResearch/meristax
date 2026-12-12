@@ -8,16 +8,16 @@ encoder for your own training.
 
 ## Install
 
-The encoders need only the base package. Each tokenizer has its own optional extra:
+The encoders need only the base package. Both tokenizers share the Rust `tokenizers` extra across Python 3.12–3.14
+(importing tokenizers from `meristax.language` is lazy and never imports JAX):
 
-| Extra      | Installs                               | Needed for                                  |
-| ---------- | -------------------------------------- | ------------------------------------------- |
-| `language` | `tensorflow`, `tensorflow-text`        | `SentencePieceTokenizer` (TIPS)             |
-| `clip`     | `ftfy`, `regex`                        | `ClipBpeTokenizer` (SAM 3.1)                |
-| `extras`   | `matplotlib`, `pillow`, `scikit-learn` | image loading and plots in the TIPS example |
+| Extra        | Installs                               | Needed for                                                |
+| ------------ | -------------------------------------- | --------------------------------------------------------- |
+| `tokenizers` | `tokenizers>=0.22.2`                   | `SentencePieceTokenizer` (TIPS), `ClipBpeTokenizer` (SAM) |
+| `extras`     | `matplotlib`, `pillow`, `scikit-learn` | image loading and plots in the TIPS example               |
 
 ```bash
-pip install "meristax[language,clip,extras]"
+pip install "meristax[tokenizers,extras]"
 ```
 
 Without the extra, constructing the tokenizer raises an `ImportError` that names the extra to install.
@@ -166,12 +166,13 @@ the encoders above.
 ### `ClipBpeTokenizer` (SAM 3.1)
 
 `ClipBpeTokenizer(context_length=32, path=None)` reads the packaged MIT CLIP vocabulary (or a gzip-compressed vocabulary
-at `path`, a `str` or `os.PathLike`) and never touches the network. `encode(texts)` takes a list of strings (a single
-`str` raises `TypeError`), lower-cases and cleans them, adds the start and end tokens, pads with id `0`, and truncates
-while keeping the end token. It returns `int32` ids and a `bool` mask where `True` marks padding. Id `0` is a real CLIP
-token, so only the mask identifies padding.
+at `path`, a `str` or `os.PathLike`) through Rust `tokenizers` plus stdlib HTML unescaping and Unicode NFC normalization
+(matching `transformers.CLIPTokenizerFast`; broken mojibake text is not auto-repaired) and never touches the network.
+`encode(texts)` takes a list of strings (a single `str` raises `TypeError`), lower-cases and cleans them, adds the start
+and end tokens, pads with id `0`, and truncates while keeping the end token. It returns `int32` ids and a `bool` mask
+where `True` marks padding. Id `0` is a real CLIP token, so only the mask identifies padding.
 
-```python docs-test:requires=ftfy,regex
+```python docs-test:requires=tokenizers
 clip_tokenizer = ClipBpeTokenizer()
 clip_ids, clip_padding = clip_tokenizer.encode(["a photo of a cat", "a dog"])
 
@@ -181,7 +182,7 @@ print(clip_ids[0, :7].tolist())  # [49406, 320, 1125, 539, 320, 2368, 49407]
 
 With the pretrained SAM 3.1 text encoder:
 
-```python docs-test:network docs-test:requires=ftfy,regex
+```python docs-test:network docs-test:requires=tokenizers
 import jax
 
 from meristax.language import ClipBpeTokenizer, sam31_text
@@ -195,10 +196,11 @@ print(features.shape)  # (2, 32, 256)
 
 ### `SentencePieceTokenizer` (TIPS)
 
-`SentencePieceTokenizer(identifier=None, url=None, path=None, expected_sha256=None)` loads a SentencePiece model from
-exactly one source:
+`SentencePieceTokenizer(identifier=None, url=None, path=None, expected_sha256=None)` loads a Rust `tokenizers` JSON file
+(binary SentencePiece `.model` files raise `ValueError`; convert them with `models/tips_text.py --convert-tokenizer`)
+from exactly one source:
 
-- `identifier`, a tokenizer this release publishes, such as `"sentencepiece_tips"` (`text/sentencepiece.model` of
+- `identifier`, a tokenizer this release publishes, such as `"sentencepiece_tips"` (from
   `RhizomeResearch/tips-vitb14-hr`). It is downloaded into the Hugging Face cache at the pinned commit and checked
   against the pinned SHA-256; `expected_sha256` is rejected with it.
 - `url`, an `http(s)://` file cached under `~/.cache/meristax/tokenizers/` and checked against `expected_sha256`, else
@@ -208,10 +210,10 @@ exactly one source:
 Tokenizer files are limited to 64 MiB, and the bytes loaded are the bytes checked.
 
 `encode(input_text, max_length=64, lowercase=True)` tokenizes a list of strings without adding BOS/EOS tokens, pads or
-truncates to `max_length` with id `0`, and returns integer ids and an integer mask where `1` marks padding, matching
+truncates to `max_length` with id `0`, and returns `int32` ids and an `int32` mask where `1` marks padding, matching
 `TextTransformerEncoder`.
 
-```python docs-test:network docs-test:requires=tensorflow,tensorflow_text
+```python docs-test:network docs-test:requires=tokenizers
 from meristax.language import SentencePieceTokenizer
 
 tokenizer = SentencePieceTokenizer(identifier="sentencepiece_tips")
@@ -222,9 +224,9 @@ print(ids.shape, padding.shape)  # (2, 64) (2, 64)
 ## TIPS text encoders
 
 [TIPS](https://github.com/google-deepmind/tips) pairs each image tower in `meristax.vision.models` (`tips_vits14_hr`,
-`tips_vitb14_hr`, ...) with a text tower. The text towers are published as `TextTransformerEncoder` checkpoints, in the
-`text/` folder of each `RhizomeResearch/tips-*` repository, but have no factory function: `meristax.from_pretrained`
-builds the encoder from the configuration its `config.json` records (below) and loads it. Every TIPS text tower uses
+`tips_vitb14_hr`, ...) with a named text-encoder factory in `meristax.language.models` (`tips_vits14_hr_text`,
+`tips_vitb14_hr_text`, ...). Each factory builds a `TextTransformerEncoder` with the configuration below and accepts
+`pretrained=True` (loading the `text/` subfolder of its `RhizomeResearch/tips-*` repository). Every TIPS text tower uses
 `vocab_size=32000`, `scale_sqrt_depth=True`, `act_layer="relu"`, and the `"sentencepiece_tips"` tokenizer.
 
 | Weights identifier         | Image tower           | `dim` | `num_heads` | `depth` | `mlp_ratio`   | `temperature`          |
@@ -241,25 +243,18 @@ which matches every tensor by name and shape, so the configuration must match th
 BY 4.0; see the [pretrained-model license index](../LICENSES/pretrained/README.md#tips).
 
 ```python docs-test:network
-import meristax
+from meristax.language import tips_vitb14_hr_text
 
-text_encoder = meristax.from_pretrained("tips_vitb14_hr_text")
+text_encoder = tips_vitb14_hr_text(pretrained=True)
 ```
 
-To build a text tower with random weights, for example to check shapes offline, use the table's configuration:
+To build a text tower with random weights, for example to check shapes offline, call the factory with
+`pretrained=False`:
 
 ```python
-tips_s_text = TextTransformerEncoder(
-    dim=384,
-    mlp_ratio=4.0,
-    depth=12,
-    num_heads=6,
-    vocab_size=32000,
-    scale_sqrt_depth=True,
-    act_layer="relu",
-    temperature=0.005497702397406101,
-    key=key,
-)
+from meristax.language import tips_vits14_hr_text
+
+tips_s_text = tips_vits14_hr_text(key=key)
 tips_ids = np.zeros((64,), dtype=np.int32)
 tips_padding = np.ones((64,), dtype=np.int32)
 tips_ids[:3], tips_padding[:3] = [12, 345, 678], 0
@@ -274,13 +269,12 @@ of the patch features next to the image. It reads the repository's sample image
 image tower takes a `(3, 448, 448)` image in `[0, 1]` and returns one CLS token, one register token, and `32 x 32` patch
 tokens.
 
-```python docs-test:network docs-test:requires=tensorflow,tensorflow_text,PIL,matplotlib,sklearn
+```python docs-test:network docs-test:requires=tokenizers,PIL,matplotlib,sklearn
 import jax
 import jax.numpy as jnp
 
-import meristax
 import meristax.vision.models as mxvm
-from meristax.language import SentencePieceTokenizer
+from meristax.language import SentencePieceTokenizer, tips_vits14_hr_text
 from meristax.utils import PCAVisualizer, normalize, plot_image_and_feature_map
 from meristax.vision.io import load_image
 
@@ -289,7 +283,7 @@ image = load_image(image_path, size=448)
 captions = ["A baby discovering happiness", "A computer"]
 
 image_encoder = mxvm.tips_vits14_hr(pretrained=True)
-text_encoder = meristax.from_pretrained("tips_vits14_hr_text")
+text_encoder = tips_vits14_hr_text(pretrained=True)
 
 ids, padding = SentencePieceTokenizer(identifier="sentencepiece_tips").encode(
     captions, max_length=64

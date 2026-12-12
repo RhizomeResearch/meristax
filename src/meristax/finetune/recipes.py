@@ -329,10 +329,10 @@ def partial_ft_last_k_blocks(
     """
 
     infos = iter_param_infos(model, tagger=tagger)
-    depths = sorted({info.depth for info in infos if info.depth is not None})
-    if not depths:
+    depths_by_scope = _depths_by_scope(infos)
+    if not depths_by_scope:
         raise ValueError("Model has no transformer blocks for partial fine-tuning.")
-    selected = depths[-_resolve_last_k(k, len(depths)) :]
+    selected = _select_last_k_by_scope(k, depths_by_scope)
 
     return prepare_finetune(
         model,
@@ -358,21 +358,23 @@ def partial_unfreeze(
 ) -> FineTunePlan:
     """Prepare a partial-unfreeze plan from ``PartialUnfreezeConfig``.
 
-    The plan trains the last ``fraction`` of the blocks and, as
-    :func:`partial_ft_last_k_blocks` does, only the normalization leaves after
-    the last block when ``train_norm``; norms of frozen blocks stay frozen.
+    The plan trains the last ``fraction`` of the blocks (per tower scope on
+    multi-tower models) and, as :func:`partial_ft_last_k_blocks` does, only
+    the normalization leaves after the last block when ``train_norm``; norms
+    of frozen blocks stay frozen.
     """
 
     config = PartialUnfreezeConfig() if config is None else config
     if config.span != "last":
         raise ValueError("PartialUnfreezeConfig currently supports span='last'.")
     infos = iter_param_infos(model, tagger=tagger)
-    depths = sorted({info.depth for info in infos if info.depth is not None})
-    selects_block = _block_selector(
-        infos,
-        _last_fraction_depths(depths, config.fraction, config.min_blocks),
-        config.train_norm,
-    )
+    depths_by_scope = _depths_by_scope(infos)
+    selected = {
+        (scope, depth)
+        for scope, depths in depths_by_scope.items()
+        for depth in _last_fraction_depths(depths, config.fraction, config.min_blocks)
+    }
+    selects_block = _block_selector(infos, selected, config.train_norm)
 
     def selects(info: ParamInfo) -> bool:
         if selects_block(info):
@@ -552,39 +554,80 @@ def _patch_freeze(enabled: bool) -> TargetSpec | None:
     )
 
 
+def _depths_by_scope(infos: tuple[ParamInfo, ...]) -> dict[str | None, list[int]]:
+    by_scope: dict[str | None, set[int]] = {}
+    for info in infos:
+        if info.depth is not None:
+            by_scope.setdefault(info.depth_scope, set()).add(info.depth)
+    return {scope: sorted(depths) for scope, depths in by_scope.items()}
+
+
+def _select_last_k_by_scope(
+    k: int | str,
+    depths_by_scope: dict[str | None, list[int]],
+) -> frozenset[tuple[str | None, int]]:
+    if isinstance(k, int) and not isinstance(k, bool):
+        max_count = max(len(depths) for depths in depths_by_scope.values())
+        _resolve_last_k(k, max_count)
+        return frozenset(
+            (scope, depth)
+            for scope, depths in depths_by_scope.items()
+            for depth in depths[-min(k, len(depths)) :]
+        )
+    if k == "one_third":
+        return frozenset(
+            (scope, depth)
+            for scope, depths in depths_by_scope.items()
+            for depth in depths[-max(1, len(depths) // 3) :]
+        )
+    raise ValueError("k must be an integer or 'one_third'.")
+
+
 def _block_selector(
-    infos: tuple[ParamInfo, ...], selected_depths: Iterable[int], train_norm: bool
+    infos: tuple[ParamInfo, ...],
+    selected_depths: Iterable[tuple[str | None, int]],
+    train_norm: bool,
 ) -> Callable[[ParamInfo], bool]:
     selected = frozenset(selected_depths)
     trailing_norms = _trailing_norm_paths(infos) if train_norm else frozenset()
-    return lambda info: info.depth in selected or info.path in trailing_norms
+    return lambda info: (
+        (info.depth is not None and (info.depth_scope, info.depth) in selected)
+        or info.path in trailing_norms
+    )
 
 
 def _trailing_norm_paths(infos: tuple[ParamInfo, ...]) -> frozenset[Path]:
     # Parameter order follows module field order, which places a final norm
     # after the blocks and a pre-block norm (SAM3 ``ln_pre``) before them.
-    # Dictionary keys flatten sorted, so in a dict-keyed graph a final norm
-    # whose key sorts before the block keys (``encoder.layer_norm`` beside
-    # ``encoder.layers.N``) is not trailing.
-    last_block = max(
-        (index for index, info in enumerate(infos) if info.depth is not None),
-        default=None,
-    )
-    if last_block is None:
-        return frozenset()
-    return frozenset(
-        info.path
-        for info in infos[last_block + 1 :]
-        if "norm" in info.tags
-        and "head" not in info.tags
-        and not any(
-            tag == "embedding" or tag.startswith("embedding.") for tag in info.tags
+    # Scoped per ``depth_scope`` so each tower of a multi-tower model keeps
+    # its own trailing final norms without leaking across towers.
+    by_scope: dict[str | None, list[ParamInfo]] = {}
+    for info in infos:
+        by_scope.setdefault(info.depth_scope, []).append(info)
+
+    paths: set[Path] = set()
+    for scope_infos in by_scope.values():
+        last_block = max(
+            (index for index, info in enumerate(scope_infos) if info.depth is not None),
+            default=None,
         )
-    )
+        if last_block is None:
+            continue
+        for info in scope_infos[last_block + 1 :]:
+            if (
+                "norm" in info.tags
+                and "head" not in info.tags
+                and not any(
+                    tag == "embedding" or tag.startswith("embedding.")
+                    for tag in info.tags
+                )
+            ):
+                paths.add(info.path)
+    return frozenset(paths)
 
 
 def _resolve_last_k(k: int | str, depth_count: int) -> int:
-    if isinstance(k, int):
+    if isinstance(k, int) and not isinstance(k, bool):
         if k < 1:
             raise ValueError("k must be >= 1.")
         if k > depth_count:

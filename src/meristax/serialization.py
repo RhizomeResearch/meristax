@@ -17,13 +17,13 @@ import hashlib
 import json
 import os
 import tempfile
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from math import prod
 from pathlib import Path
 from types import NoneType
-from typing import Any, overload
+from typing import Any, cast, overload
 
 import equinox as eqx
 import jax
@@ -1098,6 +1098,64 @@ def _from_pretrained(
     return _restore_built(checkpoint, make, options, with_state=with_state)
 
 
+def _load_built_components(
+    components: Sequence[tuple[Callable[[], eqx.Module], str]],
+    *,
+    revision: str | None,
+    verify: VerifyMode | None,
+    limits: CheckpointLimits | None,
+    inference_mode: bool,
+    dtype: DTypeLike | None,
+    device: Placement | None,
+    ignore_mismatched_head: bool,
+) -> tuple[eqx.Module, ...]:
+    """Load one or more published component checkpoints with cumulative limit checks.
+
+    Every component's headers are opened and validated against cumulative
+    ``CheckpointLimits`` (``max_shard_count``, ``max_tensor_count``, and
+    ``max_total_array_bytes``) before any device array is allocated.
+    """
+    if not components:
+        raise ValueError("components must contain at least one (make, variant) pair.")
+    options = _LoadOptions.of(
+        verify=verify,
+        limits=limits,
+        dtype=dtype,
+        device=device,
+        strict=True,
+        ignore_mismatched_head=ignore_mismatched_head,
+        inference_mode=inference_mode,
+    )
+    checkpoints = [
+        _open_source(
+            _hub.pinned_source(variant, revision), options, expected_sha256=None
+        )
+        for _, variant in components
+    ]
+    if len(checkpoints) > 1:
+        total_shards = sum(len(checkpoint.headers) for checkpoint in checkpoints)
+        if total_shards > options.limits.max_shard_count:
+            raise limit_error(
+                "Composite checkpoint",
+                "max_shard_count",
+                total_shards,
+                options.limits.max_shard_count,
+            )
+        require_within_limits(
+            [
+                entry
+                for checkpoint in checkpoints
+                for entry in checkpoint.tensors.values()
+            ],
+            options.limits,
+            label="Composite checkpoint",
+        )
+    return tuple(
+        _restore_built(checkpoint, make, options, with_state=False)[0]
+        for checkpoint, (make, _) in zip(checkpoints, components, strict=True)
+    )
+
+
 def _load_built[M: eqx.Module](
     make: Callable[[], M],
     variant: str,
@@ -1119,20 +1177,19 @@ def _load_built[M: eqx.Module](
     *make* that produce them.
     """
 
-    options = _LoadOptions.of(
-        verify=verify,
-        limits=limits,
-        dtype=dtype,
-        device=device,
-        strict=True,
-        ignore_mismatched_head=ignore_mismatched_head,
-        inference_mode=inference_mode,
+    return cast(
+        M,
+        _load_built_components(
+            ((make, variant),),
+            revision=revision,
+            verify=verify,
+            limits=limits,
+            inference_mode=inference_mode,
+            dtype=dtype,
+            device=device,
+            ignore_mismatched_head=ignore_mismatched_head,
+        )[0],
     )
-    checkpoint = _open_source(
-        _hub.pinned_source(variant, revision), options, expected_sha256=None
-    )
-    model, _ = _restore_built(checkpoint, make, options, with_state=False)
-    return model
 
 
 def _restore_built(

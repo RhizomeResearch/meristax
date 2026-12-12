@@ -15,9 +15,11 @@ The subpackages layer as follows:
 - `core` is the shared base: layers with string-keyed registries, numerical kernels, PRNG helpers that allow key-free
   inference, the config-registry model factory, Deep Equilibrium layers, and parameter tags with the `buffer`/`tagged`
   field markers and the trainable and weight-decay masks built on them.
-- `vision`, `language`, `audio`, `tabular` and `timeseries` are modalities. Each one builds models from `core` layers
-  plus its own `layers` subpackage (`language` has none and uses `core` blocks directly,
+- `vision`, `language`, `audio`, `tabular`, `timeseries`, and `multimodal` are modalities. Each one builds models from
+  `core` layers plus its own `layers` subpackage (`language` and `multimodal` have none and use `core` layers directly,
   `[language/models.py:TransformerEncoderStack]`), and registers them in the root registry under its modality name.
+  `multimodal` hosts architectures where multiple modalities fuse inside one Equinox PyTree and keeps its host
+  preprocessing (`multimodal/preprocessing.py`) lazy and JAX-free outside `multimodal/models/`.
 - `finetune` operates on any of those models: trainable selection, PEFT wrappers, heads, merging, and delta
   serialization.
 - `quantize` integrates with `lignax` (`>=0.1.1,<0.2.0`): Equinox-aware `weight_plan`, per-layer rematerialized
@@ -26,12 +28,14 @@ The subpackages layer as follows:
 - `conversion` ports PyTorch weights into Equinox models for the maintainer scripts in the repository's `models/`
   directory.
 
-Pretrained loading always flows the same way: a modality factory calls `core/factory.py:build_model_variant`. That
-function accepts a variant only when `[_hub_manifest.json]` publishes it, traces the model with `eqx.filter_eval_shape`,
-and calls `[serialization.py:_load_built]`, which resolves the variant only through `[_hub.py:pinned_source]` (never a
-local path) and reads the files `[_hub.py:fetch_checkpoint]` puts in the Hugging Face cache. `models/hub_publish.py`
-(maintainer script, outside the package) publishes staged checkpoints to the repositories
-`models/huggingface/repositories.toml` lists and is the only writer of `_hub_manifest.json`.
+Pretrained loading always flows the same way: a modality factory calls `core/factory.py:build_model_variant` (or, for
+multi-subfolder composite models such as `meristax.multimodal.models.embeddinggemma2`, opens every component header
+first through `[serialization.py:_load_built_components]` to enforce combined `CheckpointLimits` before allocation).
+That path accepts a variant only when `[_hub_manifest.json]` publishes it, traces the model with
+`eqx.filter_eval_shape`, resolves variants only through `[_hub.py:pinned_source]` (never a local path), and reads the
+files `[_hub.py:fetch_checkpoint]` puts in the Hugging Face cache. `models/hub_publish.py` (maintainer script, outside
+the package) publishes staged checkpoints to the repositories `models/huggingface/repositories.toml` lists and is the
+only writer of `_hub_manifest.json`.
 
 ## Local Interface & Invariants
 
@@ -240,14 +244,17 @@ local path) and reads the files `[_hub.py:fetch_checkpoint]` puts in the Hugging
   layers and registries, query-segmentation training losses, image loading, segmentation post-processing, PMT
   checkpoints, and the `vision.ops` operations (`roi_align`, `grid_sample`, `resize_bilinear`,
   `resize_bilinear_antialias`).
-- language: [./language/EGM.md](./language/EGM.md) - `TextTransformerEncoder`, `CausalTextTransformer` with its
-  `sam31_text` factory, the SentencePiece tokenizer, which downloads its tokenizer files, and `ClipBpeTokenizer`, which
-  ships its vocabulary.
-- audio: [./audio/EGM.md](./audio/EGM.md) - the Audio Spectrogram Transformer and its layers, plus host-side,
-  checkpoint-pinned waveform-to-fbank preprocessing.
+- language: [./language/EGM.md](./language/EGM.md) - `TextTransformerEncoder` with six named `tips_*_text` factories,
+  `CausalTextTransformer` with its `sam31_text` factory, and JAX-free Rust `tokenizers` loaders (`load_tokenizer_json`,
+  `SentencePieceTokenizer`, and `ClipBpeTokenizer`).
+- audio: [./audio/EGM.md](./audio/EGM.md) - the Audio Spectrogram Transformer and its layers, plus pure-NumPy host-side
+  WAV decoding, polyphase Hann-sinc resampling, and Kaldi fbank preprocessing.
 - tabular: [./tabular/EGM.md](./tabular/EGM.md) - TabPFN v3 in-context classifier and regressor, and their layers.
 - timeseries: [./timeseries/EGM.md](./timeseries/EGM.md) - the T0 patch-transformer quantile forecaster with its
   `predict` rollout adapter.
+- multimodal: [./multimodal/EGM.md](./multimodal/EGM.md) - fused multimodal models (`EmbeddingGemma2` with selective
+  modality loading and its vision/audio towers) and JAX-free host preprocessing (`EmbeddingGemma2Input`,
+  `EmbeddingGemma2PreprocessingSpec`, prompts, NaFlex image/video, and HTK log-mel audio).
 - finetune: [./finetune/EGM.md](./finetune/EGM.md) - fine-tuning plans, `TargetSpec` selection, PEFT wrappers, heads and
   probes, recipes, regularization, calibration, model merging, and delta and bundle serialization.
 - quantize: [./quantize/EGM.md](./quantize/EGM.md) - `lignax` weight planning (`weight_plan`), per-layer
@@ -288,20 +295,19 @@ local path) and reads the files `[_hub.py:fetch_checkpoint]` puts in the Hugging
 ## Global Side Effects
 
 - Network: Hugging Face repositories under `RhizomeResearch` at the commits `_hub_manifest.json` pins, for checkpoints
-  (`[_hub.py:fetch_checkpoint]`) and the TIPS tokenizer (`[_hub.py:download_single_file]`). `from_pretrained` and
+  (`[_hub.py:fetch_checkpoint]`) and published tokenizers (`[_hub.py:download_single_file]`). `from_pretrained` and
   `load_weights` also read any `org/name` repository, and `push_to_hub` and `finetune.push_bundle_to_hub` upload. The
   tokenizer `url=` reaches any host (lazy `httpx`, following redirects), and
   `[language/tokenizers.py:SentencePieceTokenizer.download]` accepts `http://`. `conversion` may also call `torch.hub`
   or `timm`.
-- Disk: the Hugging Face cache (checkpoints, the TIPS tokenizer and their `.sha256` records),
+- Disk: the Hugging Face cache (checkpoints, published tokenizers, and their `.sha256` records),
   `~/.cache/meristax/tokenizers/` for `url=` tokenizers, plus checkpoints and bundles written by `save_model`,
   `vision/pmt_checkpoint.py` and `finetune/serialization.py`.
-- Import-time global state: importing `meristax.language` (`[language/__init__.py:__all__]`), or the `models` and
-  `layers` subpackages of the other modalities, fills the layer registries and the root model registry. The other
-  modality package roots register nothing.
-- Optional dependencies are imported lazily and raise `ImportError` that names the extra: `extras` (Pillow,
-  scikit-learn, matplotlib), `audio` (torch, torchaudio), `language` (tensorflow, tensorflow-text), `clip` (regex, ftfy)
-  and `torch` (torch, timm).
+- Import-time global state: importing the `models` and `layers` subpackages fills the layer registries and the root
+  model registry. Modality package roots (`vision`, `language`, `audio`, `tabular`, `timeseries`, `multimodal`) register
+  nothing and keep host preprocessing/tokenizers free of JAX and Equinox.
+- Optional dependencies are imported lazily and raise `ImportError` that names the extra: `tokenizers` (`tokenizers`),
+  `multimodal` (`meristax[tokenizers]`, Pillow), `extras` (Pillow, scikit-learn, matplotlib), and `torch` (torch, timm).
 - Cross-device collectives: `vision/query_training` (`psum`, `pmin`) when an `axis_name` is given
   (`[vision/query_training/_loss.py:reduce_query_losses]`), and PMT's `ReferenceBatchNorm` (`psum`) on every
   non-inference call, over its `axis_name`, which defaults to `pmt_batch`

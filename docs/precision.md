@@ -49,8 +49,10 @@ logits = jax.vmap(lambda x: model_bf16(x, inference=True))(images.astype(jnp.bfl
 print(logits.dtype)  # bfloat16
 ```
 
-Checkpoints load in the dtype they were saved in, so apply the same cast after loading a pretrained model. `save_model`
-stores the dtype as it is.
+Checkpoints load in the dtype they were saved in, so apply the same cast after loading a pretrained model (or pass
+`dtype=jnp.bfloat16` to `from_pretrained` / pretrained factories). `save_model` stores the dtype as it is. Note that
+`EmbeddingGemma2` explicitly rejects `jnp.float16` weights and inputs with `ValueError` because its USM Conformer
+activations overflow `float16`; use `bfloat16` or `float32` instead.
 
 ## Train with Float32 Master Weights
 
@@ -166,8 +168,11 @@ cudnn_model = with_attention_implementation(model_bf16, "cudnn")
 xla_model = with_attention_implementation(cudnn_model, "xla")  # switch back, for example before ONNX export
 ```
 
-The cuDNN kernel is experimental and requires a CUDA GPU, `bfloat16` or `float16` inputs, and inactive attention
-dropout. It cannot be exported with jax2onnx. Call the switched model as usual on a GPU:
+The cuDNN kernel is experimental and requires a CUDA GPU, `bfloat16` or `float16` inputs, `head_dim <= 128` (a multiple
+of 8), and inactive attention dropout. On `EmbeddingGemma2`, `with_attention_implementation(model, "cudnn")` switches
+only the 16-layer `head_dim = 64` vision tower (using 4-byte contiguous-prefix sequence lengths), leaving the wide-head
+text backbone (`head_dim = 256/512`) and USM Conformer audio tower on `"xla"`. It cannot be exported with jax2onnx. Call
+the switched model as usual on a GPU:
 
 ```python docs-test:skip
 @eqx.filter_jit
@@ -182,9 +187,10 @@ The [fused-attention measurements](performance.md#fused-attention) list the cove
 
 ## Gradient Checkpointing
 
-Staged convolutional backbones (`ConvNeXt`, `IFormer`) accept a keyword-only `checkpoint=True` in `__call__`,
-`features`, and `intermediate_features`. It wraps every block in `eqx.filter_checkpoint`, so activations are recomputed
-in the backward pass instead of stored. `BlockChunk` accepts the same flag for custom architectures
+Staged convolutional backbones (`ConvNeXt`, `IFormer`) and `EmbeddingGemma2` (across its text, vision, and audio towers)
+accept a keyword-only `checkpoint=True` in `__call__`, `features`, and related forward endpoints. It wraps every block
+in `jax.checkpoint` / `eqx.filter_checkpoint`, so activations are recomputed in the backward pass instead of stored.
+`BlockChunk` accepts the same flag for custom architectures
 ([customization](customization.md#build-stages-with-blockchunk)).
 
 ```python

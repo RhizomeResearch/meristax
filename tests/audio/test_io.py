@@ -1,7 +1,5 @@
-import builtins
 import wave
 from dataclasses import FrozenInstanceError, asdict, replace
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -11,7 +9,11 @@ from meristax.audio import (
     load_ast_wav,
     preprocess_ast_waveform,
 )
-from support.optional import require_extra
+from meristax.audio.io import (
+    decode_pcm16_wav,
+    mono_float32,
+    resample_sinc_interp_hann,
+)
 
 AUDIOSPEC = get_ast_preprocessing_spec("ast_base_patch16_audioset_10_10_0_4593")
 SPEECHSPEC = get_ast_preprocessing_spec(
@@ -45,7 +47,9 @@ def test_checkpoint_specs_are_immutable_and_complete():
     [
         ("sample_rate", 0, "sample_rate"),
         ("channel_policy", "left", "channel policy"),
+        ("resampling_method", "linear", "sinc_interp_hann"),
         ("fft_length", 400, "power of two"),
+        ("snip_edges", False, "snip_edges=True"),
         ("normalization_std", 0.0, "Normalization"),
         ("crop_policy", "center", "end-cropping"),
     ],
@@ -61,7 +65,6 @@ def test_unknown_variant_names_supported_specs():
 
 
 def test_waveform_happy_path_padding_and_dtype():
-    require_extra("torchaudio", "audio")
     features = preprocess_ast_waveform(_tone(), 16_000, spec=AUDIOSPEC)
 
     assert features.shape == (1024, 128)
@@ -74,7 +77,6 @@ def test_waveform_happy_path_padding_and_dtype():
 
 
 def test_multichannel_policy_averages_channels():
-    require_extra("torchaudio", "audio")
     waveform = _tone()
     stereo = np.stack([waveform, waveform * 0.5])
 
@@ -85,7 +87,6 @@ def test_multichannel_policy_averages_channels():
 
 
 def test_resampling_is_deterministic():
-    require_extra("torchaudio", "audio")
     waveform = _tone(sample_rate=8_000)
 
     first = preprocess_ast_waveform(waveform, 8_000, spec=SPEECHSPEC)
@@ -95,7 +96,6 @@ def test_resampling_is_deterministic():
 
 
 def test_long_waveform_is_truncated_at_frame_boundary():
-    require_extra("torchaudio", "audio")
     waveform = _tone(seconds=2.0)
     samples_for_128_frames = 400 + 127 * 160
 
@@ -117,6 +117,7 @@ def test_long_waveform_is_truncated_at_frame_boundary():
         (np.array([1.1], dtype=np.float32), 16_000, ValueError, "normalized"),
         (np.zeros(400, dtype=np.float32), 0, ValueError, "positive"),
         (np.zeros(400, dtype=np.float32), 16_000.0, TypeError, "integer"),
+        (np.zeros(400, dtype=np.float32), True, TypeError, "integer"),
     ],
 )
 def test_invalid_waveform_inputs(waveform, sampling_rate, error, message):
@@ -124,28 +125,54 @@ def test_invalid_waveform_inputs(waveform, sampling_rate, error, message):
         preprocess_ast_waveform(waveform, sampling_rate, spec=SPEECHSPEC)
 
 
-def test_missing_audio_extra_has_actionable_error(monkeypatch):
-    original_import = builtins.__import__
-    missing = ImportError("No module named 'torchaudio'")
+def test_resample_sinc_interp_hann_edge_cases():
+    empty_1d = resample_sinc_interp_hann(
+        np.zeros((0,), dtype=np.float32), 8_000, 16_000
+    )
+    assert empty_1d.shape == (0,)
+    assert empty_1d.dtype == np.float32
 
-    def import_without_torchaudio(name, *args, **kwargs):
-        if name == "torchaudio" or name.startswith("torchaudio."):
-            raise missing
-        if name == "torch":
-            return SimpleNamespace()
-        return original_import(name, *args, **kwargs)
+    empty_2d = resample_sinc_interp_hann(
+        np.zeros((2, 0), dtype=np.float32), 44_100, 16_000
+    )
+    assert empty_2d.shape == (2, 0)
+    assert empty_2d.dtype == np.float32
 
-    monkeypatch.setattr(builtins, "__import__", import_without_torchaudio)
-    with pytest.raises(ImportError) as exc_info:
-        preprocess_ast_waveform(_tone(), 16_000, spec=SPEECHSPEC)
+    tone = _tone(sample_rate=16_000, seconds=0.1)
+    same = resample_sinc_interp_hann(tone, 16_000, 16_000)
+    assert same is not tone
+    np.testing.assert_array_equal(same, tone)
 
-    assert exc_info.value.__cause__ is missing
-    assert "'audio' extra" in str(exc_info.value)
-    assert 'pip install "meristax[audio]"' in str(exc_info.value)
+    stereo = np.stack([tone, tone * 0.5])
+    resampled_stereo = resample_sinc_interp_hann(stereo, 16_000, 8_000)
+    assert resampled_stereo.shape == (2, 800)
+    assert resampled_stereo.dtype == np.float32
+    np.testing.assert_allclose(
+        resampled_stereo[1], resampled_stereo[0] * 0.5, atol=1e-6
+    )
+
+    with pytest.raises(TypeError, match="orig_freq"):
+        resample_sinc_interp_hann(tone, True, 16_000)
+    with pytest.raises(ValueError, match="new_freq"):
+        resample_sinc_interp_hann(tone, 16_000, 0)
+    with pytest.raises(ValueError, match="rolloff"):
+        resample_sinc_interp_hann(tone, 16_000, 8_000, rolloff=0.0)
+    with pytest.raises(ValueError, match="shape"):
+        resample_sinc_interp_hann(np.zeros((1, 1, 10), dtype=np.float32), 16_000, 8_000)
+
+
+def test_decode_pcm16_wav_rejects_corrupt_and_non_wav_files(tmp_path):
+    corrupt = tmp_path / "bad.wav"
+    corrupt.write_bytes(b"not a wav file")
+
+    with pytest.raises(ValueError, match="uncompressed 16-bit PCM WAV"):
+        decode_pcm16_wav(corrupt)
+
+    mono = mono_float32(np.array([[0.5, -0.5], [0.5, -0.5]], dtype=np.float32))
+    np.testing.assert_array_equal(mono, np.array([0.5, -0.5], dtype=np.float32))
 
 
 def test_load_ast_wav_decodes_pcm16_and_applies_channel_policy(tmp_path):
-    require_extra("torchaudio", "audio")
     waveform = _tone()
     stereo = np.stack([waveform, waveform * 0.5])
     interleaved = np.round(stereo.T * 32767).astype("<i2")

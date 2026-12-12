@@ -140,6 +140,7 @@ class Repository:
     components: Mapping[str | None, str]
     base_model: str
     pipeline_tag: str
+    composite_factory: str | None = None
 
 
 @dataclass(frozen=True)
@@ -299,13 +300,34 @@ def load_catalog(path: Path = REPOSITORIES) -> Catalog:
             owner,
             table,
             ("family", "base_model"),
-            ("variant", "components", "pipeline_tag"),
+            ("variant", "components", "pipeline_tag", "composite_factory"),
         )
         if ("variant" in table) == ("components" in table):
             raise PublishError(
                 f"{owner} needs either variant (a checkpoint at the root) or "
                 "components (one per subfolder)."
             )
+        composite_factory = table.get("composite_factory")
+        if composite_factory is not None:
+            if "components" not in table:
+                raise PublishError(
+                    f"{owner}.composite_factory is only valid with components."
+                )
+            if not isinstance(composite_factory, str) or ":" not in composite_factory:
+                raise PublishError(
+                    f"{owner}.composite_factory must use 'module:attr' format, "
+                    f"got {composite_factory!r}."
+                )
+            mod_name, attr_name = composite_factory.split(":", 1)
+            if (
+                not mod_name
+                or not all(part.isidentifier() for part in mod_name.split("."))
+                or not attr_name.isidentifier()
+            ):
+                raise PublishError(
+                    f"{owner}.composite_factory must use 'module:attr' format, "
+                    f"got {composite_factory!r}."
+                )
         owned = family(owner, table)
         repositories[name] = Repository(
             name=name,
@@ -313,6 +335,7 @@ def load_catalog(path: Path = REPOSITORIES) -> Catalog:
             components=table.get("components") or {None: table["variant"]},
             base_model=table["base_model"],
             pipeline_tag=table.get("pipeline_tag", owned.pipeline_tag),
+            composite_factory=composite_factory,
         )
     datasets = {}
     for name, table in data["datasets"].items():
@@ -462,10 +485,14 @@ def render_model_card(
     """Return the ``README.md`` of *repository*: Hub metadata, then the card."""
 
     family = repository.family
-    held = " and ".join(
+    held_items = [
         f"`{c.variant}`" + (f" in `{c.subfolder}/`" if c.subfolder else "")
         for c in components
-    )
+    ]
+    if len(held_items) <= 2:
+        held = " and ".join(held_items)
+    else:
+        held = f"{', '.join(held_items[:-1])}, and {held_items[-1]}"
     summary = (
         f"[{family.name}]({family.source}) weights ([paper]({family.paper})) for "
         f"[Meristax]({MERISTAX_URL}), a JAX/Equinox library of multimodal models. "
@@ -475,7 +502,12 @@ def render_model_card(
     )
     body = Template(CARD_TEMPLATE.read_text(encoding="utf-8")).substitute(
         summary=summary,
-        usage=_usage(repo_id, components, family.usage),
+        usage=_usage(
+            repo_id,
+            components,
+            family.usage,
+            composite_factory=repository.composite_factory,
+        ),
         checkpoint=_checkpoint_table(components),
         conversion=_conversion(components),
         license=_license_text(family),
@@ -929,26 +961,45 @@ def _license_text(family: Family) -> str:
     return f"{text}\n\n{family.license_note}" if family.license_note else text
 
 
-def _usage(repo_id: str, components: Sequence[Component], extra: str | None) -> str:
+def _usage(
+    repo_id: str,
+    components: Sequence[Component],
+    extra: str | None,
+    *,
+    composite_factory: str | None = None,
+) -> str:
     """A snippet loading every component, through its factory when it has one
     and from ``config.json`` otherwise, followed by the family's *extra* lines."""
 
     imports = ["import meristax"]
     loads = []
     alternatives = []
-    for component in components:
-        name = component.subfolder or "model"
-        subfolder = (
-            f', subfolder="{component.subfolder}"' if component.subfolder else ""
-        )
-        load = f'{name} = meristax.from_pretrained("{repo_id}"{subfolder})'
-        module = _factory_module(component)
-        if module is None:
-            loads.append(load)
-        else:
-            imports.append(f"from {module} import {component.variant}")
-            loads.append(f"{name} = {component.variant}(pretrained=True)")
-            alternatives.append(load)
+    if composite_factory is not None:
+        module, fn = composite_factory.split(":", 1)
+        imports.append(f"from {module} import {fn}")
+        loads.append(f"model = {fn}(pretrained=True)")
+        for component in components:
+            name = component.subfolder or "model"
+            subfolder = (
+                f', subfolder="{component.subfolder}"' if component.subfolder else ""
+            )
+            alternatives.append(
+                f'{name} = meristax.from_pretrained("{repo_id}"{subfolder})'
+            )
+    else:
+        for component in components:
+            name = component.subfolder or "model"
+            subfolder = (
+                f', subfolder="{component.subfolder}"' if component.subfolder else ""
+            )
+            load = f'{name} = meristax.from_pretrained("{repo_id}"{subfolder})'
+            module = _factory_module(component)
+            if module is None:
+                loads.append(load)
+            else:
+                imports.append(f"from {module} import {component.variant}")
+                loads.append(f"{name} = {component.variant}(pretrained=True)")
+                alternatives.append(load)
     lines = [*imports, ""]
     if alternatives:
         lines += [

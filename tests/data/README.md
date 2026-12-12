@@ -16,14 +16,14 @@ The EUPE fixture retains the original generator's deterministic RNG offset: a 25
 Create the locked maintainer environment from the repository root:
 
 ```bash
-uv sync --locked --group dev --group reference --extra audio
+uv sync --locked --group dev --group reference --extra multimodal
 ```
 
-The reference group covers the tracked generators' published dependencies. The `audio` extra supplies the exact
-TorchAudio filter-bank backend used by the pinned AST preprocessing references. Generating the T0-alpha reference
-additionally requires accepting the model's Hugging Face access terms and authenticating with `hf auth login` or
-`HF_TOKEN`. TIPS and EUPE still require their separately cloned upstream source trees; local paths must never be written
-into the provenance file.
+The reference group covers the tracked generators' published dependencies (`transformers>=5.18.0`, `torch`, `timm`,
+`tabpfn`, `tfc-t0`), while AST waveform preprocessing runs in pure NumPy (with multi-rate resampling verified against
+`ast_resampling_reference.npz`). Generating the T0-alpha reference additionally requires accepting the model's Hugging
+Face access terms and authenticating with `hf auth login` or `HF_TOKEN`. TIPS and EUPE still require their separately
+cloned upstream source trees; local paths must never be written into the provenance file.
 
 ## Generate and review
 

@@ -269,8 +269,9 @@ Defined in `meristax.finetune.recipes`.
 
 > Prepare a partial-unfreeze plan from `PartialUnfreezeConfig`.
 >
-> The plan trains the last `fraction` of the blocks and, as :func:`partial_ft_last_k_blocks` does, only the
-> normalization leaves after the last block when `train_norm`; norms of frozen blocks stay frozen.
+> The plan trains the last `fraction` of the blocks (per tower scope on multi-tower models) and, as
+> :func:`partial_ft_last_k_blocks` does, only the normalization leaves after the last block when `train_norm`; norms of
+> frozen blocks stay frozen.
 
 <!-- meristax.finetune:PartialUnfreezeConfig -->
 

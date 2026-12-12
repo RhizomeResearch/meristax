@@ -65,8 +65,8 @@ def make_labeled_param_info_tree(
         if trainable_paths is None
         else trainable_paths
     )
-    all_depths = _sorted_depths(infos.values())
-    selected_depths = _sorted_depths(
+    all_depths = _sorted_depths_by_scope(infos.values())
+    selected_depths = _sorted_depths_by_scope(
         info for path, info in infos.items() if path in selected_paths
     )
     filtered = eqx.filter(model, eqx.is_inexact_array)
@@ -172,6 +172,8 @@ def _label_base(info: ParamInfo, config: LLRDConfig) -> str:
         # An optimizer group has one learning rate, so scoped labels include
         # the location whenever the configuration gives locations different rates.
         if _uniform_learning_rates(config):
+            if info.depth_scope is not None:
+                return f"{scoped}_{info.depth_scope}"
             return scoped
         return f"{scoped}_{_location_label(info, config)}"
     location = _location_label(info, config)
@@ -234,32 +236,40 @@ def _peft_label(info: ParamInfo) -> str | None:
 
 def _location_label(info: ParamInfo, config: LLRDConfig) -> str:
     if "head" in info.tags:
-        return config.head_label
-    if info.depth is not None:
-        return config.block_label_format.format(depth=info.depth)
-    if any(tag.startswith("embedding.") for tag in info.tags):
-        return config.embedding_label
-    if "norm" in info.tags:
-        return "norm"
-    if "bias" in info.tags:
-        return "bias"
-    return "param"
+        base = config.head_label
+    elif info.depth is not None:
+        base = config.block_label_format.format(depth=info.depth)
+    elif any(tag.startswith("embedding.") for tag in info.tags):
+        base = config.embedding_label
+    elif "multimodal.projector" in info.tags:
+        base = "projector"
+    elif "norm" in info.tags:
+        base = "norm"
+    elif "bias" in info.tags:
+        base = "bias"
+    else:
+        base = "param"
+    if info.depth_scope is not None:
+        return f"{info.depth_scope}_{base}"
+    return base
 
 
 def _lr_multiplier(
     info: ParamInfo,
     config: LLRDConfig,
-    all_depths: tuple[int, ...],
-    selected_depths: tuple[int, ...],
+    all_depths: dict[str | None, tuple[int, ...]],
+    selected_depths: dict[str | None, tuple[int, ...]],
 ) -> float:
     if "head" in info.tags:
         return float(config.head_lr_multiplier)
 
+    scope_all = all_depths.get(info.depth_scope, ())
+    scope_selected = selected_depths.get(info.depth_scope, ())
     max_depth = None
-    if config.rebase_selected_depth and selected_depths:
-        max_depth = max(selected_depths)
-    elif all_depths:
-        max_depth = max(all_depths)
+    if config.rebase_selected_depth and scope_selected:
+        max_depth = max(scope_selected)
+    elif scope_all:
+        max_depth = max(scope_all)
 
     if info.depth is not None and max_depth is not None:
         return float(
@@ -277,8 +287,14 @@ def _lr_multiplier(
     return 1.0
 
 
-def _sorted_depths(infos: Iterable[ParamInfo]) -> tuple[int, ...]:
-    return tuple(sorted({info.depth for info in infos if info.depth is not None}))
+def _sorted_depths_by_scope(
+    infos: Iterable[ParamInfo],
+) -> dict[str | None, tuple[int, ...]]:
+    by_scope: dict[str | None, set[int]] = {}
+    for info in infos:
+        if info.depth is not None:
+            by_scope.setdefault(info.depth_scope, set()).add(info.depth)
+    return {scope: tuple(sorted(depths)) for scope, depths in by_scope.items()}
 
 
 def _llrd_depth(

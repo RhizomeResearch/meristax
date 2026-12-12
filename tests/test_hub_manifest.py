@@ -523,8 +523,7 @@ def test_model_card_states_license_source_usage_and_validation(staging, name):
         assert (
             f'{target} = meristax.from_pretrained("{ORG}/{name}"{argument})' in snippet
         )
-        has_factory = not (variant.startswith("tips_") and variant.endswith("_text"))
-        assert (f"{target} = {variant}(pretrained=True)" in snippet) == has_factory
+        assert f"{target} = {variant}(pretrained=True)" in snippet
     if family.usage:
         assert snippet.endswith(family.usage.strip())
     if family.license_note:
@@ -944,3 +943,63 @@ def test_rate_limits_give_up_after_the_last_attempt(monkeypatch):
     assert slept == [
         2**attempt for attempt in range(1, hub_publish.RATE_LIMIT_ATTEMPTS)
     ]
+
+
+def test_composite_factory_and_three_component_model_card_rendering(tmp_path):
+    family = next(iter(CATALOG.repositories.values())).family
+    repo = hub_publish.Repository(
+        name="embeddinggemma-2",
+        family=family,
+        components={
+            "text": "embeddinggemma2_text",
+            "vision": "embeddinggemma2_vision_tower",
+            "audio": "embeddinggemma2_audio_tower",
+        },
+        base_model="google/embeddinggemma-2",
+        pipeline_tag="feature-extraction",
+        composite_factory="meristax.multimodal.models:embeddinggemma2",
+    )
+
+    def _stub_component(subfolder: str, variant: str) -> hub_publish.Component:
+        info = SimpleNamespace(
+            architecture=variant,
+            modality="multimodal",
+            total_weight_bytes=1024,
+            tensor_count=10,
+            dtypes=("bfloat16",),
+            input_spec={},
+            provenance={},
+        )
+        return hub_publish.Component(
+            subfolder=subfolder,
+            variant=variant,
+            checkpoint=info,
+            files=(),
+        )
+
+    components = [
+        _stub_component("text", "embeddinggemma2_text"),
+        _stub_component("vision", "embeddinggemma2_vision_tower"),
+        _stub_component("audio", "embeddinggemma2_audio_tower"),
+    ]
+    card = hub_publish.render_model_card(repo, components, f"{ORG}/embeddinggemma-2")
+    assert (
+        "`embeddinggemma2_text` in `text/`, `embeddinggemma2_vision_tower` in `vision/`, "
+        "and `embeddinggemma2_audio_tower` in `audio/`"
+    ) in card
+    snippet = card.split("```python\n", 1)[1].split("\n```", 1)[0]
+    _snippet_imports_resolve(snippet)
+    assert "from meristax.multimodal.models import embeddinggemma2" in snippet
+    assert "model = embeddinggemma2(pretrained=True)" in snippet
+    assert (
+        'text = meristax.from_pretrained("RhizomeResearch/embeddinggemma-2", subfolder="text")'
+        in snippet
+    )
+    assert (
+        'vision = meristax.from_pretrained("RhizomeResearch/embeddinggemma-2", subfolder="vision")'
+        in snippet
+    )
+    assert (
+        'audio = meristax.from_pretrained("RhizomeResearch/embeddinggemma-2", subfolder="audio")'
+        in snippet
+    )

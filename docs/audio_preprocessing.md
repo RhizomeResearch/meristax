@@ -1,8 +1,8 @@
 # Checkpoint-faithful AST waveform preprocessing
 
 Meristax exposes raw-waveform preprocessing only for the two AST checkpoints whose upstream contracts and end-to-end
-outputs are pinned in this repository. Install it with `pip install "meristax[audio]"`. The base package and precomputed
-spectrogram path do not import Torch or TorchAudio.
+outputs are pinned in this repository. Preprocessing runs in pure NumPy (zero Torch, TorchAudio, or JAX dependency) and
+ships with the base package.
 
 ## Authoritative contracts
 
@@ -20,43 +20,36 @@ Complete frames are retained from the start; excess frames are discarded at the 
 end before applying `(fbank - mean) / (2 * std)`. `AudioPreprocessingSpec` records these settings, the resampler
 settings, and checkpoint provenance as an immutable value.
 
-Upstream requires callers to provide 16 kHz samples. Meristax's explicitly recorded resampling policy uses TorchAudio's
-deterministic `sinc_interp_hann`, low-pass width 6, and rolloff 0.99. Channel-first arrays and PCM WAV channels are
-averaged to mono. Array amplitudes outside `[-1, 1]`, empty arrays, non-finite samples, and ambiguous dimensions are
-rejected.
+Upstream requires callers to provide 16 kHz samples. Meristax's explicitly recorded resampling policy implements
+deterministic polyphase `sinc_interp_hann` in pure NumPy (low-pass width 6, rolloff 0.99), verified against
+`torchaudio.functional.resample` (`tests/data/ast_resampling_reference.npz`, `atol = 1e-4`). Channel-first arrays and
+PCM WAV channels are averaged to mono. Array amplitudes outside `[-1, 1]`, empty arrays, non-finite samples, and
+ambiguous dimensions are rejected.
 
 ## Dependency decision
 
-Measured installed sizes below are from the locked Linux Python 3.12 reference environment and are directional rather
-than wheel-size promises.
+Pure-NumPy Hann-sinc resampling and Kaldi log-power fbank (per-frame DC removal, left-replicated pre-emphasis,
+non-periodic Hanning window, 512-point FFT, 128 Kaldi mel bins from 20 Hz to Nyquist) eliminate the ~1.2 GiB
+`torch`/`torchaudio` runtime extra across Python 3.12–3.14 while keeping both intermediate spectrogram parity and
+end-to-end AST model parity within `5e-4` of the pinned upstream references. `transformers` remains solely in the
+maintainer-only `reference` dependency group for fixture regeneration.
 
-| Candidate                                     | Parity and determinism                                                                                                                  | Packaging/JAX boundary                                                                                                                                                                       | Decision                                       |
-| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| TorchAudio 2.11 Kaldi filter bank + resampler | Exact intermediate parity (`max_abs=0`) with dither disabled; same maintained backend selected by the pinned upstream extractor         | BSD; native wheels; about 9.7 MiB plus its required Torch stack (about 1.2 GiB in the CUDA-enabled reference environment); Python 3.12–3.14 resolves in the project lock; CPU/NumPy boundary | Selected as the `audio` extra                  |
-| Transformers extractor                        | Exact, but its public extractor is checkpoint-loading machinery, still uses Torch, and does not resample mismatched rates               | About 54 MiB plus transitive dependencies; unnecessary runtime model-hub surface                                                                                                             | Kept in the maintainer-only reference workflow |
-| librosa/SoundFile/soxr composition            | Maintained and convenient for general audio, but STFT, mel, and padding conventions do not directly implement the pinned Kaldi contract | Additional native codec/resampler libraries; would require an independent compatibility layer                                                                                                | Rejected for this narrow path                  |
-| Local NumPy/JAX DSP implementation            | Could remove Torch after a substantial reimplementation and cross-platform tolerance study                                              | Small runtime footprint but a new DSP maintenance surface                                                                                                                                    | Rejected by the spike's scope limit            |
-
-WAV decoding uses Python's standard library and deliberately supports only local, uncompressed 16-bit PCM. General
-codecs, remote media, streaming, training augmentation, and automatic checkpoint discovery remain out of scope.
+WAV decoding uses Python's standard library (`decode_pcm16_wav`, `mono_float32`, `resample_sinc_interp_hann`, reused by
+`meristax.multimodal.preprocessing`) and deliberately supports only local, uncompressed 16-bit PCM. General codecs,
+remote media, streaming, training augmentation, and automatic checkpoint discovery remain out of scope.
 
 ## Parity evidence and resource check
 
 `models/audio_preprocessing.py` generates a license-neutral one-second mixture of 440 Hz and 997 Hz sine waves. It
-records upstream filter-bank arrays, AST class/distillation features, and logits for both pinned revisions. The fixture
-hashes and schemas live in `tests/data/reference_provenance.json`.
-
-With TorchAudio 2.11.0 and Transformers 5.13.1, Meristax's intermediate arrays were byte-identical to upstream.
-Converted-model mean absolute errors were at most `4.1e-6`, under the existing `5e-4` checkpoint tolerance. On the
-reference Linux CPU environment, one-second AudioSet preprocessing averaged 2.3 ms after warm-up across ten runs. Peak
-process RSS was 534 MiB including Python, NumPy, Torch, and TorchAudio initialization; this is a pathology check, not a
-performance guarantee.
+records upstream filter-bank arrays, AST class/distillation features, and logits for both pinned revisions, plus
+multi-rate resampling references (`--resampling-reference`). The fixture hashes and schemas live in
+`tests/data/reference_provenance.json`.
 
 Regenerate into a temporary directory for review:
 
 ```bash
-uv sync --locked --group dev --group reference --extra audio
-uv run --group reference --extra audio python models/audio_preprocessing.py \
+uv sync --locked --group dev --group reference
+uv run --group reference python models/audio_preprocessing.py \
   --output-dir /tmp/meristax-audio-references
 uv run python models/validate_references.py
 ```

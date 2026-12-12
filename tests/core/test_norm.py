@@ -17,6 +17,7 @@ from meristax.core.layers.norm import (
     RMSNormGated,
     get_norm,
     layer_norm,
+    rms_norm,
 )
 
 KEY = jr.PRNGKey(0)
@@ -271,6 +272,26 @@ class TestLayerNormFunction:
         norm = eqx.nn.LayerNorm(DIM)
         x = jr.normal(KEY, (4, DIM)).astype(jnp.bfloat16)
         out = layer_norm(norm, x)
+        assert out.dtype == jnp.bfloat16
+        expected = jax.vmap(norm)(x.astype(jnp.float32)).astype(jnp.bfloat16)
+        assert jnp.array_equal(out, expected)
+
+
+class TestRmsNormFunction:
+    @pytest.mark.parametrize("shape", [(), (3,), (3, 5)])
+    @pytest.mark.parametrize("use_weight", (True, False))
+    def test_applies_over_the_last_axis_of_any_rank(self, shape, use_weight):
+        norm = eqx.nn.RMSNorm(DIM, use_weight=use_weight, use_bias=False)
+        x = jr.normal(KEY, (*shape, DIM))
+        out = rms_norm(norm, x)
+        assert out.shape == x.shape
+        index = (0,) * len(shape)
+        assert jnp.array_equal(out[index], norm(x[index]))
+
+    def test_computes_in_float32_and_returns_the_input_dtype(self):
+        norm = eqx.nn.RMSNorm(DIM, use_weight=True, use_bias=False)
+        x = jr.normal(KEY, (4, DIM)).astype(jnp.bfloat16)
+        out = rms_norm(norm, x)
         assert out.dtype == jnp.bfloat16
         expected = jax.vmap(norm)(x.astype(jnp.float32)).astype(jnp.bfloat16)
         assert jnp.array_equal(out, expected)

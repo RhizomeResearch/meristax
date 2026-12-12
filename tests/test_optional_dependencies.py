@@ -4,7 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from meristax.conversion.utils import convert_params_from_torch
-from meristax.language.tokenizers import _require_clip, _require_tensorflow_text
+from meristax.language.tokenizers import _require_tokenizers
+from meristax.multimodal.preprocessing import preprocess_image
 from meristax.utils import PCAVisualizer, plot_image_and_feature_map
 from meristax.vision.io import load_image
 
@@ -70,31 +71,19 @@ def test_conversion_missing_torch_names_torch_extra(monkeypatch):
     _assert_recovery_message(exc_info, cause, "torch")
 
 
-@pytest.mark.parametrize("missing_package", ["tensorflow", "tensorflow_text"])
-def test_tokenizer_missing_dependency_names_language_extra(
-    monkeypatch, missing_package
-):
-    substitutes = (
-        {"tensorflow": SimpleNamespace()}
-        if missing_package == "tensorflow_text"
-        else None
-    )
-    cause = _make_import_fail(monkeypatch, missing_package, substitutes=substitutes)
+def test_tokenizer_missing_dependency_names_tokenizers_extra(monkeypatch):
+    cause = _make_import_fail(monkeypatch, "tokenizers")
 
     with pytest.raises(ImportError) as exc_info:
-        _require_tensorflow_text()
+        _require_tokenizers()
 
-    _assert_recovery_message(exc_info, cause, "language")
+    _assert_recovery_message(exc_info, cause, "tokenizers")
 
 
-@pytest.mark.parametrize("missing_package", ["ftfy", "regex"])
-def test_clip_tokenizer_missing_dependency_names_clip_extra(
-    monkeypatch, missing_package
-):
-    substitutes = {"ftfy": SimpleNamespace()} if missing_package == "regex" else None
-    cause = _make_import_fail(monkeypatch, missing_package, substitutes=substitutes)
+def test_multimodal_preprocess_image_missing_pillow_names_multimodal_extra(monkeypatch):
+    cause = _make_import_fail(monkeypatch, "PIL")
 
     with pytest.raises(ImportError) as exc_info:
-        _require_clip()
+        preprocess_image(object())
 
-    _assert_recovery_message(exc_info, cause, "clip")
+    _assert_recovery_message(exc_info, cause, "multimodal")

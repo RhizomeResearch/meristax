@@ -1,8 +1,8 @@
 # Meristax Documentation
 
-Meristax implements recent vision, language, audio, tabular, and time-series architectures in JAX and Equinox, ships
-converted pretrained weights for many of them, and provides model-side fine-tuning tools that work on any Equinox model.
-This page maps the guides by task. Every Python example in these guides runs as part of the test suite.
+Meristax implements recent vision, language, audio, multimodal, tabular, and time-series architectures in JAX and
+Equinox, ships converted pretrained weights for many of them, and provides model-side fine-tuning tools that work on any
+Equinox model. This page maps the guides by task. Every Python example in these guides runs as part of the test suite.
 
 ## Start Here
 
@@ -19,7 +19,8 @@ This page maps the guides by task. Every Python example in these guides runs as 
 | [Segmentation](segmentation.md) | EoMT and PMT mask transformers, semantic and panoptic post-processing                                                                 |
 | [SAM 3.1](sam3.md)              | Concept and box-exemplar segmentation, interactive prompts, video tracking                                                            |
 | [Language](language.md)         | Text encoders, the causal text transformer, SentencePiece and CLIP tokenizers, TIPS zero-shot classification                          |
-| [Audio](audio.md)               | Audio Spectrogram Transformer and checkpoint-pinned waveform preprocessing                                                            |
+| [Audio](audio.md)               | Audio Spectrogram Transformer and pure-NumPy checkpoint-pinned waveform preprocessing                                                 |
+| [Multimodal](multimodal.md)     | EmbeddingGemma 2 (text, NaFlex images/video, audio), selective modality loading, dataset examples, multi-tower fine-tuning            |
 | [Tabular](tabular.md)           | TabPFN-3 in-context classification and regression                                                                                     |
 | [Time series](timeseries.md)    | T0 quantile forecasting with `predict()` and the raw patch-transformer contract (experimental)                                        |
 

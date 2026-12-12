@@ -13,13 +13,14 @@ pip uninstall equimo
 pip install meristax
 ```
 
-Optional extras keep the same names under the new distribution:
+Optional extras have been consolidated for 3.0.0: AST waveform preprocessing now runs in pure NumPy (retiring
+`[audio]`), and all tokenizers run on Rust `tokenizers` across Python 3.12–3.14 (retiring `[language]` TensorFlow and
+`[clip]` `ftfy`/`regex` in favor of `[tokenizers]` and `[multimodal]`):
 
 ```bash
 pip install "meristax[extras]"
-pip install "meristax[audio]"
-pip install "meristax[language]"
-pip install "meristax[clip]"
+pip install "meristax[tokenizers]"
+pip install "meristax[multimodal]"
 pip install "meristax[torch]"
 ```
 
@@ -114,6 +115,12 @@ Code still on the Equimo 1.x top-level entry points (removed in 2.0) maps as fol
 Beyond the rename, 3.0.0 includes the breaking API and behavioral changes accumulated since `2.8.1` (see
 [CHANGELOG.md](../CHANGELOG.md) for the complete list):
 
+- Retired the `[audio]` (`torch`/`torchaudio`), `[clip]` (`ftfy`/`regex`), and `[language]`
+  (`tensorflow`/`tensorflow-text`) extras in favor of pure-NumPy AST preprocessing, Rust `meristax[tokenizers]`, and
+  `meristax[multimodal]`. `SentencePieceTokenizer` loads Rust `tokenizers` JSON files (binary `.model` paths raise
+  `ValueError` directing callers to convert with `models/tips_text.py --convert-tokenizer`), `ClipBpeTokenizer` drops
+  `ftfy` mojibake repair (matching `transformers.CLIPTokenizerFast`), and the six TIPS text encoders now have named
+  factories (`tips_*_text`) in `meristax.language.models`.
 - Removed `VisionParcae` and its presets/registry entry.
 - Aligned `LowFormer` and its `b0`–`b3` presets with the official architecture (earlier `LowFormer` checkpoints do not
   load).

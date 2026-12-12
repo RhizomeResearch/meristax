@@ -137,6 +137,7 @@ class FeatureSpec:
     ]
     pooling: str | None
     mask_field: str | None = None
+    mask_polarity: Literal["padding", "valid"] = "padding"
     exclude_prompt_tokens: bool = True
     normalize: Literal["none", "l2", "standardize"] = "none"
     layer_aggregation: Mapping[str, Any] | None = None
@@ -181,10 +182,21 @@ class FeatureSpec:
             raise ValueError(f"Unsupported FeatureSpec.pooling {self.pooling!r}.")
         if self.normalize not in normalizations:
             raise ValueError(f"Unsupported FeatureSpec.normalize {self.normalize!r}.")
-        if self.mask_field is not None and not self.mask_field.isidentifier():
+        if self.mask_field is not None and not (
+            self.mask_field
+            and all(part.isidentifier() for part in self.mask_field.split("."))
+        ):
             raise ValueError(
-                "FeatureSpec.mask_field must name one endpoint argument directly."
+                "FeatureSpec.mask_field must name an endpoint argument or dotted "
+                "attribute path."
             )
+        if self.mask_polarity not in {"padding", "valid"}:
+            raise ValueError(
+                f"Unsupported FeatureSpec.mask_polarity {self.mask_polarity!r}; "
+                "expected 'padding' or 'valid'."
+            )
+        if self.mask_polarity == "valid" and self.mask_field is None:
+            raise ValueError("FeatureSpec.mask_polarity='valid' requires mask_field.")
         if not isinstance(self.return_metadata, bool):
             raise ValueError("FeatureSpec.return_metadata must be a boolean.")
         if self.endpoint_options is not None:
@@ -401,6 +413,7 @@ class ParamInfo:
     tags: frozenset[str] = frozenset()
     role: str = ""
     depth: int | None = None
+    depth_scope: str | None = None
     is_array: bool = False
     is_inexact_array: bool = False
     trainable: bool = False

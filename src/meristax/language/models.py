@@ -21,6 +21,12 @@ __all__ = [
     "TransformerEncoderStack",
     "global_avg_pooling",
     "sam31_text",
+    "tips_vitb14_hr_text",
+    "tips_vitg14_hr_text",
+    "tips_vitg14_lr_text",
+    "tips_vitl14_hr_text",
+    "tips_vits14_hr_text",
+    "tips_vitso400m14_hr_text",
 ]
 
 
@@ -407,5 +413,178 @@ def sam31_text(
         inference_mode=inference_mode,
         pretrained_label="SAM 3.1 text",
         allow_pretrained_overrides=False,
+        **kwargs,
+    )
+
+
+_TIPS_TEXT_BASE_CFG: dict = {
+    "vocab_size": 32000,
+    "scale_sqrt_depth": True,
+    "act_layer": "relu",
+}
+
+_TIPS_TEXT_REGISTRY: dict[str, tuple[dict, dict]] = {
+    "tips_vits14_hr_text": (
+        _TIPS_TEXT_BASE_CFG,
+        {
+            "dim": 384,
+            "num_heads": 6,
+            "depth": 12,
+            "mlp_ratio": 4.0,
+            "temperature": 0.005497702397406101,
+        },
+    ),
+    "tips_vitb14_hr_text": (
+        _TIPS_TEXT_BASE_CFG,
+        {
+            "dim": 768,
+            "num_heads": 12,
+            "depth": 12,
+            "mlp_ratio": 4.0,
+            "temperature": 0.00397537462413311,
+        },
+    ),
+    "tips_vitl14_hr_text": (
+        _TIPS_TEXT_BASE_CFG,
+        {
+            "dim": 1024,
+            "num_heads": 16,
+            "depth": 12,
+            "mlp_ratio": 4.0,
+            "temperature": 0.004205586854368448,
+        },
+    ),
+    "tips_vitso400m14_hr_text": (
+        _TIPS_TEXT_BASE_CFG,
+        {
+            "dim": 1152,
+            "num_heads": 16,
+            "depth": 27,
+            "mlp_ratio": 4304 / 1152,
+            "temperature": 0.002699660835787654,
+        },
+    ),
+    "tips_vitg14_hr_text": (
+        _TIPS_TEXT_BASE_CFG,
+        {
+            "dim": 1536,
+            "num_heads": 24,
+            "depth": 12,
+            "mlp_ratio": 4.0,
+            "temperature": 0.003517505945637822,
+        },
+    ),
+    "tips_vitg14_lr_text": (
+        _TIPS_TEXT_BASE_CFG,
+        {
+            "dim": 1536,
+            "num_heads": 24,
+            "depth": 12,
+            "mlp_ratio": 4.0,
+            "temperature": 0.003806645981967449,
+        },
+    ),
+}
+
+
+def _tips_text(
+    variant: str,
+    *,
+    pretrained: bool = False,
+    inference_mode: bool = True,
+    **kwargs,
+) -> TextTransformerEncoder:
+    return build_model_variant(
+        TextTransformerEncoder,
+        _TIPS_TEXT_REGISTRY,
+        variant,
+        pretrained=pretrained,
+        inference_mode=inference_mode,
+        pretrained_label="TIPS",
+        allow_pretrained_overrides=False,
+        **kwargs,
+    )
+
+
+def tips_vits14_hr_text(
+    pretrained: bool = False,
+    inference_mode: bool = True,
+    **kwargs,
+) -> TextTransformerEncoder:
+    """Build the TIPS ViT-S/14 high-resolution text encoder."""
+    return _tips_text(
+        "tips_vits14_hr_text",
+        pretrained=pretrained,
+        inference_mode=inference_mode,
+        **kwargs,
+    )
+
+
+def tips_vitb14_hr_text(
+    pretrained: bool = False,
+    inference_mode: bool = True,
+    **kwargs,
+) -> TextTransformerEncoder:
+    """Build the TIPS ViT-B/14 high-resolution text encoder."""
+    return _tips_text(
+        "tips_vitb14_hr_text",
+        pretrained=pretrained,
+        inference_mode=inference_mode,
+        **kwargs,
+    )
+
+
+def tips_vitl14_hr_text(
+    pretrained: bool = False,
+    inference_mode: bool = True,
+    **kwargs,
+) -> TextTransformerEncoder:
+    """Build the TIPS ViT-L/14 high-resolution text encoder."""
+    return _tips_text(
+        "tips_vitl14_hr_text",
+        pretrained=pretrained,
+        inference_mode=inference_mode,
+        **kwargs,
+    )
+
+
+def tips_vitso400m14_hr_text(
+    pretrained: bool = False,
+    inference_mode: bool = True,
+    **kwargs,
+) -> TextTransformerEncoder:
+    """Build the TIPS ViT-So400m/14 high-resolution text encoder."""
+    return _tips_text(
+        "tips_vitso400m14_hr_text",
+        pretrained=pretrained,
+        inference_mode=inference_mode,
+        **kwargs,
+    )
+
+
+def tips_vitg14_hr_text(
+    pretrained: bool = False,
+    inference_mode: bool = True,
+    **kwargs,
+) -> TextTransformerEncoder:
+    """Build the TIPS ViT-g/14 high-resolution text encoder."""
+    return _tips_text(
+        "tips_vitg14_hr_text",
+        pretrained=pretrained,
+        inference_mode=inference_mode,
+        **kwargs,
+    )
+
+
+def tips_vitg14_lr_text(
+    pretrained: bool = False,
+    inference_mode: bool = True,
+    **kwargs,
+) -> TextTransformerEncoder:
+    """Build the TIPS ViT-g/14 low-resolution text encoder."""
+    return _tips_text(
+        "tips_vitg14_lr_text",
+        pretrained=pretrained,
+        inference_mode=inference_mode,
         **kwargs,
     )

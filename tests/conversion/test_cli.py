@@ -14,7 +14,9 @@ HELP_SCRIPTS = (
     "convnext.py",
     "dinov2.py",
     "dinov3.py",
+    "embeddinggemma2.py",
     "eupe.py",
+    "export_embeddinggemma2_onnx.py",
     "prefetch_reference_checkpoints.py",
     "sam31.py",
     "siglip2.py",
@@ -730,3 +732,302 @@ def test_tabpfn_reference_fixtures_hold_the_generator_inputs(task_type, fixture)
         assert script.FIXTURE_CLASSES == 4
         assert np.unique(logits[:, 4:]).size == 1
         assert np.unique(logits[:, :4]).size == logits[:, :4].size
+
+
+def test_embeddinggemma2_verify_parity_and_onnx_export_helpers(tmp_path, monkeypatch):
+    import equinox as eqx
+    import jax
+    import jax.numpy as jnp
+    import jax.random as jr
+
+    from meristax.core.layers import with_attention_implementation
+    from meristax.multimodal.models.embeddinggemma2.model import EmbeddingGemma2
+    from meristax.multimodal.preprocessing import EmbeddingGemma2Input
+
+    eg2_script = load_script("embeddinggemma2.py")
+    onnx_script = load_script("export_embeddinggemma2_onnx.py")
+
+    tiny_model = EmbeddingGemma2(
+        text_config={
+            "vocab_size": 64,
+            "dim": 16,
+            "embedding_dim": 16,
+            "intermediate_size": 32,
+            "depth": 2,
+            "num_heads": 2,
+            "sliding_num_kv_heads": 1,
+            "sliding_head_dim": 8,
+            "full_num_kv_heads": 1,
+            "full_head_dim": 8,
+            "sliding_window": 4,
+            "ple_dim": 8,
+            "mrl_dims": (4, 8, 16),
+            "sliding_window_block_size": 4,
+            "full_attention_chunk_size": 4,
+        },
+        vision_config={
+            "dim": 16,
+            "out_dim": 16,
+            "depth": 1,
+            "intermediate_size": 32,
+            "num_heads": 2,
+            "head_dim": 8,
+            "patch_size": 2,
+            "pooling_kernel_size": 3,
+            "position_embedding_size": 16,
+            "attention_chunk_size": 630,
+        },
+        audio_config={
+            "num_mel_bins": 16,
+            "subsampling_conv_channels": (4, 4),
+            "dim": 16,
+            "output_proj_dims": 16,
+            "out_dim": 16,
+            "depth": 1,
+            "num_heads": 2,
+            "ffn_mult": 2,
+            "conv_kernel_size": 3,
+            "attention_chunk_size": 4,
+            "attention_context_left": 5,
+            "attention_context_right": 0,
+        },
+        image_token_id=60,
+        audio_token_id=61,
+        video_token_id=62,
+        key=jr.PRNGKey(0),
+    )
+
+    # Verify parse_args and jitted _verify_parity on a small model (mrl_dims matching 768-wide or text_document).
+    parsed = eg2_script.parse_args(["--references-only"])
+    assert parsed.references_only is True
+
+    text_only_bf16 = jax.tree.map(
+        lambda x: x.astype(jnp.bfloat16) if eqx.is_inexact_array(x) else x,
+        eqx.tree_at(
+            lambda m: (m.vision_tower, m.audio_tower),
+            tiny_model,
+            (None, None),
+        ),
+    )
+    full_bf16 = jax.tree.map(
+        lambda x: x.astype(jnp.bfloat16) if eqx.is_inexact_array(x) else x,
+        tiny_model,
+    )
+    doc_inp = EmbeddingGemma2Input(
+        input_ids=np.array([2, 4, 5, 6, 1], dtype=np.int32),
+        attention_mask=np.ones((5,), dtype=bool),
+    )
+    j_doc = eg2_script._to_jax_input(doc_inp)
+    f32_ref = np.asarray(tiny_model(j_doc, inference=True), dtype=np.float32)
+    bf16_ref = np.asarray(
+        full_bf16(j_doc, inference=True).astype(jnp.float32), dtype=np.float32
+    )
+    metrics = eg2_script._verify_parity(
+        tiny_model,
+        full_bf16,
+        text_only_bf16,
+        {"text_document": doc_inp},
+        {"text_document": f32_ref},
+        {"text_document": bf16_ref},
+    )
+    assert metrics["bfloat16"]["text_document"]["cosine"] >= 0.9999
+
+    # Verify ONNX exporter guards and real multimodal placeholder splicing with ORT CPU parity.
+    for bad_batch in (True, False, 0, -2, "static", "1", 1.5):
+        with pytest.raises(ValueError, match="batch_size"):
+            onnx_script.export_embeddinggemma2_onnx(
+                tiny_model,
+                output_dir=tmp_path / "bad",
+                modalities=("text",),
+                batch_size=bad_batch,
+            )
+    with pytest.raises(ValueError, match="text_len"):
+        onnx_script.export_embeddinggemma2_onnx(
+            tiny_model,
+            output_dir=tmp_path / "bad",
+            modalities=("text",),
+            text_len=0,
+        )
+    with pytest.raises(ValueError, match="audio_frames"):
+        onnx_script.export_embeddinggemma2_onnx(
+            tiny_model,
+            output_dir=tmp_path / "bad",
+            modalities=("text", "audio"),
+            audio_frames=0,
+        )
+    with pytest.raises(ValueError, match="implementation='xla'"):
+        onnx_script.validate_exportable_model(
+            with_attention_implementation(tiny_model, "cudnn")
+        )
+    with pytest.raises(ValueError, match="float32"):
+        onnx_script.validate_exportable_model(full_bf16)
+    with pytest.raises(ValueError, match="float32"):
+        onnx_script.export_embeddinggemma2_onnx(
+            full_bf16,
+            output_dir=tmp_path / "bad_bf16",
+            modalities=("text",),
+        )
+    with pytest.raises(SystemExit):
+        onnx_script.parse_args(["--output-dir", str(tmp_path), "--text-len", "0"])
+    with pytest.raises(SystemExit):
+        onnx_script.parse_args(["--output-dir", str(tmp_path), "--audio-frames", "-4"])
+
+    # Verify _load_model_for_export reassembles Hub-subfolder, staged-conversion,
+    # and custom remote-repo layouts cleanly, rejecting mismatched component types.
+    from meristax.serialization import save_model
+
+    text_only_f32 = eqx.tree_at(
+        lambda m: (m.vision_tower, m.audio_tower),
+        tiny_model,
+        (None, None),
+    )
+    comp_root = tmp_path / "components"
+    save_model(comp_root / "text", text_only_f32, text_only_f32.model_config)
+    save_model(
+        comp_root / "vision",
+        tiny_model.vision_tower,
+        tiny_model.vision_tower.model_config,
+    )
+    save_model(
+        comp_root / "audio",
+        tiny_model.audio_tower,
+        tiny_model.audio_tower.model_config,
+    )
+    reassembled = onnx_script._load_model_for_export(
+        str(comp_root), revision=None, modalities=("text", "vision", "audio")
+    )
+    assert reassembled.modalities == ("text", "vision", "audio")
+
+    staged_root = tmp_path / "staged"
+    save_model(
+        staged_root / "embeddinggemma2_text", text_only_f32, text_only_f32.model_config
+    )
+    save_model(
+        staged_root / "embeddinggemma2_vision_tower",
+        tiny_model.vision_tower,
+        tiny_model.vision_tower.model_config,
+    )
+    save_model(
+        staged_root / "embeddinggemma2_audio_tower",
+        tiny_model.audio_tower,
+        tiny_model.audio_tower.model_config,
+    )
+    staged_loaded = onnx_script._load_model_for_export(
+        str(staged_root), revision=None, modalities=("text", "vision", "audio")
+    )
+    assert staged_loaded.modalities == ("text", "vision", "audio")
+
+    remote_calls: list[tuple[str, str | None, str | None]] = []
+    remote_map = {
+        "text": text_only_f32,
+        "vision": tiny_model.vision_tower,
+        "audio": tiny_model.audio_tower,
+    }
+
+    def fake_from_pretrained(source, *, subfolder=None, revision=None, **kwargs):
+        assert kwargs == {"dtype": jnp.float32, "inference_mode": True}
+        remote_calls.append((source, subfolder, revision))
+        return remote_map[subfolder]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(onnx_script, "from_pretrained", fake_from_pretrained)
+        remote_loaded = onnx_script._load_model_for_export(
+            "example-org/custom-embeddinggemma2",
+            revision="abc123",
+            modalities=("text", "vision", "audio"),
+        )
+    assert remote_loaded.modalities == ("text", "vision", "audio")
+    assert remote_calls == [
+        ("example-org/custom-embeddinggemma2", "text", "abc123"),
+        ("example-org/custom-embeddinggemma2", "vision", "abc123"),
+        ("example-org/custom-embeddinggemma2", "audio", "abc123"),
+    ]
+
+    with pytest.raises(TypeError, match="EmbeddingGemma2VisionTower"):
+        onnx_script._assemble_component_model(
+            lambda mod: text_only_f32, modalities=("text", "vision")
+        )
+
+    captured_samples: dict[str, tuple[np.ndarray, ...]] = {}
+    orig_export_graph = onnx_script._export_graph
+
+    def recording_export_graph(*args, **kwargs):
+        captured_samples[kwargs["model_name"]] = kwargs["sample_inputs"]
+        return orig_export_graph(*args, **kwargs)
+
+    monkeypatch.setattr(onnx_script, "_export_graph", recording_export_graph)
+    written = onnx_script.export_embeddinggemma2_onnx(
+        reassembled,
+        output_dir=tmp_path / "onnx_full",
+        modalities=("text", "vision", "audio"),
+        batch_size=1,
+        text_len=16,
+        vision_budget=70,
+        audio_frames=16,
+        verify_ort=True,
+    )
+    assert [p.name for p in written] == [
+        "vision_encoder.onnx",
+        "audio_encoder.onnx",
+        "text_fusion.onnx",
+    ]
+    _, vision_pos = captured_samples["embeddinggemma2_vision_encoder"]
+    assert int(vision_pos.max()) < reassembled.vision_tower.position_embedding_size
+    assert np.any(vision_pos == -1)
+
+    # Small vocab with low media token IDs (including 0, 1, 2) never samples placeholder IDs as plain text.
+    for placeholder_ids in ((6, 7, 8), (0, 1, 2)):
+        img_id, aud_id, vid_id = placeholder_ids
+        small_vocab_text = EmbeddingGemma2(
+            text_config={
+                "vocab_size": 16,
+                "dim": 16,
+                "embedding_dim": 16,
+                "intermediate_size": 32,
+                "depth": 1,
+                "num_heads": 2,
+                "sliding_num_kv_heads": 1,
+                "sliding_head_dim": 8,
+                "full_num_kv_heads": 1,
+                "full_head_dim": 8,
+                "sliding_window": 4,
+                "ple_dim": 8,
+                "mrl_dims": (16,),
+                "sliding_window_block_size": 4,
+                "full_attention_chunk_size": 4,
+            },
+            image_token_id=img_id,
+            audio_token_id=aud_id,
+            video_token_id=vid_id,
+            key=jr.PRNGKey(1),
+        )
+        onnx_script.export_embeddinggemma2_onnx(
+            small_vocab_text,
+            output_dir=tmp_path / f"onnx_text_small_{img_id}",
+            modalities=("text",),
+            batch_size=1,
+            text_len=16,
+            verify_ort=False,
+        )
+        text_ids, _ = captured_samples["embeddinggemma2_text_model"]
+        assert not np.isin(text_ids, list(placeholder_ids)).any()
+
+    # Guard against position_embedding_size < pooling_kernel_size.
+    too_small_pos = EmbeddingGemma2(
+        text_config=tiny_model.text_model.model_config,
+        vision_config={
+            **tiny_model.vision_tower.model_config,
+            "position_embedding_size": 2,
+        },
+        audio_config=None,
+        key=jr.PRNGKey(2),
+    )
+    with pytest.raises(ValueError, match="position_embedding_size"):
+        onnx_script.export_embeddinggemma2_onnx(
+            too_small_pos,
+            output_dir=tmp_path / "bad_pos",
+            modalities=("text", "vision"),
+            batch_size=1,
+            text_len=8,
+            vision_budget=70,
+        )

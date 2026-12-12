@@ -8,7 +8,8 @@ is versioned; it does not imply that every research model is suitable for produc
 The following are covered by the v3 compatibility contract:
 
 - documented, non-underscore exports from `meristax.core`, `meristax.vision`, `meristax.language`, `meristax.audio`,
-  `meristax.tabular`, `meristax.finetune`, `meristax.serialization`, and `meristax.conversion`;
+  `meristax.multimodal`, `meristax.tabular`, `meristax.finetune`, `meristax.quantize`, `meristax.serialization`, and
+  `meristax.conversion`;
 - public constructor and call signatures, including keyword names;
 - documented tensor shapes, axis conventions, output dtypes, explicit PRNG-key behavior, and Equinox PyTree structure;
 - model-checkpoint format `meristax.checkpoint` version 1 (`config.json` beside named `safetensors` files), fine-tuning

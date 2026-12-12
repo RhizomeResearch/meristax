@@ -96,7 +96,15 @@ def to_numpy(value: Any) -> np.ndarray:
     """*value*, a JAX array or a Torch tensor, as a NumPy array."""
 
     if hasattr(value, "detach"):
-        value = value.detach().cpu().numpy()
+        tensor = value.detach().cpu()
+        if str(tensor.dtype) == "torch.bfloat16":
+            import ml_dtypes
+            import torch
+
+            return (
+                tensor.contiguous().view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
+            )
+        return tensor.numpy()
     return np.asarray(value)
 
 
@@ -401,6 +409,7 @@ def save_converted(
     probe: Callable[[eqx.Module], Any],
     outputs: Any,
     companion_files: Mapping[str, Path] | None = None,
+    input_spec: dict[str, Any] | None = None,
 ) -> Path:
     """Write *model* as the checkpoint directory ``output_dir / variant``.
 
@@ -457,19 +466,23 @@ def save_converted(
         shutil.rmtree(staging)
     output_dir.mkdir(parents=True, exist_ok=True)
     try:
-        # Model cards show the input contract of variants the catalog describes.
-        inputs = next(
-            (entry.inputs for entry in list_models() if entry.variant == variant), ()
-        )
+        resolved_input_spec = input_spec
+        if resolved_input_spec is None:
+            # Model cards show the input contract of variants the catalog describes.
+            inputs = next(
+                (entry.inputs for entry in list_models() if entry.variant == variant),
+                (),
+            )
+            resolved_input_spec = (
+                {"inputs": [item.to_dict() for item in inputs]} if inputs else None
+            )
         save_model(
             staging,
             model,
             model_config,
             variant=variant,
             provenance=provenance,
-            input_spec={"inputs": [item.to_dict() for item in inputs]}
-            if inputs
-            else None,
+            input_spec=resolved_input_spec,
         )
         for leaf in jax.tree.leaves(model):
             if isinstance(leaf, jax.Array):

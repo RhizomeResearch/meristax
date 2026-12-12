@@ -1,9 +1,9 @@
 # Meristax: Modern Multimodal Models in JAX/Equinox
 
 Meristax (formerly Equimo) is a research library of recent model architectures implemented in pure JAX and Equinox, with
-converted pretrained weights for vision, language, audio, tabular, and time-series models, and model-side fine-tuning
-tools that work on any Equinox model. The name comes from *meristem*, a plant's reservoir of undifferentiated stem
-cells.
+converted pretrained weights for vision, language, audio, multimodal, tabular, and time-series models, and model-side
+fine-tuning tools that work on any Equinox model. The name comes from *meristem*, a plant's reservoir of
+undifferentiated stem cells.
 
 Implementations follow the papers and the released checkpoints, and many are verified against upstream reference
 outputs. They are not guaranteed to be exact replicas; validate them for your use case before relying on them in
@@ -47,6 +47,7 @@ to its rights holders and is not covered by Meristax's licenses.*
 | Segmentation | EoMT, PMT, SAM 3.1                                                                                                                                                                         | SAM 3.1                                                | [Segmentation](docs/segmentation.md), [SAM 3.1](docs/sam3.md) |
 | Language     | Text transformer encoders, causal text transformer, SentencePiece and CLIP BPE tokenizers                                                                                                  | TIPS text towers, SAM 3.1 text encoder                 | [Language](docs/language.md)                                  |
 | Audio        | Audio Spectrogram Transformer (AST)                                                                                                                                                        | AudioSet, Speech Commands V2                           | [Audio](docs/audio.md)                                        |
+| Multimodal   | EmbeddingGemma 2 (text, image, audio, video)                                                                                                                                               | Selective text / vision / audio towers                 | [Multimodal](docs/multimodal.md)                              |
 | Tabular      | TabPFN-3 classifier and regressor                                                                                                                                                          | 8 TabPFN-3 checkpoints                                 | [Tabular](docs/tabular.md)                                    |
 | Time series  | T0 quantile forecaster (experimental)                                                                                                                                                      | T0-alpha                                               | [time-series guide](docs/timeseries.md)                       |
 
@@ -61,16 +62,15 @@ pip install meristax
 
 Meristax supports Python 3.12 to 3.14. Optional extras add features that need heavier dependencies:
 
-| Extra      | Installs                         | Enables                                              |
-| ---------- | -------------------------------- | ---------------------------------------------------- |
-| `extras`   | Pillow, scikit-learn, matplotlib | Image loading and feature-map visualization          |
-| `audio`    | torch, torchaudio                | AST waveform preprocessing                           |
-| `language` | tensorflow, tensorflow-text      | `SentencePieceTokenizer` (Python 3.12 and 3.13 only) |
-| `clip`     | ftfy, regex                      | `ClipBpeTokenizer` for the SAM 3.1 text encoder      |
-| `torch`    | torch, timm                      | Converting PyTorch checkpoints                       |
+| Extra        | Installs                         | Enables                                                                      |
+| ------------ | -------------------------------- | ---------------------------------------------------------------------------- |
+| `extras`     | Pillow, scikit-learn, matplotlib | Image loading and feature-map visualization                                  |
+| `tokenizers` | `tokenizers` (Rust)              | `ClipBpeTokenizer`, `SentencePieceTokenizer`, and `EmbeddingGemma2Tokenizer` |
+| `multimodal` | `meristax[tokenizers]`, Pillow   | EmbeddingGemma 2 image/video preprocessing alongside text and audio          |
+| `torch`      | torch, timm                      | Converting PyTorch checkpoints                                               |
 
 ```bash
-pip install "meristax[extras,audio]"
+pip install "meristax[multimodal]"
 ```
 
 To install from source:
@@ -142,13 +142,13 @@ text_encoder = meristax.from_pretrained("RhizomeResearch/tips-vits14-hr", subfol
 
 ## Documentation
 
-| Topic          | Guides                                                                                                                                                                                                             |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Start here     | [Documentation index](docs/index.md), [Getting started](docs/getting-started.md), [Pretrained models](docs/pretrained.md)                                                                                          |
-| Modalities     | [Vision](docs/vision.md), [Segmentation](docs/segmentation.md), [SAM 3.1](docs/sam3.md), [Language](docs/language.md), [Audio](docs/audio.md), [Tabular](docs/tabular.md), [time-series guide](docs/timeseries.md) |
-| Fine-tuning    | [Overview](docs/finetuning/index.md), [Tutorial](docs/finetuning/tutorial.md), [PEFT methods](docs/finetuning/peft_methods.md), [Optax](docs/finetuning/with_optax.md), [Auxinax](docs/finetuning/with_auxinax.md) |
-| Infrastructure | [Checkpoints](docs/checkpoints.md), [Quantization](docs/quantization.md), [Customization and registries](docs/customization.md), [Mixed precision](docs/precision.md), [ONNX export](docs/export.md)               |
-| Upgrading      | [v3 migration guide](docs/migration-v3.md) (Equimo 2.x to Meristax 3.0), [v2 migration guide](docs/migration-v2.md), [stability policy](docs/stability.md), [changelog](CHANGELOG.md)                              |
+| Topic          | Guides                                                                                                                                                                                                                                               |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Start here     | [Documentation index](docs/index.md), [Getting started](docs/getting-started.md), [Pretrained models](docs/pretrained.md)                                                                                                                            |
+| Modalities     | [Vision](docs/vision.md), [Segmentation](docs/segmentation.md), [SAM 3.1](docs/sam3.md), [Language](docs/language.md), [Audio](docs/audio.md), [Multimodal](docs/multimodal.md), [Tabular](docs/tabular.md), [time-series guide](docs/timeseries.md) |
+| Fine-tuning    | [Overview](docs/finetuning/index.md), [Tutorial](docs/finetuning/tutorial.md), [PEFT methods](docs/finetuning/peft_methods.md), [Optax](docs/finetuning/with_optax.md), [Auxinax](docs/finetuning/with_auxinax.md)                                   |
+| Infrastructure | [Checkpoints](docs/checkpoints.md), [Quantization](docs/quantization.md), [Customization and registries](docs/customization.md), [Mixed precision](docs/precision.md), [ONNX export](docs/export.md)                                                 |
+| Upgrading      | [v3 migration guide](docs/migration-v3.md) (Equimo 2.x to Meristax 3.0), [v2 migration guide](docs/migration-v2.md), [stability policy](docs/stability.md), [changelog](CHANGELOG.md)                                                                |
 
 ## Contributing
 

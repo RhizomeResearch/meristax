@@ -113,24 +113,27 @@ def test_posemb_tables_export_as_constants(cls, kwargs, table):
 @pytest.mark.parametrize("case", MODEL_CASES, ids=lambda case: case.registry_name)
 def test_builtin_model_family_exports_to_onnx_with_runtime_parity(case):
     invocation = case.build(jr.PRNGKey(40))
+    flat_args, treedef = jax.tree.flatten(invocation.args)
     export_args = (
-        [jnp.expand_dims(value, 0) for value in invocation.args]
+        [jnp.expand_dims(value, 0) for value in flat_args]
         if case.onnx_batched
-        else list(invocation.args)
+        else list(flat_args)
     )
 
-    def inference(*args):
+    def inference(*flat_inputs):
         if case.onnx_batched:
             return jax.vmap(
                 lambda *sample: extract_features(
                     invocation,
-                    *sample,
+                    *treedef.unflatten(sample),
                     key=invocation.key,
                 )
-            )(*args)
-        return extract_features(invocation, *args, key=invocation.key)
+            )(*flat_inputs)
+        return extract_features(
+            invocation, *treedef.unflatten(flat_inputs), key=invocation.key
+        )
 
-    input_names = [f"input_{index}" for index in range(len(invocation.args))]
+    input_names = [f"input_{index}" for index in range(len(flat_args))]
     model_proto = to_onnx(
         inference,
         inputs=export_args,
@@ -304,3 +307,163 @@ def test_image_resize_exports_with_runtime_parity(
     )
     (actual,) = session.run(None, {exported.graph.input[0].name: np.asarray(image)})
     np.testing.assert_allclose(actual, resize(image), rtol=1e-5, atol=1e-5)
+
+
+def test_embeddinggemma2_modular_onnx_seams_and_guards(tmp_path):
+    from models.export_embeddinggemma2_onnx import validate_exportable_model
+
+    from meristax.core.layers import with_attention_implementation
+    from meristax.multimodal.models import EmbeddingGemma2
+
+    # Scale sliding window & chunk sizes down so BOTH dense and multi-chunk
+    # block-local jax.lax.map paths run cleanly inside offline CI.
+    model = EmbeddingGemma2(
+        text_config={
+            "vocab_size": 64,
+            "dim": 16,
+            "embedding_dim": 16,
+            "depth": 2,
+            "intermediate_size": 32,
+            "num_heads": 2,
+            "sliding_head_dim": 8,
+            "sliding_num_kv_heads": 1,
+            "full_head_dim": 8,
+            "full_num_kv_heads": 1,
+            "full_attention_interval": 2,
+            "sliding_window": 2,
+            "ple_dim": 8,
+            "mrl_dims": (8, 16),
+            "sliding_window_block_size": 4,
+            "full_attention_chunk_size": 4,
+        },
+        vision_config={
+            "dim": 16,
+            "out_dim": 16,
+            "depth": 2,
+            "intermediate_size": 32,
+            "num_heads": 2,
+            "head_dim": 8,
+            "patch_size": 2,
+            "pooling_kernel_size": 3,
+            "position_embedding_size": 16,
+            "attention_chunk_size": 9,
+        },
+        audio_config={
+            "num_mel_bins": 16,
+            "subsampling_conv_channels": (4, 4),
+            "dim": 16,
+            "output_proj_dims": 16,
+            "out_dim": 16,
+            "depth": 2,
+            "num_heads": 2,
+            "ffn_mult": 2,
+            "conv_kernel_size": 3,
+            "attention_chunk_size": 4,
+            "attention_context_left": 5,
+            "attention_context_right": 0,
+        },
+        image_token_id=60,
+        audio_token_id=61,
+        video_token_id=62,
+        pad_token_id=0,
+        key=jr.PRNGKey(0),
+    )
+
+    cudnn_model = with_attention_implementation(model, "cudnn")
+    with pytest.raises(ValueError, match="cudnn|xla"):
+        validate_exportable_model(cudnn_model)
+
+    def _assert_zero_remat_and_ort(fn, inputs, input_names):
+        proto = to_onnx(
+            fn,
+            inputs=inputs,
+            opset=18,
+            input_names=input_names,
+            output_names=["out"],
+        )
+        onnx.checker.check_model(proto)
+        op_types = {node.op_type for node in proto.graph.node}
+        assert not any("remat" in op.lower() for op in op_types), op_types
+        sess = ort.InferenceSession(
+            proto.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        (actual,) = sess.run(
+            ["out"],
+            {
+                name: np.asarray(val)
+                for name, val in zip(input_names, inputs, strict=True)
+            },
+        )
+        expected = np.asarray(jax.jit(fn)(*inputs))
+        np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
+
+    # Seam 1: vision encoder (18 patches -> 2 chunked attention blocks of 9)
+    gx, gy = jnp.meshgrid(
+        jnp.arange(6, dtype=jnp.int32), jnp.arange(3, dtype=jnp.int32), indexing="xy"
+    )
+    pos = jnp.stack((gx, gy), axis=-1).reshape(1, 18, 2)
+    pv = jr.uniform(jr.PRNGKey(1), (1, 18, 12), dtype=jnp.float32)
+    _assert_zero_remat_and_ort(
+        lambda p, xy: jax.vmap(lambda a, b: model.encode_vision(a, b, inference=True))(
+            p, xy
+        ),
+        [pv, pos],
+        ["pixel_values", "pixel_position_ids"],
+    )
+
+    # Seam 2: audio encoder
+    audio_f = jr.normal(jr.PRNGKey(2), (1, 16, 16), dtype=jnp.float32)
+    audio_m = jnp.ones((1, 16), dtype=jnp.bool_)
+    _assert_zero_remat_and_ort(
+        lambda f, m: jax.vmap(lambda a, b: model.encode_audio(a, b, inference=True))(
+            f, m
+        ),
+        [audio_f, audio_m],
+        ["audio_features", "audio_mask"],
+    )
+
+    # Seam 3: encode_text across block-local sliding threshold (L=12 > Bq+2W=8 -> 12*12=144 > 3*4*8=96)
+    ids_long = jnp.array([[2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 1]], dtype=jnp.int32)
+    mask_long = jnp.ones((1, 12), dtype=jnp.bool_)
+    _assert_zero_remat_and_ort(
+        lambda ids, m: jax.vmap(
+            lambda a, b: model.encode_text(a, b, truncate_dim=8, inference=True)
+        )(ids, m),
+        [ids_long, mask_long],
+        ["input_ids", "attention_mask"],
+    )
+
+    # Seam 4: encode_with_embeds with masked compaction across vision + video + audio
+    ids_mm = jnp.array([[2, 60, 62, 61, 61, 5, 6, 7, 8, 9, 10, 1]], dtype=jnp.int32)
+    v_emb = jr.normal(jr.PRNGKey(3), (1, 2, 16), dtype=jnp.float32)
+    v_mask = jnp.array([[True, False]], dtype=jnp.bool_)
+    vid_emb = jr.normal(jr.PRNGKey(4), (1, 2, 16), dtype=jnp.float32)
+    vid_mask = jnp.array([[False, True]], dtype=jnp.bool_)
+    a_emb = jr.normal(jr.PRNGKey(5), (1, 3, 16), dtype=jnp.float32)
+    a_mask = jnp.array([[True, False, True]], dtype=jnp.bool_)
+    _assert_zero_remat_and_ort(
+        lambda ids, m, ve, vm, vide, vidm, ae, am: jax.vmap(
+            lambda *args: model.encode_with_embeds(
+                args[0],
+                args[1],
+                vision_embeds=args[2],
+                video_embeds=args[4],
+                audio_embeds=args[6],
+                vision_mask=args[3],
+                video_mask=args[5],
+                audio_mask=args[7],
+                inference=True,
+            )
+        )(ids, m, ve, vm, vide, vidm, ae, am),
+        [ids_mm, mask_long, v_emb, v_mask, vid_emb, vid_mask, a_emb, a_mask],
+        [
+            "input_ids",
+            "attention_mask",
+            "vision_embeds",
+            "vision_mask",
+            "video_embeds",
+            "video_mask",
+            "audio_embeds",
+            "audio_mask",
+        ],
+    )

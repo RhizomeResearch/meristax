@@ -6,7 +6,7 @@ from typing import Any
 import meristax.audio.models as audio_models
 import meristax.tabular.models as tabular_models
 import meristax.vision.models as vision_models
-from meristax.language import sam31_text
+from meristax.language import sam31_text, tips_vits14_hr_text
 from meristax.timeseries.models import t0_alpha
 from meristax.vision.models.sam3 import sam31_multiplex
 
@@ -151,7 +151,7 @@ PRETRAINED_PATH_CASES = (
         "tips",
         "text",
         "tips_vits14_hr_text",
-        None,
+        tips_vits14_hr_text,
         None,
     ),
 )

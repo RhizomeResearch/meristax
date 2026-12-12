@@ -34,6 +34,27 @@
     ],
     "model_signature": "sha256:cb12c12db820f74675a5d41b03e2a64eefcdb3d4e7c547af573530bda502fce7"
   },
+  "embeddinggemma2_audio_tower_tiny": {
+    "architecture": [
+      "embeddinggemma2_audio_tower",
+      "multimodal"
+    ],
+    "model_signature": "sha256:a4b022acb664993bd12c2b497918b0d8b72cdce28a7af23b6d1337277dfba0ce"
+  },
+  "embeddinggemma2_tiny": {
+    "architecture": [
+      "embeddinggemma2",
+      "multimodal"
+    ],
+    "model_signature": "sha256:5b7ba40f3e84d4623ca3801199815855a0851490ba6e2eafd89b20753a9799e8"
+  },
+  "embeddinggemma2_vision_tower_tiny": {
+    "architecture": [
+      "embeddinggemma2_vision_tower",
+      "multimodal"
+    ],
+    "model_signature": "sha256:eea280e7053624ac08a40d1c15ad9c1bbcb19650f88ff90d5b40072ed4b879eb"
+  },
   "eomt_tiny": {
     "architecture": [
       "eomt",

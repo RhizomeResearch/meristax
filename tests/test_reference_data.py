@@ -162,6 +162,21 @@ _OPERATOR_WEIGHTS = {
         ".trunk.blocks[0].attn.v.weight",
         ".trunk.blocks[0].mlp.fc1.weight",
     ),
+    "embeddinggemma2": (
+        ".text_model.blocks[0].attn.v.weight",
+        ".text_model.blocks[0].mlp.up.weight",
+        ".vision_tower.blocks[0].attn.v.weight",
+        ".audio_tower.blocks[0].attn.v.linear.weight",
+    ),
+    "embeddinggemma2_vision_tower": (
+        ".blocks[0].attn.v.weight",
+        ".blocks[0].mlp.up.weight",
+    ),
+    "embeddinggemma2_audio_tower": (
+        ".blocks[0].attn.v.linear.weight",
+        ".blocks[0].ffn1.fc1.linear.weight",
+        ".blocks[0].lconv.depthwise_conv.weight",
+    ),
 }
 
 

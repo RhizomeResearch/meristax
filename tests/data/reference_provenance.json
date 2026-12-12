@@ -1,7 +1,7 @@
 {
   "format_version": 1,
   "locked_environment": {
-    "command": "uv sync --locked --group dev --group reference --extra audio",
+    "command": "uv sync --locked --group dev --group reference --extra multimodal",
     "huggingface_hub": "1.8.0",
     "numpy": "2.4.4",
     "rotary_embedding_torch": "0.8.9",
@@ -10,10 +10,37 @@
     "tfc-t0": "0.2.1",
     "timm": "1.0.26",
     "torch": "2.11.0",
-    "torchaudio": "2.11.0",
-    "transformers": "5.13.1"
+    "transformers": "5.24.1"
   },
   "fixtures": {
+    "ast_resampling_reference.npz": {
+      "generator": "models/audio_preprocessing.py --resampling-reference",
+      "upstream": {
+        "repository": "pytorch/audio",
+        "revision": "2.11.0+cu130",
+        "checkpoint": "torchaudio.functional.resample:sinc_interp_hann"
+      },
+      "seed": 0,
+      "input_shape": [8000, 22050, 44100, 48000],
+      "signal": "one-second 440 Hz and 997 Hz deterministic sine mixtures resampled to 16000 Hz",
+      "tolerance": 0.0001,
+      "comparison": {
+        "metric": "allclose",
+        "atol": 0.0001,
+        "rtol": 0.0
+      },
+      "sha256": "b88bc6e017de7feda5c1e67ebb5ed18275ecb8c31f78ae407ff472ca35305c93",
+      "arrays": {
+        "input_8000": {"dtype": "float32", "shape": [8000]},
+        "resampled_8000": {"dtype": "float32", "shape": [16000]},
+        "input_22050": {"dtype": "float32", "shape": [22050]},
+        "resampled_22050": {"dtype": "float32", "shape": [16000]},
+        "input_44100": {"dtype": "float32", "shape": [44100]},
+        "resampled_44100": {"dtype": "float32", "shape": [16000]},
+        "input_48000": {"dtype": "float32", "shape": [48000]},
+        "resampled_48000": {"dtype": "float32", "shape": [16000]}
+      }
+    },
     "ast_base_patch16_audioset_10_10_0_4593_reference.npz": {
       "generator": "uv run python models/ast.py ast_base_patch16_audioset_10_10_0_4593 --references-only --reference-dir /tmp/equimo-references",
       "identifier": "ast_base_patch16_audioset_10_10_0_4593",
@@ -53,7 +80,7 @@
       }
     },
     "ast_base_patch16_audioset_10_10_0_4593_raw_audio_reference.npz": {
-      "generator": "uv run --group reference --extra audio python models/audio_preprocessing.py ast_base_patch16_audioset_10_10_0_4593 --output-dir /tmp/equimo-audio-references",
+      "generator": "uv run --group reference python models/audio_preprocessing.py ast_base_patch16_audioset_10_10_0_4593 --output-dir /tmp/equimo-audio-references",
       "identifier": "ast_base_patch16_audioset_10_10_0_4593",
       "upstream": {
         "repository": "MIT/ast-finetuned-audioset-10-10-0.4593",
@@ -63,7 +90,7 @@
       "seed": 0,
       "input_shape": [16000],
       "signal": "one-second 440 Hz and 997 Hz deterministic sine mixture",
-      "intermediate_tolerance": 0.0,
+      "intermediate_tolerance": 0.0005,
       "tolerance": 0.0005,
       "sha256": "bad1f4f797d44671d49d02252d12660e6733732f2e382f84307b28255ad9279a",
       "arrays": {
@@ -74,7 +101,7 @@
       }
     },
     "ast_base_patch16_speechcommands_v2_10_10_0_9812_raw_audio_reference.npz": {
-      "generator": "uv run --group reference --extra audio python models/audio_preprocessing.py ast_base_patch16_speechcommands_v2_10_10_0_9812 --output-dir /tmp/equimo-audio-references",
+      "generator": "uv run --group reference python models/audio_preprocessing.py ast_base_patch16_speechcommands_v2_10_10_0_9812 --output-dir /tmp/equimo-audio-references",
       "identifier": "ast_base_patch16_speechcommands_v2_10_10_0_9812",
       "upstream": {
         "repository": "MIT/ast-finetuned-speech-commands-v2",
@@ -84,7 +111,7 @@
       "seed": 0,
       "input_shape": [16000],
       "signal": "one-second 440 Hz and 997 Hz deterministic sine mixture",
-      "intermediate_tolerance": 0.0,
+      "intermediate_tolerance": 0.0005,
       "tolerance": 0.0005,
       "sha256": "ff5431452ab0b520fcbaccc3aca4f60eecb0bd3d8a9481d10b240abdbb727083",
       "arrays": {

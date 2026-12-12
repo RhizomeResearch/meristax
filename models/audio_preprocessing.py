@@ -20,8 +20,12 @@ VARIANTS = (
 )
 
 
-def deterministic_waveform() -> np.ndarray:
-    time = np.arange(16_000, dtype=np.float32) / 16_000
+RESAMPLING_RATES = (8_000, 22_050, 44_100, 48_000)
+TARGET_SAMPLE_RATE = 16_000
+
+
+def deterministic_waveform(sample_rate: int = TARGET_SAMPLE_RATE) -> np.ndarray:
+    time = np.arange(sample_rate, dtype=np.float32) / sample_rate
     return (
         0.35 * np.sin(2 * np.pi * 440 * time) + 0.15 * np.sin(2 * np.pi * 997 * time)
     ).astype(np.float32)
@@ -33,6 +37,11 @@ def parse_args(argv=None):
     )
     parser.add_argument("variants", nargs="*", choices=VARIANTS)
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
+    parser.add_argument(
+        "--resampling-reference",
+        action="store_true",
+        help="Generate tests/data/ast_resampling_reference.npz using TorchAudio.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     args.variants = args.variants or list(VARIANTS)
@@ -40,8 +49,44 @@ def parse_args(argv=None):
     return args
 
 
+def _generate_resampling_reference(output_dir: Path, *, dry_run: bool) -> None:
+    path = output_dir / "ast_resampling_reference.npz"
+    print(f"resampling_reference: rates={RESAMPLING_RATES} output={path}")
+    if dry_run:
+        return
+
+    import torch
+    import torchaudio
+
+    arrays: dict[str, np.ndarray] = {}
+    for sample_rate in RESAMPLING_RATES:
+        waveform = deterministic_waveform(sample_rate)
+        resampled = (
+            torchaudio.functional.resample(
+                torch.from_numpy(waveform),
+                sample_rate,
+                TARGET_SAMPLE_RATE,
+                lowpass_filter_width=6,
+                rolloff=0.99,
+                resampling_method="sinc_interp_hann",
+            )
+            .numpy()
+            .astype(np.float32, copy=False)
+        )
+        arrays[f"input_{sample_rate}"] = waveform
+        arrays[f"resampled_{sample_rate}"] = resampled
+    output_dir.mkdir(parents=True, exist_ok=True)
+    np.savez(path, **arrays)
+    print(
+        f"Saved AST resampling reference to {path} (torchaudio {torchaudio.__version__})"
+    )
+
+
 def main(argv=None):
     args = parse_args(argv)
+    if args.resampling_reference:
+        _generate_resampling_reference(args.output_dir, dry_run=args.dry_run)
+        return
     for variant in args.variants:
         spec = get_ast_preprocessing_spec(variant)
         path = args.output_dir / f"{variant}_raw_audio_reference.npz"

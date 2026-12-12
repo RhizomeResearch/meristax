@@ -23,6 +23,11 @@ def layer_norm(norm: eqx.nn.LayerNorm, x: jax.Array) -> jax.Array:
     return _apply_module_last_dim(norm, x.astype(jnp.float32)).astype(x.dtype)
 
 
+def rms_norm(norm: eqx.nn.RMSNorm, x: jax.Array) -> jax.Array:
+    """Apply ``norm`` over the last axis in float32 and return the input dtype."""
+    return _apply_module_last_dim(norm, x.astype(jnp.float32)).astype(x.dtype)
+
+
 @register_norm()
 class RMSNormGated(eqx.Module):
     """Root Mean Square (RMS) Normalization with optional gating.

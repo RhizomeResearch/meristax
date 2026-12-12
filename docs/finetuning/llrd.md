@@ -120,6 +120,15 @@ print(sorted(lora_plan.group_specs)[:4])
 # ['head_decay', 'head_no_decay', 'lora_A_block_00_decay', 'lora_A_block_01_decay']
 ```
 
+## Multi-tower models (`depth_scope`)
+
+On multi-tower multimodal architectures whose towers declare `multimodal.text`, `multimodal.vision`, or
+`multimodal.audio` tags (such as `EmbeddingGemma2`), `ParamInfo.depth_scope` isolates each tower's block schedule so
+`max_depth` is computed independently per tower. Labels are prefixed with the tower scope under LLRD
+(`text_block_00_decay`, `vision_projector_decay`, `lora_B_text_block_00_decay`) and suffixed under uniform learning
+rates (`lora_A_text_decay`, `lora_B_vision_decay`, `quant_scale_audio_no_decay`), preserving LoRA+ `lora_A`/`lora_B`
+prefixes and `multimodal.*` tags in `GroupSpec.tags`. Single-tower models keep `depth_scope=None` and unchanged labels.
+
 ## Depth for models without block indices
 
 Depth comes from the model's blocks (`blocks.3`, `stages.1`; a Meristax ViT counts blocks in execution order across

@@ -232,8 +232,10 @@ def logical_weight_shape(weight: Any) -> tuple[int, ...]:
 
 
 def logical_weight_dtype(weight: Any) -> jnp.dtype:
-    """Return the logical compute dtype of a float array, ``QArray``, or ``FakeQuantized``."""
+    """Return the logical compute dtype of a float array, ``QArray``, ``FakeQuantized``, or fixed-code weight."""
 
+    if is_fixed_code_weight(weight):
+        return logical_weight_dtype(weight.base)
     if is_qarray(weight):
         require_unpacked_qarray(weight)
         return jnp.dtype(weight.compute_dtype)
@@ -545,6 +547,7 @@ __all__ = (
     "has_quantized_nodes",
     "has_unwrapped_quantized_nodes",
     "is_fake_quantized",
+    "is_fixed_code_weight",
     "is_peft_wrapper",
     "is_qarray",
     "is_quantized_weight",

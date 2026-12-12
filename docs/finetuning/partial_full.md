@@ -79,14 +79,17 @@ except ValueError as error:
     print(error)  # k=9 exceeds 4 transformer blocks.
 ```
 
-The selected blocks' own normalization leaves are always included.
+The selected blocks' own normalization leaves are always included. On multi-tower models whose sub-towers declare
+`multimodal.{text,vision,audio}` tags (such as `EmbeddingGemma2`), `partial_ft_last_k_blocks`, `partial_unfreeze`,
+`mode="partial"` (with `depth_range=None`), and `mode="surgical"` scope block selection and trailing norms independently
+per tower (`k="one_third"` computes `max(1, len(blocks) // 3)` per tower, and integer `k` clamps to each tower's depth
+after checking `k <= max_tower_depth`).
 `mxft.partial_unfreeze(model, mxft.PartialUnfreezeConfig(fraction=1 / 3, min_blocks=1, train_norm=True, ...))` selects
 the last fraction of blocks the same way and can also unfreeze embeddings and positional parameters. Its `train_norm`
-likewise adds only the norms after the last block. "After" follows the PyTree's leaf order: module field order, with
-dictionary keys sorted. So in a dictionary-keyed graph, a final norm whose key sorts before the block keys (such as
-`encoder.layer_norm` next to `encoder.layers.N`) is not added, and in a model with several block stacks only norms after
-the last stack count. Select such norms with
-`mxft.TrainableSpec(mode="surgical", target=mxft.TargetSpec(info_predicate=...))`, or use
+likewise adds only the norms after the last block (per tower scope on multi-tower models). "After" follows the PyTree's
+leaf order: module field order, with dictionary keys sorted. So in a dictionary-keyed graph, a final norm whose key
+sorts before the block keys (such as `encoder.layer_norm` next to `encoder.layers.N`) is not added. Select such norms
+with `mxft.TrainableSpec(mode="surgical", target=mxft.TargetSpec(info_predicate=...))`, or use
 `mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="partial", depth_range=..., train_norm=True))`, which
 trains the last blocks and every normalization leaf.
 

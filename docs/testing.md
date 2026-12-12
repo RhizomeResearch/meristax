@@ -7,14 +7,14 @@ coverage.
 
 ## Layout
 
-`tests/` mirrors the package. Each subpackage has a directory (`core/`, `vision/`, `audio/`, `language/`, `tabular/`,
-`timeseries/`, `conversion/`, `finetune/`) holding one `test_<module>.py` file per source module, and tests of top-level
-modules (serialization, catalog, registry, utilities, pretrained metadata, documentation snippets, distribution, package
-metadata, upstream reference parity) sit directly in `tests/`. Cross-cutting export checks over every model family (ONNX
-export, PRNG-free inference) live in `interop/`. Shared helpers are imported from `support/` (`support.optional`,
-`support.pathlike`, `support.jaxpr`), the model, layer, and fine-tuning inventories from `cases/`, and checked-in
-fixtures are read from `data/`. Every test directory is a package, and fine-tuning fixtures import as
-`finetune.fixtures`.
+`tests/` mirrors the package. Each subpackage has a directory (`core/`, `vision/`, `audio/`, `language/`, `multimodal/`,
+`tabular/`, `timeseries/`, `conversion/`, `finetune/`, `quantize/`) holding one `test_<module>.py` file per source
+module, and tests of top-level modules (serialization, catalog, registry, utilities, pretrained metadata, documentation
+snippets, distribution, package metadata, upstream reference parity) sit directly in `tests/`. Cross-cutting export
+checks over every model family (ONNX export, PRNG-free inference) live in `interop/`. Shared helpers are imported from
+`support/` (`support.optional`, `support.pathlike`, `support.jaxpr`), the model, layer, and fine-tuning inventories from
+`cases/`, and checked-in fixtures are read from `data/`. Every test directory is a package, and fine-tuning fixtures
+import as `finetune.fixtures`.
 
 ## Test tiers
 
@@ -44,7 +44,7 @@ fixtures are read from `data/`. Every test directory is a package, and fine-tuni
 - Manifest coverage: a few tests read the shipped `src/meristax/_hub_manifest.json` and pass only once it publishes
   every variant `models/huggingface/repositories.toml` lists: `tests/test_pretrained_coverage.py`,
   `tests/test_hub_manifest.py::test_manifest_pins_every_variant_in_its_published_repository`,
-  `tests/test_model_variant_inventory.py::test_published_checkpoints_map_to_named_factories_or_the_tips_text_gap`, and
+  `tests/test_model_variant_inventory.py::test_every_published_checkpoint_maps_to_a_named_factory`, and
   `tests/test_reference_parity.py::test_reference_fixtures_name_published_variants`. Every other test patches the
   entries it needs with `use_manifest`.
 
@@ -77,7 +77,7 @@ so a new test file joins one without an edit, and `validate` checks that togethe
 Run strict upstream parity after prefetching its verified checkpoints:
 
 ```bash
-uv sync --locked --group dev --group reference --extra audio --extra clip
+uv sync --locked --group dev --group reference --extra multimodal
 uv run python models/prefetch_reference_checkpoints.py
 MERISTAX_REQUIRE_REFERENCE_CACHE=1 uv run pytest -m reference_parity \
   tests/test_reference_parity.py tests/vision/test_sam3_reference.py tests/audio/test_preprocessing_parity.py

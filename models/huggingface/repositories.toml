@@ -297,7 +297,7 @@ pipeline_tag = "mask-generation"
 tags = ["sam3", "segmentation"]
 collection = "Vision — SAM 3.1"
 usage = '''
-# Text prompts are tokenized by the CLIP tokenizer (needs the `clip` extra).
+# Text prompts are tokenized by the CLIP tokenizer (needs the `tokenizers` extra).
 from meristax.language import ClipBpeTokenizer
 from meristax.vision.models.sam3 import encode_concept
 
@@ -441,7 +441,7 @@ repositories declare for the TIPS checkpoints. The \
 [TIPS README](https://github.com/google-deepmind/tips/blob/main/README.md#license-and-disclaimer) licenses software \
 under Apache 2.0 and other materials under CC BY 4.0."""
 usage = '''
-# The text encoder reads SentencePiece token IDs (needs the `language` extra).
+# The text encoder reads SentencePiece token IDs (needs the `tokenizers` extra).
 import jax
 from meristax.language import SentencePieceTokenizer
 

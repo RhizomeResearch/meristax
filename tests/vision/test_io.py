@@ -50,7 +50,7 @@ def test_center_crop_square_rejects_1d_input():
 
 @pytest.fixture
 def image_path(tmp_path):
-    pil_image = require_extra("PIL.Image", "extras")
+    pil_image = require_extra("PIL.Image", ("extras", "multimodal"))
     path = tmp_path / "image.png"
     pil_image.new("RGB", (64, 48), color=RGB).save(path)
     return path
@@ -67,7 +67,7 @@ def test_load_image_returns_channel_first_float32_in_unit_range(image_path):
 
 
 def test_load_image_converts_grayscale_to_rgb(tmp_path):
-    pil_image = require_extra("PIL.Image", "extras")
+    pil_image = require_extra("PIL.Image", ("extras", "multimodal"))
     path = tmp_path / "gray.png"
     pil_image.new("L", (32, 32), color=128).save(path)
 

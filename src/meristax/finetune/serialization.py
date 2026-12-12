@@ -1066,6 +1066,7 @@ def _feature_spec_to_payload(spec: FeatureSpec | None) -> dict[str, Any] | None:
             "token_selection": spec.token_selection,
             "pooling": spec.pooling,
             "mask_field": spec.mask_field,
+            "mask_polarity": spec.mask_polarity,
             "exclude_prompt_tokens": spec.exclude_prompt_tokens,
             "normalize": spec.normalize,
             "layer_aggregation": None
@@ -1097,8 +1098,15 @@ def _feature_spec_from_payload(payload: Any) -> FeatureSpec | None:
             "Unsupported FeatureSpec codec version="
             f"{version!r}; expected {_FEATURE_SPEC_CODEC_VERSION}."
         )
+    raw_value = payload["value"]
+    if not isinstance(raw_value, dict):
+        raise FineTuneBundleError(
+            f"FeatureSpec codec version {version} value must be a dictionary."
+        )
     value = _require_fields(
-        payload["value"], FeatureSpec, f"FeatureSpec codec version {version} value"
+        {"mask_polarity": "padding", **raw_value},
+        FeatureSpec,
+        f"FeatureSpec codec version {version} value",
     )
     try:
         return FeatureSpec(**value)

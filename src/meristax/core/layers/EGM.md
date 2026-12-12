@@ -2,7 +2,8 @@
 
 ## Overview
 
-This directory holds the shared building blocks that the vision, language, audio, and tabular models assemble.
+This directory holds the shared building blocks that the vision, language, audio, tabular, timeseries, and multimodal
+models assemble.
 
 - **Attention:** multi-head self- and cross-attention, with an XLA path and an opt-in cuDNN fused path, and a pre-norm
   transformer block.
@@ -72,10 +73,15 @@ names that are not re-exported there.
 - `[attention.py:with_attention_implementation]`: returns the model with every module that has an `implementation` field
   switched to `"xla"` or `"cudnn"`. Parameters are unchanged.
 - `[attention.py:AttentionImplementation]`: `Literal["xla", "cudnn"]`. Not re-exported.
-- `[attention.py:_fused_attention]`: internal cuDNN path, a wrapper around `jax.nn.dot_product_attention`. Instead of a
-  mask, `key_value_seq_lengths` (broadcast to the leading shape `q.shape[:-3]`, a scalar for unbatched inputs) gives the
-  number of valid keys packed at the front of each entry, so a variable key count needs no dense mask. `bias` is an
-  additive logit bias that broadcasts to `(..., heads, query, key)`.
+- `[attention.py:chunked_attention]`: memory-bounded XLA attention over `(*leading, heads, seq, head_dim)` supporting
+  native GQA/MQA (`q_heads % kv_heads == 0`), key-only and query-indexed masks, float32 logit/softmax accumulation cast
+  to `v.dtype`, `query_len <= chunk_size` fast-path bypass, zero-pad skip on divisible buckets, and `jax.checkpoint`
+  rematerialization strictly when `inference is False`. Not re-exported.
+- `[attention.py:_fused_attention]`: internal cuDNN path, a wrapper around `jax.nn.dot_product_attention` accepting
+  optional `scale: float | None = None`. Instead of a mask, `key_value_seq_lengths` (broadcast to the leading shape
+  `q.shape[:-3]`, a scalar for unbatched inputs) gives the number of valid keys packed at the front of each entry, so a
+  variable key count needs no dense mask. `bias` is an additive logit bias that broadcasts to
+  `(..., heads, query, key)`.
 - `[rotary.py:RotaryFactors]`: holds `sin` and `cos` of shape `(sequence, feature)`, an optional `scale`, and a static
   `layout` (`[rotary.py:RotaryLayout]`: `"split_half"` or `"interleaved"`).
 - `[rotary.py:apply_rotary]`: applies unscaled factors to one tensor along `sequence_axis=-2`.
@@ -158,6 +164,8 @@ Not re-exported from `meristax.core.layers.__all__`; import from `meristax.core.
   `[norm.py:LayerNorm2d]`, `[norm.py:SimpleNorm2d]`.
 - `[norm.py:layer_norm]`: `layer_norm(norm, x)` applies an `eqx.nn.LayerNorm` over the last axis of an input of any rank
   in float32 and returns the input dtype. Not re-exported.
+- `[norm.py:rms_norm]`: `rms_norm(norm, x)` applies an `eqx.nn.RMSNorm` over the last axis of an input of any rank in
+  float32 and returns the input dtype. Not re-exported.
 - `[norm.py:SimpleNorm]`: uncentered norm that uses the Bessel-corrected variance.
 - `[norm.py:GRN]`: global response normalization. It is the identity at initialization.
 - `SimpleNorm`, `SimpleNorm2d` and `GRN` are registered but not re-exported.
@@ -235,7 +243,8 @@ Not re-exported from `meristax.core.layers.__all__`; import from `meristax.core.
   - Fully masked rows are zeroed, because cuDNN returns the mean value for them. Entries whose `key_value_seq_lengths`
     is 0 are zeroed too. Passing both a mask and lengths raises `ValueError`.
   - Inputs must be bfloat16 or float16, or `ValueError` is raised.
-  - The kernel needs head widths that are multiples of 8 and at most 128. The code does not validate this.
+  - Head widths must be multiples of 8 and at most 128 under `implementation="cudnn"`, validated immediately after the
+    dtype check (`ValueError` otherwise).
   - `[attention.py:_check_cudnn_dropout]` rejects attention dropout that is active.
   - The cuDNN path cannot be exported with jax2onnx (per the `with_attention_implementation` docstring).
 - `[attention.py:AttentionBlock.__init__]`: does not pass `implementation` to `attn_layer`, so a newly built block uses
@@ -265,9 +274,13 @@ Not re-exported from `meristax.core.layers.__all__`; import from `meristax.core.
   `_project_qkv(x, *, key=None, inference=None)`, `proj` site 1), `CrossAttention` (`q`, `k`, `v`, `proj`: 0 to 3),
   `Mlp`, `SwiGlu`, `SwiGluFused`, `DINOHead`, `Mamba2Mixer` and `LinearStack` (layer `i` at site `i`).
   `[_apply.py:_apply_layers]` applies a layer, or each layer of an `eqx.nn.Sequential`, through `_apply_linear` with
-  layer `i` at site `i`, for hosts holding small position MLPs or projection stacks. The `meristax.finetune` heads,
-  adapter modules and PEFT wrappers set `_needs_key` when they or a layer they wrap use dropout, so these hosts hand
-  them the key and mode to pass on.
+  layer `i` at site `i`, for hosts holding small position MLPs or projection stacks. `[_apply.py:_call_vector_module]`
+  invokes a 1D vector module with `key`/`inference` only when `_needs_key` is truthy (shared by `ClippableLinear` and
+  `finetune/peft/_common.py:call_base`). `[_apply.py:_layer_compute_dtype]` iteratively unwraps `.base`/`.layer` and
+  delegates to `meristax.core._quantize.logical_weight_dtype(module.weight)` so tower entry casts work across float,
+  PEFT, and quantized layers without importing `lignax` or `finetune`. The `meristax.finetune` heads, adapter modules
+  and PEFT wrappers set `_needs_key` when they or a layer they wrap use dropout, so these hosts hand them the key and
+  mode to pass on.
 - `[attention.py:CrossAttention.__call__]` takes `key=None` and uses it only for projections that need it.
 - `[attention.py:Attention.__call__]`, `[attention.py:AttentionBlock.__call__]`, `[ffn.py:Mlp.__call__]`,
   `[ffn.py:SwiGlu.__call__]`, `[ffn.py:SwiGluFused.__call__]`, `[generic.py:Residual.__call__]`,

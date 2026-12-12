@@ -27,6 +27,9 @@ import meristax.audio.models as am
 import meristax.vision.models as mxvm
 from meristax.core.paths import named_arrays
 from meristax.language.models import CausalTextTransformer
+from meristax.multimodal.models import EmbeddingGemma2
+from meristax.multimodal.models.embeddinggemma2.audio import EmbeddingGemma2AudioTower
+from meristax.multimodal.models.embeddinggemma2.vision import EmbeddingGemma2VisionTower
 from meristax.registry import registered_key
 from meristax.serialization import _signature
 from meristax.tabular.models.tabpfn import TabPFN
@@ -235,6 +238,81 @@ BUILDERS = {
     ),
     "ghost_bottleneck": lambda: GhostBottleneck(
         in_channels=8, mid_channels=16, out_channels=16, key=KEY
+    ),
+    "embeddinggemma2_tiny": lambda: EmbeddingGemma2(
+        text_config={
+            "vocab_size": 64,
+            "dim": 16,
+            "embedding_dim": 16,
+            "depth": 2,
+            "intermediate_size": 32,
+            "num_heads": 2,
+            "sliding_head_dim": 8,
+            "sliding_num_kv_heads": 1,
+            "full_head_dim": 8,
+            "full_num_kv_heads": 1,
+            "full_attention_interval": 2,
+            "sliding_window": 4,
+            "ple_dim": 8,
+            "mrl_dims": (8, 16),
+            "sliding_window_block_size": 4,
+            "full_attention_chunk_size": 4,
+        },
+        vision_config={
+            "dim": 16,
+            "out_dim": 16,
+            "depth": 2,
+            "intermediate_size": 32,
+            "num_heads": 2,
+            "head_dim": 8,
+            "patch_size": 2,
+            "pooling_kernel_size": 3,
+            "position_embedding_size": 16,
+            "attention_chunk_size": 9,
+        },
+        audio_config={
+            "num_mel_bins": 16,
+            "subsampling_conv_channels": (4, 4),
+            "dim": 16,
+            "output_proj_dims": 16,
+            "out_dim": 16,
+            "depth": 2,
+            "num_heads": 2,
+            "ffn_mult": 2,
+            "conv_kernel_size": 3,
+            "attention_chunk_size": 4,
+            "attention_context_left": 5,
+            "attention_context_right": 0,
+        },
+        key=KEY,
+    ),
+    "embeddinggemma2_vision_tower_tiny": lambda: EmbeddingGemma2VisionTower(
+        dim=16,
+        out_dim=16,
+        depth=2,
+        intermediate_size=32,
+        num_heads=2,
+        head_dim=8,
+        patch_size=2,
+        pooling_kernel_size=3,
+        position_embedding_size=16,
+        attention_chunk_size=9,
+        key=KEY,
+    ),
+    "embeddinggemma2_audio_tower_tiny": lambda: EmbeddingGemma2AudioTower(
+        num_mel_bins=16,
+        subsampling_conv_channels=(4, 4),
+        dim=16,
+        output_proj_dims=16,
+        out_dim=16,
+        depth=2,
+        num_heads=2,
+        ffn_mult=2,
+        conv_kernel_size=3,
+        attention_chunk_size=4,
+        attention_context_left=5,
+        attention_context_right=0,
+        key=KEY,
     ),
 }
 

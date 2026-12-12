@@ -165,6 +165,7 @@ for name in (
     "meristax.audio",
     "meristax.tabular",
     "meristax.timeseries",
+    "meristax.multimodal",
 ):
     module = importlib.import_module(name)
     assert Path(module.__file__).resolve().is_relative_to(environment)

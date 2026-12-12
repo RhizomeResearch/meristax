@@ -106,7 +106,7 @@ test:reference-parity:
     MERISTAX_REQUIRE_REFERENCE_CACHE: "1"
     PYTHON_VERSION: "3.12"
   before_script:
-    - uv sync --locked --python "$PYTHON_VERSION" --group dev --group reference --extra audio --extra clip
+    - uv sync --locked --python "$PYTHON_VERSION" --group dev --group reference --extra multimodal
   script:
     - uv run --python "$PYTHON_VERSION" python models/prefetch_reference_checkpoints.py
     - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider -m reference_parity tests/test_reference_parity.py tests/vision/test_sam3_reference.py tests/audio/test_preprocessing_parity.py
@@ -123,42 +123,29 @@ test:extra:extras:
   script:
     - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider tests/vision/test_io.py tests/test_utils.py
 
-test:extra:audio:
+test:extra:tokenizers:
   stage: test
   parallel:
     matrix:
       - PYTHON_VERSION: ["3.12", "3.13", "3.14"]
   variables:
-    MERISTAX_TEST_OPTIONAL_EXTRA: audio
+    MERISTAX_TEST_OPTIONAL_EXTRA: tokenizers
   before_script:
-    - uv sync --locked --python "$PYTHON_VERSION" --group dev --extra audio
-  script:
-    - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider tests/audio/test_io.py tests/audio/test_preprocessing_parity.py
-
-test:extra:language:
-  stage: test
-  # TensorFlow and tensorflow-text do not currently publish Python 3.14 wheels.
-  parallel:
-    matrix:
-      - PYTHON_VERSION: ["3.12", "3.13"]
-  variables:
-    MERISTAX_TEST_OPTIONAL_EXTRA: language
-  before_script:
-    - uv sync --locked --python "$PYTHON_VERSION" --group dev --extra language
+    - uv sync --locked --python "$PYTHON_VERSION" --group dev --extra tokenizers
   script:
     - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider tests/language/test_tokenizers.py
 
-test:extra:clip:
+test:extra:multimodal:
   stage: test
   parallel:
     matrix:
       - PYTHON_VERSION: ["3.12", "3.13", "3.14"]
   variables:
-    MERISTAX_TEST_OPTIONAL_EXTRA: clip
+    MERISTAX_TEST_OPTIONAL_EXTRA: multimodal
   before_script:
-    - uv sync --locked --python "$PYTHON_VERSION" --group dev --extra clip
+    - uv sync --locked --python "$PYTHON_VERSION" --group dev --extra multimodal
   script:
-    - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider tests/language/test_tokenizers.py
+    - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider tests/language/test_tokenizers.py tests/vision/test_io.py tests/multimodal/test_preprocessing.py
 
 test:extra:torch:
   stage: test
@@ -193,9 +180,8 @@ publish:
     - "test:other"
     - "test:minimum-dependencies"
     - "test:extra:extras"
-    - "test:extra:audio"
-    - "test:extra:language"
-    - "test:extra:clip"
+    - "test:extra:tokenizers"
+    - "test:extra:multimodal"
     - "test:extra:torch"
     - "build:distribution"
   rules:

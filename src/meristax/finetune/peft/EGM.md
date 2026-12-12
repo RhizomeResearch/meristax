@@ -24,16 +24,16 @@ VPT, P-Tuning v2), and BitFit.
 - Private helpers in `_common.py`, besides `inside_wrapper` and `dropout`: `apply_last_axis` applies a vector module
   over the last axis through `meristax.core.layers._apply`, handing a module that needs them its key, mode and a site
   number; `call_with_mode` and `accepts_keyword` call a wrapped layer with the keywords it accepts; `needs_key`,
-  `call_base` and `wrapper_keys` route a wrapper's key and mode to its base; `require_linear_base` rejects a merge into
-  a base that is another method's wrapper; `replace_fields` copies a module with static fields replaced;
-  `target_spec_to_dict` records a `TargetSpec` as plain data (callables by name) for `lora_config_to_dict` and bundle
-  selector specs; `resolve_module_targets` resolves a target to the modules owning matched leaves
-  (`ModuleTargets.paths`) and lists the modules tagged `attention.qkv` (`fused_qkv`; `ModuleTargets.is_fused_qkv` also
-  accepts a `qkv` path part); and `target_mentions_qkv_segment` and `selected_qkv_segment_names` read Q, K and V
-  segments from a target's tags [\_common.py:apply_last_axis] [\_common.py:call_with_mode] [\_common.py:call_base]
-  [\_common.py:wrapper_keys] [\_common.py:require_linear_base] [\_common.py:replace_fields]
-  [\_common.py:target_spec_to_dict] [\_common.py:resolve_module_targets] [\_common.py:target_mentions_qkv_segment]
-  [\_common.py:selected_qkv_segment_names]
+  `call_base` (delegating to `meristax.core.layers._apply._call_vector_module`), and `wrapper_keys` route a wrapper's
+  key and mode to its base; `require_linear_base` rejects a merge into a base that is another method's wrapper;
+  `replace_fields` copies a module with static fields replaced; `target_spec_to_dict` records a `TargetSpec` as plain
+  data (callables by name) for `lora_config_to_dict` and bundle selector specs; `resolve_module_targets` resolves a
+  target to the modules owning matched leaves (`ModuleTargets.paths`) and lists the modules tagged `attention.qkv`
+  (`fused_qkv`; `ModuleTargets.is_fused_qkv` also accepts a `qkv` path part); and `target_mentions_qkv_segment` and
+  `selected_qkv_segment_names` read Q, K and V segments from a target's tags [\_common.py:apply_last_axis]
+  [\_common.py:call_with_mode] [\_common.py:call_base] [\_common.py:wrapper_keys] [\_common.py:require_linear_base]
+  [\_common.py:replace_fields] [\_common.py:target_spec_to_dict] [\_common.py:resolve_module_targets]
+  [\_common.py:target_mentions_qkv_segment] [\_common.py:selected_qkv_segment_names]
 - Private helpers in `_compat.py`, besides `hash_inexact_pytree` (whose `tagger` parameter decides through
   `is_head_leaf` which head leaves a hash without `include_head` skips): `bundle_get_path` resolves a delta path with
   the stable bundle error, `hash_json` hashes a JSON payload into the `sha256:` fingerprints that plans and bundles

@@ -2,9 +2,10 @@
 
 ## Overview
 
-Audio modality: AST models and layers that operate on log-mel spectrograms, plus a checkpoint-pinned CPU adapter that
-turns raw waveforms or 16-bit PCM WAV files into the exact spectrogram inputs the pretrained AST checkpoints expect. The
-package root exports only the preprocessing API; models and layers are imported from their subpackages.
+Audio modality: AST models and layers that operate on log-mel spectrograms, plus pure-NumPy CPU audio helpers that
+decode 16-bit PCM WAV files, resample waveforms via polyphase Hann-sinc interpolation, and compute Kaldi log-mel filter
+bank spectrograms without `torch` or `torchaudio`. The package root exports only the four AST preprocessing symbols;
+shared WAV/resampling primitives live in `meristax.audio.io`, and models and layers are imported from their subpackages.
 
 ## Interface
 
@@ -19,6 +20,11 @@ package root exports only the preprocessing API; models and layers are imported 
   NumPy array.
 - `load_ast_wav(path, *, spec) -> np.ndarray` \[io.py:load_ast_wav\]: decodes an uncompressed 16-bit PCM WAV and calls
   `preprocess_ast_waveform`.
+- Shared host primitives in `meristax.audio.io` (not re-exported on `meristax.audio`):
+  - `decode_pcm16_wav(path) -> (waveform, sampling_rate)` [io.py:decode_pcm16_wav].
+  - `mono_float32(waveform) -> np.ndarray` [io.py:mono_float32].
+  - `resample_sinc_interp_hann(waveform, orig_freq, new_freq, *, lowpass_filter_width=6, rolloff=0.99) -> np.ndarray`
+    [io.py:resample_sinc_interp_hann].
 - Subpackages:
   - [layers](./layers/EGM.md): `SpectrogramPatchEmbedding` and audio layer/patch registries.
   - [models](./models/EGM.md): `AudioSpectrogramTransformer` (model `"ast"`) and its variant factories.
@@ -28,31 +34,29 @@ package root exports only the preprocessing API; models and layers are imported 
 - `AudioPreprocessingSpec.__post_init__` raises `ValueError` unless all of these hold: non-empty `variant`, `checkpoint`
   and `checkpoint_revision`; positive `sample_rate`, `resampling_lowpass_filter_width`, `frame_length_ms`,
   `frame_shift_ms`, `max_frames`, `normalization_std` and `normalization_scale`; `resampling_rolloff` in `(0, 1]`;
-  `mean_to_mono` channels, `float32_unit_range` amplitudes, `sinc_interp_hann` resampling, Hanning window, zero dither;
-  `round_to_power_of_two` set and `fft_length` equal to the next power of two covering one frame; `low_frequency_hz` in
-  `[0, Nyquist)` and `high_frequency_hz` at most Nyquist; `num_mel_bins > 3`; Kaldi mel scale with natural log;
-  log-power fbanks without an energy bin (`use_log_fbank` and `use_power` set, `use_energy` unset); normalization
-  `after_crop_pad`; `truncate_end` / `pad_end`; and a finite `padding_value`
-  [io.py:AudioPreprocessingSpec.\_\_post_init\_\_]. The fields `feature_extractor`, `feature_extractor_version`,
-  `energy_floor`, `preemphasis_coefficient`, `raw_energy`, `remove_dc_offset`, `snip_edges`, `subtract_mean` and
-  `normalization_mean` are not validated.
+  `mean_to_mono` channels, `float32_unit_range` amplitudes, `sinc_interp_hann` resampling, Hanning window, `snip_edges`
+  set, zero dither; `round_to_power_of_two` set and `fft_length` equal to the next power of two covering one frame;
+  `low_frequency_hz` in `[0, Nyquist)` and `high_frequency_hz` at most Nyquist; `num_mel_bins > 3`; Kaldi mel scale with
+  natural log; log-power fbanks without an energy bin (`use_log_fbank` and `use_power` set, `use_energy` unset);
+  normalization `after_crop_pad`; `truncate_end` / `pad_end`; and a finite `padding_value`
+  \[io.py:AudioPreprocessingSpec.__post_init__\].
+- `resample_sinc_interp_hann` validates positive non-`bool` `int` frequencies and `lowpass_filter_width`,
+  `0 < rolloff <= 1`, and 1D/2D waveforms; returns `(*shape[:-1], 0)` on empty time axes, a float32 copy when
+  `orig_freq == new_freq`, and exact output length `ceil(new_freq * orig_len / orig_freq)` otherwise
+  [io.py:resample_sinc_interp_hann].
+- Pure-NumPy Kaldi log-power fbank applies `snip_edges=True` framing, per-frame `remove_dc_offset` (honoring
+  `subtract_mean` separately), Kaldi left-replicated pre-emphasis, non-periodic Hann window, Kaldi mel scale
+  `1127 * ln(1 + f / 700)`, and `np.finfo(np.float32).eps` log floor [io.py:\_kaldi_fbank].
 - Waveforms must be 1D or 2D and non-empty. Multi-channel input is averaged to mono in float32, and the finiteness and
-  `[-1, 1]` checks apply to that mono mix, so channels of `+2.0` and `-2.0` pass [io.py:\_mono_float32]. `sampling_rate`
-  must be an `int` other than `bool` (`TypeError` otherwise) and positive (`ValueError` otherwise)
+  `[-1, 1]` checks apply to that mono mix [io.py:mono_float32].
+- WAV input must be uncompressed with 2-byte samples scaled by `1 / 32768`; `wave.Error` and `EOFError` convert to
+  actionable `ValueError`s naming uncompressed 16-bit PCM WAV [io.py:decode_pcm16_wav].
+- Preprocessing is a pure-NumPy host boundary with zero JAX, PyTorch, or TorchAudio imports
   [io.py:preprocess_ast_waveform].
-- At least one frame of samples (`round(sample_rate * frame_length_ms / 1000)`) must remain after resampling
-  [io.py:preprocess_ast_waveform].
-- Features are truncated or end-padded to `max_frames`, then normalized as
-  `(x - normalization_mean) / (normalization_std * normalization_scale)` [io.py:preprocess_ast_waveform].
-- WAV input must be uncompressed with 2-byte samples; samples are scaled by `1 / 32768` [io.py:\_decode_pcm16_wav].
-- Preprocessing is a host-side NumPy/PyTorch boundary and is not JAX-jittable [io.py:preprocess_ast_waveform]; the
-  models themselves consume spectrograms only.
 
 ## Side Effects
 
-- `load_ast_wav` reads a local file from disk [io.py:\_decode_pcm16_wav].
-- `preprocess_ast_waveform` lazily imports `torch` and `torchaudio` (`compliance.kaldi.fbank`, `functional.resample`)
-  and raises `ImportError` pointing to the `audio` extra when missing [io.py:\_require_audio_dependencies].
+- `load_ast_wav` and `decode_pcm16_wav` read a local file from disk [io.py:decode_pcm16_wav].
 - Importing `audio.layers` and `audio.models` mutates module-level registries (see child contracts).
 
 ## Verification

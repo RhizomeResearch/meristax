@@ -129,6 +129,7 @@ The test suite (`tests/interop/test_onnx_export.py`) exports a tiny instance of 
 | Vision      | `vit`, `convnext`, `deq`, `attnet`, `fastervit`, `iformer`, `lowformer`, `mlla`, `mobilenetv3`, `partialformer`, `reduceformer`, `shvit`, `vssd`, `eomt`, `pmt`, `sam3` |
 | Language    | `text_transformer_encoder`, `causal_text_transformer`                                                                                                                   |
 | Audio       | `ast`                                                                                                                                                                   |
+| Multimodal  | `embeddinggemma2`, `embeddinggemma2_vision_tower`, `embeddinggemma2_audio_tower`                                                                                        |
 | Tabular     | `tabpfn`                                                                                                                                                                |
 | Time series | `t0`                                                                                                                                                                    |
 
@@ -158,5 +159,64 @@ Limits to keep in mind:
   release includes it.
 - Training-mode calls (`inference=False`) and traced `inference` values do not export, because they stage PRNG
   operations.
+
+## Export EmbeddingGemma 2 modularly
+
+A full `float32` `EmbeddingGemma2` graph (~2.77 GiB) exceeds protobuf's 2 GiB single-file limit, and opset-18 `Conv`
+does not support `bfloat16`. Export `EmbeddingGemma2` in `float32` with `implementation="xla"` as three modular seams—
+`encode_vision`, `encode_audio`, and `encode_with_embeds` (or `encode_text` alone for text-only deployments)—so each
+`.onnx` graph stays under 2 GiB and runs in ONNX Runtime without host-side splicing code:
+
+```python docs-test:requires=jax2onnx,onnxruntime
+import meristax.multimodal.models as mxmm
+
+eg2 = mxmm.EmbeddingGemma2(
+    text_config={
+        "vocab_size": 64,
+        "dim": 16,
+        "embedding_dim": 16,
+        "intermediate_size": 32,
+        "depth": 2,
+        "num_heads": 2,
+        "sliding_num_kv_heads": 1,
+        "sliding_head_dim": 8,
+        "full_num_kv_heads": 1,
+        "full_head_dim": 8,
+        "sliding_window": 4,
+        "ple_dim": 8,
+        "mrl_dims": (8, 16),
+        "sliding_window_block_size": 4,
+        "full_attention_chunk_size": 4,
+    },
+    vision_config=None,
+    audio_config=None,
+    key=jr.PRNGKey(7),
+)
+
+
+def encode_text_batch(input_ids, attention_mask):
+    return jax.vmap(lambda ids, m: eg2.encode_text(ids, m, truncate_dim=8, inference=True))(input_ids, attention_mask)
+
+
+eg2_onnx = to_onnx(
+    encode_text_batch,
+    inputs=[jax.ShapeDtypeStruct((1, 8), jnp.int32), jax.ShapeDtypeStruct((1, 8), jnp.bool_)],
+    opset=18,
+    input_names=["input_ids", "attention_mask"],
+    output_names=["embeddings"],
+)
+eg2_session = ort.InferenceSession(eg2_onnx.SerializeToString(), providers=["CPUExecutionProvider"])
+sample_ids = np.array([[2, 4, 5, 6, 1, 0, 0, 0]], dtype=np.int32)
+sample_mask = np.array([[True, True, True, True, True, False, False, False]], dtype=bool)
+(eg2_actual,) = eg2_session.run(["embeddings"], {"input_ids": sample_ids, "attention_mask": sample_mask})
+np.testing.assert_allclose(
+    eg2_actual, np.asarray(encode_text_batch(jnp.asarray(sample_ids), jnp.asarray(sample_mask))), atol=1e-4, rtol=0.0
+)
+```
+
+For full pretrained checkpoints, use the maintainer CLI
+(`models/export_embeddinggemma2_onnx.py --output-dir ... --verify-ort`), which validates against `"cudnn"` or quantized
+leaves, writes external data automatically if a custom graph exceeds 2 GiB, and checks ORT CPU parity within
+`atol = 1e-4`.
 
 For how the test inventory is organized, see [Testing](testing.md).

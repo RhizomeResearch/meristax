@@ -25,6 +25,10 @@ from ._typing import Path, PyTree
 from .config import ParamInfo
 from .paths import iter_param_leaves, key_path_to_path, path_to_str
 
+_TOWER_SCOPE_TAGS = frozenset(
+    {"multimodal.text", "multimodal.vision", "multimodal.audio"}
+)
+
 
 def make_tag_tree(
     tree: PyTree,
@@ -90,6 +94,15 @@ def make_param_info(
         depth = infer_depth_from_tags(tags, axis="block")
     if depth is None:
         depth = infer_depth_from_tags(tags, axis="stage")
+    tower_tags = tags & _TOWER_SCOPE_TAGS
+    if len(tower_tags) > 1:
+        raise ValueError(
+            f"Parameter {path_to_str(path)!r} carries multiple multimodal tower "
+            f"tags: {sorted(tower_tags)}."
+        )
+    depth_scope = (
+        next(iter(tower_tags)).removeprefix("multimodal.") if tower_tags else None
+    )
     path_string = path_to_str(path)
     return ParamInfo(
         path=path,
@@ -97,6 +110,7 @@ def make_param_info(
         tags=frozenset(tags),
         role=infer_role(tags),
         depth=depth,
+        depth_scope=depth_scope,
         is_array=eqx.is_array(leaf),
         is_inexact_array=eqx.is_inexact_array(leaf),
     )
@@ -159,11 +173,15 @@ def infer_role(tags: Iterable[str]) -> str:
         ("randlora", "randlora"),
         ("lora", "lora"),
         ("head", "head"),
+        ("multimodal.projector", "multimodal.projector"),
         ("attention.qkv", "attention.qkv"),
         ("attention.proj", "attention.proj"),
+        ("mlp.gate", "mlp.gate"),
+        ("mlp.up", "mlp.up"),
         ("mlp.hidden", "mlp.hidden"),
         ("mlp.fc1", "mlp.fc1"),
         ("mlp.fc2", "mlp.fc2"),
+        ("mlp.down", "mlp.down"),
         ("norm", "norm"),
         ("embedding.patch", "embedding.patch"),
         ("embedding.position", "embedding.position"),
@@ -171,6 +189,7 @@ def infer_role(tags: Iterable[str]) -> str:
         ("embedding.register_token", "embedding.register_token"),
         ("embedding.distillation_token", "embedding.distillation_token"),
         ("embedding.mask_token", "embedding.mask_token"),
+        ("embedding.stem", "embedding.stem"),
         ("embedding.token", "embedding.token"),
         ("block", "block"),
         ("quant.latent", "quant.latent"),

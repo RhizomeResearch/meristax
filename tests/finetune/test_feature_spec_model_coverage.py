@@ -96,7 +96,10 @@ def test_feature_contract_groups_support_jit_vmap_and_gradients(case):
 
     compiled = jax.jit(extract_one)(*invocation.args, invocation.key)
     batched = jax.jit(jax.vmap(extract_one))(
-        *(jnp.stack((arg, arg)) for arg in invocation.args),
+        *(
+            jax.tree.map(lambda a, b: jnp.stack((a, b)), arg, arg)
+            for arg in invocation.args
+        ),
         jr.split(invocation.key, 2),
     )
     # Compiled, because eager differentiation dispatches and compiles every
