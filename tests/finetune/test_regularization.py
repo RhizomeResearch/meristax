@@ -490,3 +490,109 @@ def test_cosine_distillation_has_defined_gradient_at_zero():
         )
     )(jnp.zeros_like(teacher))
     assert jnp.allclose(grad, -teacher / 1e-12)
+
+
+def test_regularizers_and_mixout_exclude_never_trainable_tags_without_buffer():
+    from meristax.core.parameters import tagged
+
+    class _Module(eqx.Module):
+        weight: jax.Array
+        frozen_quant: jax.Array = tagged("quant.frozen")
+        meta: jax.Array = tagged("peft.metadata", "lora")
+
+    anchor = _Module(
+        weight=jnp.array([1.0, 2.0, 3.0, 4.0]),
+        frozen_quant=jnp.array([10.0, 20.0]),
+        meta=jnp.array([5.0, 6.0]),
+    )
+    # Perturb only the never-trainable leaves (which intentionally lack "buffer").
+    perturbed_frozen = _Module(
+        weight=anchor.weight,
+        frozen_quant=anchor.frozen_quant + 7.0,
+        meta=anchor.meta + 9.0,
+    )
+    fisher = _Module(
+        weight=jnp.ones_like(anchor.weight),
+        frozen_quant=jnp.ones_like(anchor.frozen_quant),
+        meta=jnp.ones_like(anchor.meta),
+    )
+
+    assert mxft.l2_sp_loss(
+        perturbed_frozen, anchor, config=mxft.L2SPConfig(shared_mask="all")
+    ) == jnp.asarray(0.0)
+    assert mxft.ewc_loss(perturbed_frozen, anchor, fisher) == jnp.asarray(0.0)
+    assert mxft.adapter_norm_loss(
+        perturbed_frozen, tags=("lora", "quant.frozen")
+    ) == jnp.asarray(0.0)
+    delta_only_frozen = _Module(
+        weight=jnp.zeros_like(anchor.weight),
+        frozen_quant=jnp.ones_like(anchor.frozen_quant) * 3.0,
+        meta=jnp.ones_like(anchor.meta) * 4.0,
+    )
+    assert mxft.task_vector_norm_loss(delta_only_frozen) == jnp.asarray(0.0)
+
+    # Also verify custom tagger emitting "quant.frozen" without "buffer".
+    custom_model = {"trainable": jnp.array([2.0, 4.0]), "frozen": jnp.array([8.0, 9.0])}
+    custom_anchor = {
+        "trainable": jnp.array([2.0, 4.0]),
+        "frozen": jnp.array([0.0, 0.0]),
+    }
+    custom_fisher = {"trainable": jnp.ones(2), "frozen": jnp.ones(2)}
+
+    def frozen_tagger(path, leaf):
+        return (
+            frozenset({"quant.frozen", "lora"})
+            if path == ("frozen",)
+            else mxft.canonical_tags_for_path(path, leaf)
+        )
+
+    assert mxft.l2_sp_loss(
+        custom_model,
+        custom_anchor,
+        config=mxft.L2SPConfig(shared_mask="all"),
+        tagger=frozen_tagger,
+    ) == jnp.asarray(0.0)
+    assert mxft.ewc_loss(
+        custom_model, custom_anchor, custom_fisher, tagger=frozen_tagger
+    ) == jnp.asarray(0.0)
+    assert mxft.adapter_norm_loss(custom_model, tagger=frozen_tagger) == jnp.asarray(
+        0.0
+    )
+
+    # Mixout never mixes "quant.frozen" or "peft.metadata" leaves, while still mixing trainable weights.
+    moved = _Module(
+        weight=anchor.weight + 5.0,
+        frozen_quant=anchor.frozen_quant + 7.0,
+        meta=anchor.meta + 9.0,
+    )
+    mixed = mxft.mixout_tree(
+        moved, anchor, key=jax.random.PRNGKey(0), p=0.9, inference=False
+    )
+    assert jnp.array_equal(mixed.frozen_quant, moved.frozen_quant)
+    assert jnp.array_equal(mixed.meta, moved.meta)
+    assert not jnp.array_equal(mixed.weight, moved.weight)
+
+    custom_moved = {
+        "trainable": jnp.array([9.0, 11.0]),
+        "frozen": jnp.array([8.0, 9.0]),
+        "static_label": "unchanged",
+    }
+    custom_anchor_with_static = custom_anchor | {"static_label": "anchor"}
+    tagger_calls: list[tuple[str | int, ...]] = []
+
+    def counting_frozen_tagger(path, leaf):
+        tagger_calls.append(path)
+        return frozen_tagger(path, leaf)
+
+    mixed_custom = mxft.mixout_tree(
+        custom_moved,
+        custom_anchor_with_static,
+        key=jax.random.PRNGKey(0),
+        p=0.9,
+        inference=False,
+        tagger=counting_frozen_tagger,
+    )
+    assert jnp.array_equal(mixed_custom["frozen"], custom_moved["frozen"])
+    assert not jnp.array_equal(mixed_custom["trainable"], custom_moved["trainable"])
+    assert mixed_custom["static_label"] == "unchanged"
+    assert sorted(tagger_calls) == [("frozen",), ("trainable",)]

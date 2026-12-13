@@ -41,15 +41,17 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
 - `Attention`, `AttentionBlock`: imported from `meristax.core.layers.attention` and registered here as `attention` and
   `attentionblock`. `[attention.py:Attention]`, `[attention.py:AttentionBlock]`
 - `MaskedKeyAttention`: core `Attention` whose `_project_qkv(x, *, key=None, inference=None)` zeroes the key slice of
-  the fused qkv bias and accepts leading batch axes. A PEFT wrapper or per-layer quantization resolution wrapper
-  (`_is_resolution_wrapper`) on `qkv` is supported: the key bias is dropped from the innermost linear found through the
-  `base`/`layer` chain, and the projection goes through `_apply_module_last_dim`, so the wrapper's update and
-  key/inference handling apply as in core `Attention`. When `qkv` is wrapped by a non-resolution wrapper, the wrapper's
-  response to a zero input (taken with `inference=True`, so no key is needed) is also subtracted from the keys, so keys
-  carry no constant term: a scale/shift's shift never reaches them, and `merge_peft` or `merge_scale_shift` keep the
-  outputs. For LoRA, DoRA, IA3, VeRA and OFT that response is zero; for other non-affine wrappers it removes their
-  zero-input constant from the keys too. An unwrapped `qkv` (or a bare `_ResolvedLayer` wrapping an unwrapped linear)
-  skips that extra call. `[attention.py:MaskedKeyAttention]`, `[attention.py:MaskedKeyAttention._project_qkv]`,
+  the fused qkv bias and accepts leading batch axes. A PEFT wrapper, `ActQuantized` (`_is_act_quant_wrapper`), or
+  per-layer quantization resolution wrapper (`_is_resolution_wrapper`) on `qkv` is supported: the key bias is dropped
+  from the innermost linear found through the `base`/`layer` chain, and the projection goes through
+  `_apply_module_last_dim`, so the wrapper's update and key/inference handling apply as in core `Attention`. When `qkv`
+  is wrapped by a non-resolution/non-activation wrapper, the wrapper's response to a zero input (taken with
+  `inference=True`, stripping only `is_act_quant_wrapper` before the probe so `_ResolvedLayer` around `DoRALinear` stays
+  intact under `QDoRA + A`) is also subtracted from the keys, so keys carry no constant term: a scale/shift's shift
+  never reaches them, and `merge_peft` or `merge_scale_shift` keep the outputs. For LoRA, DoRA, IA3, VeRA and OFT that
+  response is zero; for other non-affine wrappers it removes their zero-input constant from the keys too. An unwrapped
+  `qkv` (or a bare `_ResolvedLayer` / `ActQuantized` wrapping an unwrapped linear) skips that extra call.
+  `[attention.py:MaskedKeyAttention]`, `[attention.py:MaskedKeyAttention._project_qkv]`,
   `[attention.py:_without_key_bias]`
 - Token-sequence (`[seqlen, dim]`) attention: `WindowedAttention` (Swin-v2 MLP relative position bias), `MMSA` (mixed
   multi-head self-attention with head-mixing projections), `SQA` (single-query attention,
@@ -96,11 +98,12 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
   81-97): an `SEModule` on the activated depthwise or fused output, squeezing to `make_divisible(mid_channels // 4, 8)`
   channels with a ReLU and gating with a hard sigmoid. LowFormer's MBConv has no SE.
 - Model-specific blocks: `IFormerStem`, `IFormerBlock`, `ConvNeXtBlock` (V1 by default, V2 with
-  `use_grn=True, init_values=None`), `PartialConv2d`, `FasterNetBlock`, `GLUConv`, `ATConv`, `ATConvBlock`, `S2Mixer`,
-  `ShiftNeck`, `ShiftFFN`, `FreeNetBlock`. `[convolution.py:ConvNeXtBlock]`, `[convolution.py:FasterNetBlock]`,
-  `[convolution.py:ATConvBlock]`, `[convolution.py:FreeNetBlock]`. `ATConvBlock`'s GLU is
-  `int(2 * int(channels * exp_rate) / 3)` wide, as the official AttNet block (price112/Attentive-Convolution
-  `models/AttNet.py` lines 171-172 at ffbc46d).
+  `use_grn=True, init_values=None`; implements `_one_sided_input_children()` returning `("pwconv2",)` iff
+  `isinstance(self.grn, eqx.nn.Identity)` and `is_one_sided_activation(self.act)`), `PartialConv2d`, `FasterNetBlock`,
+  `GLUConv`, `ATConv`, `ATConvBlock`, `S2Mixer`, `ShiftNeck`, `ShiftFFN`, `FreeNetBlock`.
+  `[convolution.py:ConvNeXtBlock]`, `[convolution.py:FasterNetBlock]`, `[convolution.py:ATConvBlock]`,
+  `[convolution.py:FreeNetBlock]`. `ATConvBlock`'s GLU is `int(2 * int(channels * exp_rate) / 3)` wide, as the official
+  AttNet block (price112/Attentive-Convolution `models/AttNet.py` lines 171-172 at ffbc46d).
 - GhostNetV3 reparameterizable blocks: `GenericGhostModule`, `GhostBottleneck`; `update_ghostnet(model)` writes fused
   inference kernels while keeping training branches, `finalize_ghostnet(model)` fuses, drops training branches, and sets
   `inference=True`. `[convolution.py:GenericGhostModule]`, `[convolution.py:GhostBottleneck]`,

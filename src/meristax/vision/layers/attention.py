@@ -9,7 +9,7 @@ from einops import rearrange, reduce
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from meristax.core._prng import site_key, split_for_mode
-from meristax.core._quantize import is_resolution_wrapper
+from meristax.core._quantize import is_act_quant_wrapper, is_resolution_wrapper
 from meristax.core.layers._apply import _apply_linear, _apply_module_last_dim
 from meristax.core.layers._registry import make_get, make_register
 from meristax.core.layers.activation import get_act
@@ -73,20 +73,23 @@ class MaskedKeyAttention(Attention):
     ) -> jax.Array:
         qkv = _without_key_bias(self.qkv, self.dim)
         y = _apply_module_last_dim(qkv, x, key=key, inference=inference)
-        inner = qkv.layer if is_resolution_wrapper(qkv) else qkv
+        probe_qkv = qkv.layer if is_act_quant_wrapper(qkv) else qkv
+        inner = probe_qkv.layer if is_resolution_wrapper(probe_qkv) else probe_qkv
         if not hasattr(inner, "base"):
             return y
         # Taken in inference mode, the constant needs no key and does not
-        # depend on dropout.
+        # depend on dropout. Stripping only the outer ActQuantized wrapper
+        # keeps _ResolvedLayer intact for quantized DoRA/LoRA while avoiding
+        # quantizing the synthetic all-zero bias probe.
         constant = _apply_module_last_dim(
-            qkv, jnp.zeros((1, x.shape[-1]), x.dtype), inference=True
+            probe_qkv, jnp.zeros((1, x.shape[-1]), x.dtype), inference=True
         )[0]
         keys = slice(self.dim, 2 * self.dim)
         return y.at[..., keys].subtract(constant[keys].astype(y.dtype))
 
 
 def _without_key_bias(module: eqx.Module, width: int) -> eqx.Module:
-    if is_resolution_wrapper(module):
+    if is_act_quant_wrapper(module) or is_resolution_wrapper(module):
         return eqx.tree_at(
             lambda wrapper: wrapper.layer,
             module,

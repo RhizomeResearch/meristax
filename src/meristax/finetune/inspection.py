@@ -14,7 +14,9 @@ from meristax.core._quantize import (
     _try_get_path,
     extract_quantization_fingerprint,
     is_fake_quantized,
+    is_learned_quantizer,
     is_qarray,
+    is_static_quantizer,
     logical_param_count,
 )
 
@@ -239,6 +241,10 @@ def _frozen_param_count(
                     return 0
                 seen_qarrays.add(container_path)
                 return math.prod(container.logical_shape)
+            if is_static_quantizer(container):
+                return 0
+            if is_learned_quantizer(container) and info.path[-1] == "base_scale":
+                return 0
         if (
             len(info.path) >= 2
             and info.path[-2] == "quantizer"

@@ -1,7 +1,7 @@
 import dataclasses
 import math
 from collections.abc import Callable
-from typing import Literal
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -11,6 +11,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from meristax.core._prng import split_for_mode
 from meristax.core.layers._apply import _apply_linear, _apply_module_last_dim
+from meristax.core.layers._quantize import AttentionActQuant, _apply_act_quant
 from meristax.core.layers._registry import make_get, make_register
 from meristax.core.layers.activation import get_act
 from meristax.core.layers.dropout import DropPathAdd, split_drop_path
@@ -88,6 +89,122 @@ def _check_cudnn_dropout(
         )
 
 
+def _check_cudnn_act_quant(act_quant: AttentionActQuant | None) -> None:
+    """Reject cuDNN fused attention when activation quantization is active."""
+    if act_quant is not None:
+        raise ValueError(
+            "implementation='cudnn' does not support active attention activation "
+            "quantization (act_quant); switch back to XLA via "
+            "`with_attention_implementation(model, 'xla')`."
+        )
+
+
+def _validate_chunked_probs_quantizer(
+    probs_q: Any,
+    *,
+    total_elements: int | None,
+) -> int | None:
+    """Validate an attention ``probs`` quantizer for chunked execution and return logical ``n_group``."""
+    if probs_q is None or getattr(probs_q, "_is_calibration_probe", False):
+        return None
+    cls_name = type(probs_q).__name__
+    spec = getattr(probs_q, "spec", None)
+    if cls_name == "DynamicQuantizer" and spec is not None:
+        gran = spec.encoding.scales[0].granularity
+        gran_name = type(gran).__name__
+        if gran_name == "Tensor":
+            raise ValueError(
+                "Chunked attention does not support DynamicQuantizer(Tensor()) on probs "
+                "because dynamic per-tensor scales depend on all query chunks; use "
+                "per-token dynamic quantization or static/learned per-tensor quantization."
+            )
+        if gran_name == "Channel" and (
+            gran.reduce_axes is None or -2 in gran.reduce_axes
+        ):
+            raise ValueError(
+                "Chunked attention does not support DynamicQuantizer reducing over the "
+                "query axis on probs; reduce over the key axis (-1) instead."
+            )
+        if gran_name == "Block" and (gran.axis == -2 or -2 in (gran.reduce_axes or ())):
+            raise ValueError(
+                "Chunked attention does not support query-axis Block DynamicQuantizer on probs."
+            )
+        if gran_name == "Block2D" and (
+            -2 in gran.axes or -2 in (gran.reduce_axes or ())
+        ):
+            raise ValueError(
+                "Chunked attention does not support query-axis Block2D DynamicQuantizer on probs."
+            )
+    if cls_name in ("StaticQuantizer", "LearnedQuantizer"):
+        scale_arr = (
+            getattr(probs_q, "scale", None)
+            if cls_name == "StaticQuantizer"
+            else getattr(probs_q, "raw_scale", None)
+        )
+        if (
+            scale_arr is not None
+            and getattr(scale_arr, "ndim", 0) >= 2
+            and scale_arr.shape[-2] != 1
+        ):
+            raise ValueError(
+                f"Chunked attention does not support query-axis-varying {cls_name} "
+                f"scales on probs (got scale shape {tuple(scale_arr.shape)})."
+            )
+    if cls_name == "LearnedQuantizer":
+        if total_elements is None:
+            raise ValueError(
+                "Chunked attention with LearnedQuantizer on probs requires concrete "
+                "integer sequence/batch dimensions to compute logical n_group."
+            )
+        if total_elements == 0:
+            return None
+        raw_scale = getattr(probs_q, "raw_scale", None)
+        raw_size = 1 if raw_scale is None else int(raw_scale.size)
+        if raw_size <= 0 or total_elements % raw_size != 0:
+            raise ValueError(
+                f"Chunked attention probs logical size ({total_elements}) is not "
+                f"divisible by LearnedQuantizer.raw_scale.size ({raw_size})."
+            )
+        return total_elements // raw_size
+    return None
+
+
+def _unfused_dot_product_attention(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    *,
+    head_dim: int,
+    out_dtype: jnp.dtype,
+    allowed: jax.Array | None = None,
+    bias: jax.Array | None = None,
+    attn_drop: Callable[..., jax.Array] | None = None,
+    inference: bool | None = None,
+    key: PRNGKeyArray | None = None,
+    preferred_element_type: jnp.dtype = jnp.float32,
+    use_ellipsis: bool = True,
+    act_quant: AttentionActQuant | None = None,
+) -> jax.Array:
+    """Shared unfused XLA scaled dot-product attention for Attention, CrossAttention, and PrefixAttention."""
+    if act_quant is not None:
+        q = _apply_act_quant(act_quant.q, q)
+        k = _apply_act_quant(act_quant.k, k)
+        v = _apply_act_quant(act_quant.v, v)
+    qk_sub = "...hqd,...hkd->...hqk" if use_ellipsis else "hqd,hkd->hqk"
+    pv_sub = "...hqk,...hkd->...hqd" if use_ellipsis else "hqk,hkd->hqd"
+    attn = jnp.einsum(
+        qk_sub, q, k, preferred_element_type=preferred_element_type
+    ) / jnp.sqrt(head_dim)
+    if bias is not None:
+        attn = attn + jnp.asarray(bias, preferred_element_type)
+    attn = jax.nn.softmax(attn, axis=-1, where=allowed).astype(out_dtype)
+    if act_quant is not None and act_quant.probs is not None:
+        attn = _apply_act_quant(act_quant.probs, attn, valid_mask=allowed)
+    if attn_drop is not None:
+        attn = attn_drop(attn, inference=inference, key=key)
+    return jnp.einsum(pv_sub, attn, v)
+
+
 def _prepare_chunked_mask(
     allowed: jax.Array,
     *,
@@ -138,6 +255,7 @@ def chunked_attention(
     chunk_size: int,
     scale: float | None = None,
     inference: bool | None = True,
+    act_quant: AttentionActQuant | None = None,
 ) -> jax.Array:
     """Memory-bounded XLA dot-product attention over ``(*leading, heads, seq, head_dim)``.
 
@@ -183,6 +301,21 @@ def chunked_attention(
 
     groups = q_heads // kv_heads
     batch = math.prod(leading)
+    probs_n_group: int | None = None
+    if act_quant is not None:
+        concrete_dims = all(
+            type(d) is int for d in (*leading, q_heads, query_len, key_len)
+        )
+        total_elements = (
+            batch * q_heads * query_len * key_len if concrete_dims else None
+        )
+        probs_n_group = _validate_chunked_probs_quantizer(
+            act_quant.probs, total_elements=total_elements
+        )
+        q = _apply_act_quant(act_quant.q, q)
+        k = _apply_act_quant(act_quant.k, k)
+        v = _apply_act_quant(act_quant.v, v)
+
     q_5d = q.reshape(batch, kv_heads, groups, query_len, head_dim)
     k_4d = k.reshape(batch, kv_heads, key_len, head_dim)
     v_4d = v.reshape(batch, kv_heads, key_len, value_dim)
@@ -200,13 +333,39 @@ def chunked_attention(
     )
     resolved_scale = head_dim**-0.5 if scale is None else float(scale)
 
-    def attend(q_chunk: jax.Array, mask_chunk: jax.Array | None) -> jax.Array:
+    def attend(
+        q_chunk: jax.Array,
+        mask_chunk: jax.Array | None,
+        tail_mask: jax.Array | None = None,
+    ) -> jax.Array:
         logits = jnp.einsum(
             "bhgqd,bhkd->bhgqk", q_chunk, k_4d, preferred_element_type=jnp.float32
         )
         if resolved_scale != 1.0:
             logits = logits * jnp.asarray(resolved_scale, dtype=jnp.float32)
         weights = jax.nn.softmax(logits, axis=-1, where=mask_chunk).astype(v_4d.dtype)
+        if act_quant is not None and act_quant.probs is not None:
+            q_chunk_len = weights.shape[3]
+            weights_4d = weights.reshape(batch, q_heads, q_chunk_len, key_len)
+            valid_mask_4d: jax.Array | None = None
+            if mask_chunk is not None:
+                valid_mask_4d = mask_chunk.reshape(
+                    batch,
+                    mask_chunk.shape[1] * mask_chunk.shape[2],
+                    mask_chunk.shape[3],
+                    key_len,
+                )
+            if tail_mask is not None:
+                valid_mask_4d = (
+                    tail_mask if valid_mask_4d is None else (valid_mask_4d & tail_mask)
+                )
+            weights_4d = _apply_act_quant(
+                act_quant.probs,
+                weights_4d,
+                n_group=probs_n_group,
+                valid_mask=valid_mask_4d,
+            )
+            weights = weights_4d.reshape(batch, kv_heads, groups, q_chunk_len, key_len)
         return jnp.einsum("bhgqk,bhkd->bhgqd", weights, v_4d)
 
     if query_len <= chunk_size:
@@ -221,6 +380,8 @@ def chunked_attention(
     q_chunks = jnp.moveaxis(
         q_5d.reshape(batch, kv_heads, groups, num_chunks, chunk_size, head_dim), 3, 0
     )
+
+    need_tail_mask = act_quant is not None and act_quant.probs is not None and pad_q > 0
 
     if mask_5d is not None and mask_5d.shape[3] == query_len:
         if pad_q > 0:
@@ -242,11 +403,47 @@ def chunked_attention(
             0,
         )
 
-        def chunk_body(pair: tuple[jax.Array, jax.Array]) -> jax.Array:
-            return attend(pair[0], pair[1])
+        if need_tail_mask:
+            chunk_ids = jnp.arange(num_chunks, dtype=jnp.int32)
 
-        body = jax.checkpoint(chunk_body) if inference is False else chunk_body
-        out_chunks = jax.lax.map(body, (q_chunks, mask_chunks))
+            def chunk_body_tail(
+                triple: tuple[jax.Array, jax.Array, jax.Array],
+            ) -> jax.Array:
+                q_c, m_c, cid = triple
+                q_idx = cid * chunk_size + jnp.arange(chunk_size, dtype=jnp.int32)
+                t_mask = (q_idx < query_len)[None, None, :, None]
+                return attend(q_c, m_c, t_mask)
+
+            body = (
+                jax.checkpoint(chunk_body_tail)
+                if inference is False
+                else chunk_body_tail
+            )
+            out_chunks = jax.lax.map(body, (q_chunks, mask_chunks, chunk_ids))
+        else:
+
+            def chunk_body(pair: tuple[jax.Array, jax.Array]) -> jax.Array:
+                return attend(pair[0], pair[1])
+
+            body = jax.checkpoint(chunk_body) if inference is False else chunk_body
+            out_chunks = jax.lax.map(body, (q_chunks, mask_chunks))
+    elif need_tail_mask:
+        chunk_ids = jnp.arange(num_chunks, dtype=jnp.int32)
+
+        def chunk_body_static_mask_tail(
+            pair: tuple[jax.Array, jax.Array],
+        ) -> jax.Array:
+            q_c, cid = pair
+            q_idx = cid * chunk_size + jnp.arange(chunk_size, dtype=jnp.int32)
+            t_mask = (q_idx < query_len)[None, None, :, None]
+            return attend(q_c, mask_5d, t_mask)
+
+        body = (
+            jax.checkpoint(chunk_body_static_mask_tail)
+            if inference is False
+            else chunk_body_static_mask_tail
+        )
+        out_chunks = jax.lax.map(body, (q_chunks, chunk_ids))
     else:
 
         def chunk_body_static_mask(q_chunk: jax.Array) -> jax.Array:
@@ -386,6 +583,8 @@ def with_attention_implementation[Model](
     def switch(node):
         if not is_attention(node):
             return node
+        if implementation == "cudnn":
+            _check_cudnn_act_quant(getattr(node, "act_quant", None))
         # tree_at cannot replace static fields, and copy.copy returns the same
         # module, so rebuild the instance as Equinox's unflattening does.
         switched = object.__new__(type(node))
@@ -424,6 +623,7 @@ class Attention(eqx.Module):
     k_norm: eqx.Module
     attn_drop: eqx.nn.Dropout
     proj_drop: eqx.nn.Dropout
+    act_quant: AttentionActQuant | None
 
     def __init__(
         self,
@@ -465,6 +665,7 @@ class Attention(eqx.Module):
         )
         self.attn_drop = eqx.nn.Dropout(attn_drop)
         self.proj_drop = eqx.nn.Dropout(proj_drop)
+        self.act_quant = None
 
     def __call__(
         self,
@@ -500,15 +701,24 @@ class Attention(eqx.Module):
                 shape=(*q.shape[:-1], k.shape[-2]),
             )
         if self.implementation == "cudnn":
+            _check_cudnn_act_quant(self.act_quant)
             _check_cudnn_dropout(self.attn_drop, inference)
             x = _fused_attention(q, k, v, allowed)
         else:
-            attn = jnp.einsum(
-                "...hqd,...hkd->...hqk", q, k, preferred_element_type=jnp.float32
-            ) / jnp.sqrt(self.head_dim)
-            attn = jax.nn.softmax(attn, axis=-1, where=allowed).astype(x.dtype)
-            attn = self.attn_drop(attn, inference=inference, key=key1)
-            x = jnp.einsum("...hqk,...hkd->...hqd", attn, v)
+            x = _unfused_dot_product_attention(
+                q,
+                k,
+                v,
+                head_dim=self.head_dim,
+                out_dtype=x.dtype,
+                allowed=allowed,
+                attn_drop=self.attn_drop,
+                inference=inference,
+                key=key1,
+                preferred_element_type=jnp.float32,
+                use_ellipsis=True,
+                act_quant=self.act_quant,
+            )
 
         x = jnp.swapaxes(x, -3, -2).reshape(*x.shape[:-3], x.shape[-2], self.dim)
         x = _apply_module_last_dim(self.proj, x, key=key, inference=inference, site=1)
@@ -565,6 +775,7 @@ class CrossAttention(eqx.Module):
     k: eqx.nn.Linear
     v: eqx.nn.Linear
     proj: eqx.nn.Linear
+    act_quant: AttentionActQuant | None
 
     def __init__(
         self,
@@ -595,6 +806,7 @@ class CrossAttention(eqx.Module):
         self.k = eqx.nn.Linear(kv_dim, internal_dim, key=key_k)
         self.v = eqx.nn.Linear(kv_dim, internal_dim, key=key_v)
         self.proj = eqx.nn.Linear(internal_dim, dim, key=key_proj)
+        self.act_quant = None
 
     @property
     def head_dim(self) -> int:
@@ -629,15 +841,21 @@ class CrossAttention(eqx.Module):
                 (self.num_heads, x.shape[0], context.shape[0]),
             )
         if self.implementation == "cudnn":
+            _check_cudnn_act_quant(self.act_quant)
             out = _fused_attention(q, k, v, allowed, bias=bias)
         else:
-            logits = jnp.einsum(
-                "hqd,hkd->hqk", q, k, preferred_element_type=jnp.float32
-            ) / jnp.sqrt(self.head_dim)
-            if bias is not None:
-                logits = logits + jnp.asarray(bias, jnp.float32)
-            weights = jax.nn.softmax(logits, axis=-1, where=allowed).astype(x.dtype)
-            out = jnp.einsum("hqk,hkd->hqd", weights, v)
+            out = _unfused_dot_product_attention(
+                q,
+                k,
+                v,
+                head_dim=self.head_dim,
+                out_dtype=x.dtype,
+                allowed=allowed,
+                bias=bias,
+                preferred_element_type=jnp.float32,
+                use_ellipsis=False,
+                act_quant=self.act_quant,
+            )
 
         out = jnp.swapaxes(out, 0, 1).reshape(x.shape[0], self.internal_dim)
         return _apply_linear(self.proj, out, key=key, inference=inference, site=3)

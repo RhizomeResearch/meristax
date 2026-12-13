@@ -42,13 +42,14 @@ pick a method:
 ## Infrastructure
 
 - [Checkpoints](checkpoints.md): saving, inspecting, and loading models with digest verification and resource limits.
-- [Quantization](quantization.md): weight-only QAT and fixed-code scale tuning, QLoRA, QDoRA, LoftQ, and packed
-  quantized checkpoints.
+- [Quantization](quantization.md): weight and activation quantization (`W8A8`/`W4A8`), streaming activation calibration,
+  QAT and fixed-code scale tuning, QLoRA, QDoRA, LoftQ, and packed quantized checkpoints.
 - [Customization and registries](customization.md): registering custom layers and models, `BlockChunk`, and model
   variants.
 - [Mixed precision](precision.md): `bfloat16` inference and training, EMA, numerically sensitive operations, and cuDNN
   attention.
-- [ONNX export](export.md): exporting feature extractors with `jax2onnx`.
+- [ONNX export](export.md): profile validation, float and quantized (>2 GiB) export, and dual-pass ONNX Runtime
+  verification with `meristax.onnx`.
 
 ## Project Policies
 

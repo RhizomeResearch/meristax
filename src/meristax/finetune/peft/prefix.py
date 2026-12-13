@@ -12,9 +12,17 @@ import jax.random as jr
 import jax.tree_util as jtu
 
 from meristax.core._prng import split_optional_key
-from meristax.core._quantize import logical_weight_dtype
-from meristax.core.layers._apply import _apply_module_last_dim
-from meristax.core.layers.attention import _check_cudnn_dropout, _fused_attention
+from meristax.core.layers._apply import (
+    _apply_module_last_dim,
+    _layer_compute_dtype,
+    _unwrap_layer,
+)
+from meristax.core.layers.attention import (
+    _check_cudnn_act_quant,
+    _check_cudnn_dropout,
+    _fused_attention,
+    _unfused_dot_product_attention,
+)
 from meristax.core.layers.rotary import RotaryFactors, apply_rotary_qk
 
 from .._typing import Path, PyTree
@@ -170,22 +178,28 @@ class PrefixAttention(eqx.Module):
 
         allowed = None if mask is None else mask != 0
         attn_drop = getattr(self.base, "attn_drop", None)
+        act_quant = getattr(self.base, "act_quant", None)
         if getattr(self.base, "implementation", "xla") == "cudnn":
             _check_cudnn_dropout(attn_drop, inference)
+            _check_cudnn_act_quant(act_quant)
             y = _fused_attention(q, k, v, allowed)
         else:
-            attn = jnp.einsum(
-                "...hqd,...hkd->...hqk",
+            y = _unfused_dot_product_attention(
                 q,
                 k,
+                v,
+                head_dim=self.head_dim,
+                out_dtype=x.dtype,
+                allowed=allowed,
+                attn_drop=attn_drop,
+                inference=inference,
+                key=key1,
                 preferred_element_type=jnp.promote_types(
                     jnp.result_type(q, k), jnp.float32
                 ),
+                use_ellipsis=True,
+                act_quant=act_quant,
             )
-            attn = attn / jnp.sqrt(self.head_dim)
-            attn = jax.nn.softmax(attn, axis=-1, where=allowed).astype(x.dtype)
-            attn = _call_dropout(attn_drop, attn, inference, key1)
-            y = jnp.einsum("...hqk,...hkd->...hqd", attn, v)
 
         y = jnp.swapaxes(y, -3, -2).reshape(*x.shape[:-1], -1)
         projection = getattr(self.base, "proj", None)
@@ -385,12 +399,12 @@ def _prefix_attention_paths(model: PyTree) -> tuple[Path, ...]:
 def _is_supported_attention(module) -> bool:
     if isinstance(module, PrefixAttention):
         return True
+    qkv = _unwrap_layer(getattr(module, "qkv", None))
+    proj = _unwrap_layer(getattr(module, "proj", None))
     return (
-        hasattr(module, "qkv")
-        and hasattr(module, "proj")
-        and isinstance(module.qkv, eqx.nn.Linear)
-        and isinstance(module.proj, eqx.nn.Linear)
-        and module.qkv.out_features % 3 == 0
+        isinstance(qkv, eqx.nn.Linear)
+        and isinstance(proj, eqx.nn.Linear)
+        and qkv.out_features % 3 == 0
     )
 
 
@@ -400,11 +414,12 @@ def _init_prefix(
     init_std: float,
     key: jax.Array,
 ) -> jax.Array:
+    qkv = _unwrap_layer(module.qkv)
     return (
         jr.normal(
             key,
-            (num_tokens, module.qkv.in_features),
-            dtype=logical_weight_dtype(module.qkv.weight),
+            (num_tokens, qkv.in_features),
+            dtype=_layer_compute_dtype(module.qkv),
         )
         * init_std
     )
@@ -417,14 +432,15 @@ def _init_prefix_projection(
 ) -> PrefixProjection | None:
     if not config.prefix_projection:
         return None
+    qkv = _unwrap_layer(module.qkv)
     num_heads, head_dim = _attention_shape(module)
     hidden_dim = (
-        module.qkv.in_features
+        qkv.in_features
         if config.projection_hidden_dim == "model_dim"
         else int(config.projection_hidden_dim)
     )
     return PrefixProjection(
-        module.qkv.in_features,
+        qkv.in_features,
         hidden_dim,
         num_heads,
         head_dim,
@@ -450,12 +466,13 @@ def _init_projection_linear(
 def _attention_shape(module) -> tuple[int, int]:
     if isinstance(module, PrefixAttention):
         return module.num_heads, module.head_dim
-    qkv_dim = module.qkv.out_features // 3
+    qkv = _unwrap_layer(module.qkv)
+    qkv_dim = qkv.out_features // 3
     num_heads = int(getattr(module, "num_heads", 1))
     head_dim = int(getattr(module, "head_dim", qkv_dim // num_heads))
     if num_heads * head_dim != qkv_dim:
         raise ValueError(
-            f"Unsupported attention projection shape: qkv output {module.qkv.out_features}."
+            f"Unsupported attention projection shape: qkv output {qkv.out_features}."
         )
     return num_heads, head_dim
 

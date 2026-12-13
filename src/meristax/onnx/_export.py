@@ -1,0 +1,308 @@
+"""Unified float and quantized ONNX export with >2 GiB external-data staging."""
+
+from __future__ import annotations
+
+import importlib.metadata
+import os
+import tempfile
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+import equinox as eqx
+import jax.tree_util as jtu
+
+from meristax import __version__
+from meristax._io import atomic_file
+from meristax.core._quantize import (
+    extract_quantization_fingerprint,
+    has_quantized_nodes,
+    is_qarray,
+    resolve_unwrapped,
+)
+from meristax.core.paths import tensor_name
+
+from ._profiles import OnnxProfileName, validate_onnx_profile
+
+type ExportProfileArg = Literal["auto", "plain_onnx", "onnx_qdq", "ort_cpu"]
+
+_DEFAULT_EXTERNAL_DATA_THRESHOLD = 1_932_735_283  # 2 GiB - 64 MiB safety margin
+_EXTERNAL_DATA_SIZE_THRESHOLD = 1024
+
+
+def _import_onnx_deps() -> tuple[Any, Any, Any]:
+    missing: list[str] = []
+    deps: list[Any] = []
+    first_exc: ImportError | None = None
+    for mod_name in ("jax2onnx", "onnx", "onnx_ir"):
+        try:
+            deps.append(__import__(mod_name))
+        except ImportError as exc:
+            missing.append(mod_name)
+            if first_exc is None:
+                first_exc = exc
+    if missing:
+        raise ImportError(
+            f"meristax.onnx.export_onnx requires {', '.join(missing)}. "
+            "Install Meristax with the 'onnx' extra "
+            '(for example, pip install "meristax[onnx]").'
+        ) from first_exc
+    return deps[0], deps[1], deps[2]
+
+
+def _estimate_ir_constant_bytes(ir_model: Any, onnx_ir: Any) -> int:
+    """Recursively sum constant tensor bytes across initializers, subgraphs, and functions."""
+    seen: set[int] = set()
+    total = 0
+
+    def _add_tensor(tensor: Any) -> None:
+        nonlocal total
+        if tensor is None:
+            return
+        tid = id(tensor)
+        if tid in seen:
+            return
+        seen.add(tid)
+        total += int(getattr(tensor, "nbytes", 0))
+
+    def _walk_nodes(nodes: Any) -> None:
+        for node in nodes:
+            for attr in node.attributes.values():
+                attr_type = attr.type
+                if attr_type == onnx_ir.AttributeType.TENSOR:
+                    _add_tensor(attr.value)
+                elif attr_type == onnx_ir.AttributeType.TENSORS and attr.value:
+                    for tensor in attr.value:
+                        _add_tensor(tensor)
+                elif (
+                    attr_type == onnx_ir.AttributeType.GRAPH and attr.value is not None
+                ):
+                    _walk_graph(attr.value)
+                elif attr_type == onnx_ir.AttributeType.GRAPHS and attr.value:
+                    for subgraph in attr.value:
+                        _walk_graph(subgraph)
+
+    def _walk_graph(graph: Any) -> None:
+        for val in graph.initializers.values():
+            _add_tensor(getattr(val, "const_value", None))
+        _walk_nodes(graph)
+
+    _walk_graph(ir_model.graph)
+    for func in ir_model.functions.values():
+        _walk_nodes(func)
+    return total
+
+
+def _collect_qarray_state_inputs(model: eqx.Module, jax2onnx: Any) -> list[Any]:
+    seen_ids: set[int] = set()
+    state_inputs: list[Any] = []
+    for key_path, leaf in jtu.tree_leaves_with_path(model, is_leaf=is_qarray):
+        if is_qarray(leaf) and leaf.values is not None and leaf.values.size > 0:
+            arr_id = id(leaf.values)
+            if arr_id in seen_ids:
+                continue
+            seen_ids.add(arr_id)
+            state_inputs.append(
+                jax2onnx.StateInput(
+                    leaf.values,
+                    name=f"mx_q_{len(state_inputs)}",
+                    metadata={"meristax.path": tensor_name(key_path)},
+                    overridable=False,
+                )
+            )
+    return state_inputs
+
+
+def export_onnx(
+    model: eqx.Module,
+    fn: Callable[..., Any],
+    *,
+    inputs: Sequence[Any],
+    output_path: str | os.PathLike[str] | None = None,
+    profile: ExportProfileArg = "auto",
+    opset: int = 21,
+    external_data_threshold: int = _DEFAULT_EXTERNAL_DATA_THRESHOLD,
+    input_names: Sequence[str] | None = None,
+    output_names: Sequence[str] | None = None,
+    model_name: str | None = None,
+    **to_onnx_kwargs: Any,
+) -> Any:
+    """Trace *fn(model, *inputs)* to ONNX, returning a ``ModelProto`` or written ``Path``.
+
+    Pure-float models never import ``lignax``. Quantized models under
+    ``mode="qdq"`` lift deduplicated non-empty ``QArray.values`` via
+    ``jax2onnx.StateInput(..., overridable=False)`` so scales fold into 0D/1D
+    constants while weights remain un-folded ``DequantizeLinear`` inputs.
+    """
+    if profile not in ("auto", "plain_onnx", "onnx_qdq", "ort_cpu"):
+        raise ValueError(
+            f"profile must be 'auto', 'plain_onnx', 'onnx_qdq', or 'ort_cpu', got {profile!r}."
+        )
+    if type(opset) is not int or opset < 1:
+        raise ValueError(f"opset must be a positive int, got {opset!r}.")
+    if type(external_data_threshold) is not int or external_data_threshold <= 0:
+        raise ValueError(
+            f"external_data_threshold must be a positive int, got {external_data_threshold!r}."
+        )
+    if "return_mode" in to_onnx_kwargs:
+        raise ValueError(
+            "Do not pass return_mode in to_onnx_kwargs; export_onnx manages IR conversion."
+        )
+
+    jax2onnx, _onnx, onnx_ir = _import_onnx_deps()
+    from jax2onnx.plugins import plugin_system
+
+    plugin_system.import_all_plugins()
+    has_qdq_plugins = (
+        "lignax.dequantize_linear" in plugin_system.PLUGIN_REGISTRY
+        and "lignax.quantize_dequantize_linear" in plugin_system.PLUGIN_REGISTRY
+    )
+
+    quantized = has_quantized_nodes(model)
+    resolved_profile: OnnxProfileName
+    if profile == "auto":
+        if quantized:
+            qdq_report = validate_onnx_profile(
+                model, "onnx_qdq", opset=opset, allow_unconverted=False
+            )
+            if qdq_report.ok and has_qdq_plugins:
+                resolved_profile = "onnx_qdq"
+            else:
+                resolved_profile = "plain_onnx"
+                validate_onnx_profile(
+                    model, "plain_onnx", opset=opset, allow_unconverted=False
+                ).raise_for_issues()
+        else:
+            resolved_profile = "plain_onnx"
+            validate_onnx_profile(
+                model, "plain_onnx", opset=opset, allow_unconverted=False
+            ).raise_for_issues()
+    else:
+        resolved_profile = profile
+        validate_onnx_profile(
+            model, resolved_profile, opset=opset, allow_unconverted=False
+        ).raise_for_issues()
+
+    lowering_mode = "plain_onnx" if resolved_profile == "plain_onnx" else "qdq"
+    if lowering_mode == "qdq" and quantized and not has_qdq_plugins:
+        raise RuntimeError(
+            f"Profile {resolved_profile!r} requires jax2onnx plugins for "
+            "'lignax.dequantize_linear' and 'lignax.quantize_dequantize_linear', "
+            "which are not registered in jax2onnx.plugins.plugin_system.PLUGIN_REGISTRY; "
+            "pass profile='plain_onnx' or install a jax2onnx version with lignax Q/DQ support."
+        )
+
+    trace_kwargs: dict[str, Any] = dict(to_onnx_kwargs)
+    if input_names is not None:
+        trace_kwargs["input_names"] = list(input_names)
+    if output_names is not None:
+        trace_kwargs["output_names"] = list(output_names)
+
+    if not quantized:
+        traced_fn: Any = jtu.Partial(fn, model)
+        state_inputs: list[Any] | None = None
+    else:
+        import lignax
+
+        state_inputs = (
+            _collect_qarray_state_inputs(model, jax2onnx)
+            if lowering_mode == "qdq"
+            else None
+        )
+        if state_inputs:
+            trace_kwargs["state"] = state_inputs
+            trace_kwargs["allow_unused_state"] = True
+
+        def _traced_entry(m: Any, *xs: Any) -> Any:
+            with lignax.export_ops.lowering_context(mode=lowering_mode):
+                resolved_m = resolve_unwrapped(m)
+                return fn(resolved_m, *xs)
+
+        traced_fn = jtu.Partial(_traced_entry, model)
+
+    try:
+        ir_model = jax2onnx.to_onnx(
+            traced_fn,
+            inputs=list(inputs),
+            opset=opset,
+            model_name=model_name or type(model).__name__,
+            return_mode="ir",
+            **trace_kwargs,
+        )
+    except (TypeError, ValueError, RuntimeError) as exc:
+        msg = str(exc)
+        if any(tok in msg.lower() for tok in ("key", "prng", "dropout")):
+            raise type(exc)(
+                f"{msg} (Hint: pass inference=True inside the export fn so "
+                "dropout/stochastic-depth modules do not require a PRNG key.)"
+            ) from exc
+        raise
+
+    ir_model.metadata_props["meristax.version"] = __version__
+    ir_model.metadata_props["meristax.jax2onnx_version"] = importlib.metadata.version(
+        "jax2onnx"
+    )
+    ir_model.metadata_props["meristax.model_class"] = (
+        f"{type(model).__module__}.{type(model).__qualname__}"
+    )
+    ir_model.metadata_props["meristax.onnx.profile"] = resolved_profile
+    ir_model.metadata_props["meristax.onnx.lowering_mode"] = lowering_mode
+    ir_model.metadata_props["meristax.onnx.opset"] = str(opset)
+    if quantized:
+        import lignax
+
+        ir_model.metadata_props["meristax.lignax_version"] = lignax.__version__
+        qfp = extract_quantization_fingerprint(model, include_compute_dtype=False)
+        if qfp is not None:
+            ir_model.metadata_props["meristax.quantization.fingerprint"] = qfp
+
+    total_const_bytes = _estimate_ir_constant_bytes(ir_model, onnx_ir)
+    needs_external_data = total_const_bytes >= external_data_threshold
+
+    if output_path is None:
+        if needs_external_data:
+            raise ValueError(
+                f"Exported ONNX model constant size ({total_const_bytes} bytes) exceeds "
+                f"external_data_threshold ({external_data_threshold} bytes) and cannot "
+                "be returned as an in-memory ModelProto; pass output_path=... instead."
+            )
+        return onnx_ir.to_proto(ir_model)
+
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    data_name = f"{dest.name}.data"
+    data_dest = dest.parent / data_name
+
+    if needs_external_data:
+        with tempfile.TemporaryDirectory(
+            dir=dest.parent, prefix=f".{dest.name}."
+        ) as staging_dir:
+            staged_onnx = Path(staging_dir) / dest.name
+            ir_model.metadata_props["meristax.onnx.external_data_file"] = data_name
+            onnx_ir.save(
+                ir_model,
+                staged_onnx,
+                external_data=data_name,
+                size_threshold_bytes=_EXTERNAL_DATA_SIZE_THRESHOLD,
+            )
+            staged_data = Path(staging_dir) / data_name
+            has_external_payload = (
+                staged_data.exists() and staged_data.stat().st_size > 0
+            )
+            if has_external_payload:
+                # Crash-ordered commit: replace external data first, then graph proto.
+                os.replace(staged_data, data_dest)
+            else:
+                ir_model.metadata_props.pop("meristax.onnx.external_data_file", None)
+                onnx_ir.save(ir_model, staged_onnx)
+                data_dest.unlink(missing_ok=True)
+            os.replace(staged_onnx, dest)
+    else:
+        with atomic_file(dest) as tmp_path:
+            onnx_ir.save(ir_model, tmp_path)
+        data_dest.unlink(missing_ok=True)
+
+    return dest
+
+
+__all__ = ["export_onnx"]

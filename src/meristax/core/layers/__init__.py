@@ -1,5 +1,7 @@
 __all__ = [
+    "ActQuantized",
     "Attention",
+    "AttentionActQuant",
     "AttentionBlock",
     "BlockChunk",
     "CrossAttention",
@@ -43,6 +45,7 @@ __all__ = [
     "with_attention_implementation",
 ]
 
+from ._quantize import ActQuantized, AttentionActQuant
 from .activation import get_act, register_act
 from .attention import (
     Attention,

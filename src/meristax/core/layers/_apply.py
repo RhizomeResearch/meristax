@@ -74,6 +74,16 @@ def _apply_linear(
     that method (see :func:`meristax.core._prng.site_key`).
     """
 
+    batched = getattr(module, "_call_batched", None)
+    if batched is not None and getattr(module, "_is_batched_dispatch", True):
+        return batched(
+            x,
+            key=key,
+            inference=inference,
+            site=site,
+            flatten_leading=False,
+        )
+
     if not _needs_key(module):
         apply = module
         for _ in range(x.ndim - 1):
@@ -95,6 +105,16 @@ def _apply_module_last_dim(
     Like :func:`_apply_linear`, but flattening the leading axes into one, which
     lowers to a different program for inputs that are not matrices.
     """
+
+    batched = getattr(module, "_call_batched", None)
+    if batched is not None and getattr(module, "_is_batched_dispatch", True):
+        return batched(
+            x,
+            key=key,
+            inference=inference,
+            site=site,
+            flatten_leading=True,
+        )
 
     if not _needs_key(module):
         leading_shape = x.shape[:-1]

@@ -4,19 +4,42 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from typing import cast
+from typing import Any, cast
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-from meristax.core._prng import split_optional_key
+from meristax.core._prng import site_key, split_optional_key
+from meristax.core._quantize import has_quantized_activations
+from meristax.core.layers._apply import _unwrap_layer
 from meristax.core.ops import softmax
 
 from ._reductions import l2_normalize
 from ._typing import ActivationName
 from .peft import _common
+
+
+class _BatchedQuantHeadMixin:
+    """Field-free batched-dispatch opt-in for heads holding activation quantizers."""
+
+    @property
+    def _is_batched_dispatch(self) -> bool:
+        return has_quantized_activations(self)
+
+    def _call_batched(
+        self,
+        x: jax.Array,
+        *,
+        key: jax.Array | None = None,
+        inference: bool | None = True,
+        site: int = 0,
+        flatten_leading: bool = False,
+    ) -> jax.Array:
+        del flatten_leading
+        call_key = site_key(key, site, inference=inference)
+        return cast(Any, self)(x, key=call_key, inference=inference)
 
 
 class IdentityHead(eqx.Module):
@@ -27,7 +50,7 @@ class IdentityHead(eqx.Module):
         return x
 
 
-class LinearHead(eqx.Module):
+class LinearHead(_BatchedQuantHeadMixin, eqx.Module):
     """Linear task head with Meristax's fine-tuning defaults.
 
     ``weight_init`` takes ``"trunc_normal_0.02"`` (timm's head init, the
@@ -75,7 +98,7 @@ class LinearHead(eqx.Module):
         return _common.apply_last_axis(self.linear, x, key=key, inference=inference)
 
 
-class LayerNormReadoutHead(eqx.Module):
+class LayerNormReadoutHead(_BatchedQuantHeadMixin, eqx.Module):
     """LayerNorm followed by a task head."""
 
     norm: eqx.nn.LayerNorm
@@ -106,7 +129,7 @@ class LayerNormReadoutHead(eqx.Module):
         return _call_head(self.head, x, key=key, inference=inference)
 
 
-class MultiLabelHead(eqx.Module):
+class MultiLabelHead(_BatchedQuantHeadMixin, eqx.Module):
     """Linear multi-label head that returns raw logits."""
 
     head: LinearHead
@@ -144,7 +167,7 @@ class MultiLabelHead(eqx.Module):
         return self.head(x, key=key, inference=inference)
 
 
-class MLPHead(eqx.Module):
+class MLPHead(_BatchedQuantHeadMixin, eqx.Module):
     """Small MLP task head."""
 
     layers: tuple[eqx.nn.Linear, ...]
@@ -342,7 +365,7 @@ class AttentionPoolingClassifierHead(eqx.Module):
         )
 
 
-class ProjectionHead(eqx.Module):
+class ProjectionHead(_BatchedQuantHeadMixin, eqx.Module):
     """Projection MLP used by contrastive or embedding tasks."""
 
     head: MLPHead
@@ -383,7 +406,7 @@ class ProjectionHead(eqx.Module):
         return self.head(x, key=key, inference=inference)
 
 
-class ContrastiveProjectionHead(eqx.Module):
+class ContrastiveProjectionHead(_BatchedQuantHeadMixin, eqx.Module):
     """Projection head with optional L2 normalization."""
 
     projection: ProjectionHead
@@ -433,7 +456,7 @@ class ContrastiveProjectionHead(eqx.Module):
         return l2_normalize(x, self.eps)
 
 
-class CTCHead(eqx.Module):
+class CTCHead(_BatchedQuantHeadMixin, eqx.Module):
     """Frame-level CTC head that returns raw logits."""
 
     head: LinearHead
@@ -466,7 +489,7 @@ class CTCHead(eqx.Module):
         return self.head(x, key=key, inference=inference)
 
 
-class DenseFeatureAdapter(eqx.Module):
+class DenseFeatureAdapter(_BatchedQuantHeadMixin, eqx.Module):
     """Project dense or token features along the last axis."""
 
     projection: eqx.nn.Linear
@@ -565,6 +588,8 @@ def _call_head(
 ) -> jax.Array:
     if not callable(head):
         raise TypeError(f"{type(head).__name__} is not callable.")
+    if x.ndim > 1 and isinstance(_unwrap_layer(head), eqx.nn.Linear):
+        return _common.apply_last_axis(head, x, key=key, inference=inference)
     callable_head = cast(Callable[..., jax.Array], head)
     # Hand on inference=None too: the heads read it as training mode, while
     # their own default is inference.

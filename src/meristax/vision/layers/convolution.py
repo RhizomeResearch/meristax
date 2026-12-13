@@ -17,7 +17,7 @@ from meristax.core._prng import (
 )
 from meristax.core.layers._apply import _apply_linear
 from meristax.core.layers._registry import make_get, make_register
-from meristax.core.layers.activation import get_act
+from meristax.core.layers.activation import get_act, is_one_sided_activation
 from meristax.core.layers.dropout import DropPathAdd, split_drop_path
 from meristax.core.layers.norm import (
     GRN,
@@ -1477,6 +1477,11 @@ class ConvNeXtBlock(eqx.Module):
         )
         self.ls = maybe_layer_scale(channels, axis=0, init_values=init_values)
         self.drop_path = DropPathAdd(drop_path)
+
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        if isinstance(self.grn, eqx.nn.Identity) and is_one_sided_activation(self.act):
+            return ("pwconv2",)
+        return ()
 
     def __call__(
         self,

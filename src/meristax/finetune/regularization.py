@@ -13,17 +13,22 @@ import jax.numpy as jnp
 import jax.tree_util as jtu
 
 from meristax.core._prng import split_for_mode
-from meristax.core.parameters import trainable_mask
+from meristax.core.parameters import _leaf_tags
+from meristax.core.tags import canonical_tags_for_path
 
 from ._reductions import l2_normalize
 from ._typing import Path, PyTree
 from .config import AuxLossSpec
+from .masks import NEVER_TRAINABLE_TAGS
 from .paths import iter_param_leaves, path_to_str
 from .peft.merge import _MERGEABLE_PEFT_TAGS, _UNMERGEABLE_PEFT_TAGS
 from .tags import Tagger, iter_param_infos, resolve_tagger
 
 # The tags that the trainable leaves of every PEFT method carry.
 _PEFT_TAGS = tuple(sorted(_MERGEABLE_PEFT_TAGS | _UNMERGEABLE_PEFT_TAGS))
+_REGULARIZATION_EXCLUDED_TAGS = NEVER_TRAINABLE_TAGS | frozenset(
+    {"quant.scale", "quant.zero_point"}
+)
 
 
 @dataclass(frozen=True)
@@ -310,20 +315,22 @@ def ewc_loss(
     if resolved_config.fisher != "diagonal":
         raise ValueError("ewc_loss currently supports fisher='diagonal'.")
     resolved_reduction = resolved_config.reduction if reduction is None else reduction
-    # A penalty on a buffer would change it through its gradient.
-    buffers = tuple(
-        "buffer" in info.tags for info in iter_param_infos(model, tagger=tagger)
+    # A penalty on a buffer or quantization scale/zero-point would perturb
+    # frozen state or pull learned step sizes toward an uncalibrated anchor.
+    excluded = tuple(
+        not info.tags.isdisjoint(_REGULARIZATION_EXCLUDED_TAGS)
+        for info in iter_param_infos(model, tagger=tagger)
     )
     pairs = tuple(
         _ewc_leaf(leaf, ref, fisher_leaf)
-        for is_buffer, leaf, ref, fisher_leaf in zip(
-            buffers,
+        for is_excluded, leaf, ref, fisher_leaf in zip(
+            excluded,
             _inexact_array_leaves(model),
             _inexact_array_leaves(anchor),
             _inexact_array_leaves(fisher),
             strict=True,
         )
-        if not is_buffer
+        if not is_excluded
     )
     if not pairs:
         return jnp.asarray(0.0)
@@ -475,12 +482,12 @@ def mixout_tree(
 ) -> PyTree:
     """Apply Mixout to compatible trainable inexact array leaves in ``tree``."""
 
-    leaves, treedef = jtu.tree_flatten(tree)
+    resolved_tagger = resolve_tagger(tree, tagger) or canonical_tags_for_path
+    leaves_with_path, treedef = jtu.tree_flatten_with_path(tree)
     anchor_leaves, anchor_treedef = jtu.tree_flatten(anchor)
     if treedef != anchor_treedef:
         raise ValueError("Mixout requires tree and anchor to have the same structure.")
-    trainable_leaves = jtu.tree_leaves(trainable_mask(tree, tagger=tagger))
-    keys = iter(split_for_mode(key, len(leaves), inference=inference))
+    keys = iter(split_for_mode(key, len(leaves_with_path), inference=inference))
     mixed = [
         mixout_leaf(
             leaf,
@@ -490,12 +497,14 @@ def mixout_tree(
             p=p,
             inference=inference,
         )
-        if is_trainable
-        and eqx.is_inexact_array(leaf)
+        if eqx.is_inexact_array(leaf)
         and eqx.is_inexact_array(anchor_leaf)
+        and _leaf_tags(tree, key_path, leaf, resolved_tagger).isdisjoint(
+            _REGULARIZATION_EXCLUDED_TAGS
+        )
         else leaf
-        for is_trainable, leaf, anchor_leaf in zip(
-            trainable_leaves, leaves, anchor_leaves, strict=True
+        for (key_path, leaf), anchor_leaf in zip(
+            leaves_with_path, anchor_leaves, strict=True
         )
     ]
     return jtu.tree_unflatten(treedef, mixed)
@@ -634,14 +643,14 @@ def _include_l2_new_path(tags: frozenset[str], config: L2SPConfig) -> bool:
 def _trainable_entries(
     tree: PyTree, *, tagger: Tagger | None = None
 ) -> tuple[tuple[Path, jax.Array, frozenset[str]], ...]:
-    # Buffers are excluded: a penalty on their values would change them
-    # through its gradient even though the forward pass stops theirs.
+    # Buffers and quantization scales/zero-points are excluded: regularizing
+    # them perturbs frozen state or pulls learned step sizes toward zero.
     return tuple(
         (path, leaf, info.tags)
         for (path, leaf), info in zip(
             iter_param_leaves(tree), iter_param_infos(tree, tagger=tagger), strict=True
         )
-        if "buffer" not in info.tags
+        if info.tags.isdisjoint(_REGULARIZATION_EXCLUDED_TAGS)
     )
 
 

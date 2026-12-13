@@ -174,14 +174,19 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   [surgery.py:prepare_finetune].
 - Trainable paths are resolved from the mode, then `train_head`/`train_norm`/`train_bias`/`train_quant_scales`, then
   wrapper bases with `train_base=True` in `peft` mode, minus `freeze` targets and leaves tagged `peft.metadata`,
-  `buffer`, or `quant.frozen` (`QArray` leaves and static `FakeQuantized` quantizer buffers), in every mode. Learned
-  `FakeQuantized` scales and zero-points carry `quant.scale` / `quant.zero_point`, receive `quant_scale_no_decay` /
-  `quant_zero_point_no_decay` labels (`weight_decay=False`), and are isolated by `quant_scales_trainable_spec()`. The
-  same selector targets separate dequantizer parameters from `prepare_fixed_codes`. Only this representation keeps
-  integer codes fixed as the scale changes. `extract_features` and `AttentionPoolingProbe` raise `TypeError` pointing to
-  `meristax.quantize.call_resolved` when called directly on unwrapped quantized models
-  (`has_unwrapped_quantized_nodes`). All 12 public merging functions in `merging.py` (including `TaskVector.delta`)
-  reject quantized models with `ValueError`. A `freeze` target that matches nothing raises `ValueError` unless it sets
+  `buffer`, or `quant.frozen` (`QArray`, `StaticQuantizer`, and `LearnedQuantizer.base_scale` buffers), in every mode.
+  Learned weight scales and zero-points carry `quant.scale` / `quant.zero_point` (`quant_scale_no_decay` /
+  `quant_zero_point_no_decay`), while learned activation scales and zero-points additionally carry `quant.activation`
+  and receive disjoint `quant_act_scale_no_decay` / `quant_act_zero_point_no_decay` labels (`weight_decay=False`,
+  preserving `quant.activation` across group tag intersection). Both are isolated by `quant_scales_trainable_spec()`.
+  Frozen standalone `StaticQuantizer` leaves and `LearnedQuantizer.base_scale` count as `0` in `_frozen_param_count`,
+  preserving `trainable_params + sum(frozen_by_label.values()) == total_params`. The same selector targets separate
+  dequantizer parameters from `prepare_fixed_codes`. Only this representation keeps integer codes fixed as the scale
+  changes. `extract_features` and `AttentionPoolingProbe` raise `TypeError` pointing to
+  `meristax.quantize.call_resolved` when called directly on unwrapped weight-quantized models
+  (`has_unwrapped_quantized_weights`), allowing float-weight activation-quantized models to execute directly. All 12
+  public merging functions in `merging.py` (including `TaskVector.delta`) reject quantized models
+  (`has_quantized_nodes`) with `ValueError`. A `freeze` target that matches nothing raises `ValueError` unless it sets
   `allow_empty`, as the `embedding.patch` freeze that `full_ft_llrd` and `partial_ft_last_k_blocks` apply by default
   (`freeze_patch_embed=True`) does, so those recipes run on models without a patch embedding. An empty selection raises
   `ValueError` unless the mode is `frozen`; `TrainableSpec.expected_logical_ids` must match the selection exactly
@@ -235,9 +240,10 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
 - `TargetSpec` resolution is the union of `tags_all`, `tags_any`, `include`, `predicate`, and `info_predicate` (all
   inexact leaves when none is set), filtered by depth bounds and `exclude`. `predicate` is also called on whole `eqx.nn`
   `Linear`, `LayerNorm`, `Embedding`, and `Conv` (any spatial rank) modules, and a matching module selects every leaf
-  under it. `include` and `exclude` globs match the escaped path and the plain dot-joined path, so `*blocks.0.*` also
-  matches a dictionary key `"blocks.0.attn"` [selectors.py:\_matches_pattern]. An empty result raises `ValueError`
-  unless `allow_empty`; `expected_logical_ids` must match exactly [selectors.py:resolve_target]
+  under it. `include` and `exclude` globs match the escaped path, the plain dot-joined path, and the path with
+  `ActQuantized.layer` segments stripped so `*blocks.0.*` also matches wrapped projections and dictionary keys
+  `"blocks.0.attn"` [selectors.py:\_matches_pattern] [selectors.py:\_pattern_paths_for_info]. An empty result raises
+  `ValueError` unless `allow_empty`; `expected_logical_ids` must match exactly [selectors.py:resolve_target]
   [selectors.py:\_resolve_predicate_paths] [selectors.py:\_check_expected_ids]
 - `path_to_str` escapes `\` and `.` and prefixes integer-looking string parts with `\s`, so `str_to_path` round-trips
   paths unambiguously [paths.py:\_format_path_part] [paths.py:\_decode_path_part]
@@ -298,7 +304,12 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   inner layer that needs a key), so a model calling it through `meristax.core.layers._apply`, as `model.head` after
   `replace_head`, hands it the model's key and mode: a head with dropout then requires a key outside inference. Heads
   without dropout keep `_needs_key` false, and their programs are unchanged. `LayerNormReadoutHead` splits its key
-  between norm and head only when the norm needs one [heads.py:MLPHead.\_needs_key]
+  between norm and head only when the norm needs one. All seven non-identity vector readout heads (`LinearHead`,
+  `LayerNormReadoutHead`, `MultiLabelHead`, `MLPHead`, `ProjectionHead`, `ContrastiveProjectionHead`, `CTCHead`) and
+  `DenseFeatureAdapter` inherit field-free `_BatchedQuantHeadMixin`, which activates `_call_batched` strictly when
+  `has_quantized_activations(self)` is true (folding `site_key(key, site, inference=inference)` and delegating to
+  `self(x, key=call_key, inference=inference)` through `peft/_common.py:apply_last_axis` without altering pure-float
+  traces or PRNG splits) [heads.py:MLPHead.\_needs_key] [heads.py:\_BatchedQuantHeadMixin]
   [heads.py:LayerNormReadoutHead.\_\_call\_\_] [peft/\_common.py:apply_last_axis]
 - `LinearHead`, `MultiLabelHead`, `MLPHead`, `AttentionPoolingClassifierHead`, and `CTCHead` return raw logits, and
   `LayerNormReadoutHead` returns its wrapped head's output. `IdentityHead`, `ProjectionHead`, and `DenseFeatureAdapter`
@@ -407,11 +418,12 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   above 0 therefore turns on dropout in modules built without it, which then need a key in training
   [surgery.py:\_DROPOUT_RATES]. `set_dropout_rate`, `disable_dropout`, `set_stochastic_depth_rate`, and
   `disable_stochastic_depth` return the model unchanged, without resolving `exclude`, when it has no module of the types
-  they change. `replace_head` and `transfer_head` compare only the input widths of the old and new heads, read from each
-  head's first `eqx.nn.Linear` or `eqx.nn.Conv` layer, because a replacement head defines its own outputs;
-  `replace_head` checks `sample_features` on axis 0 for a conv head and on the last axis otherwise. Output widths, read
-  from the last such layer, are checked only against declared dimensions: `make_linear_probe` and
-  `vision.make_dense_probe` compare a given head with their `in_features` and `out_features`
+  they change. `replace_head` and `transfer_head` collapse `ActQuantized` child paths (`*.layer.*`, `*.quantizer.*`) to
+  the enclosing head slot, unwrap through `core.layers._apply._unwrap_layer`, and compare only the input widths of the
+  old and new heads, read from each head's first `eqx.nn.Linear` or `eqx.nn.Conv` layer, because a replacement head
+  defines its own outputs; `replace_head` checks `sample_features` on axis 0 for a conv head and on the last axis
+  otherwise. Output widths, read from the last such layer, are checked only against declared dimensions:
+  `make_linear_probe` and `vision.make_dense_probe` compare a given head with their `in_features` and `out_features`
   [surgery.py:\_set_module_probability] [surgery.py:\_head_layer] [surgery.py:\_validate_head_replacement]
   [surgery.py:\_validate_declared_head_dimensions] [feature_extraction.py:\_linear_probe_head]
   [vision/dense.py:make_dense_probe]
@@ -464,23 +476,26 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   Delta entries are read through `_Entry` views, so a missing field raises `FineTuneBundleError` naming its place
   [serialization.py:\_with_checked_entries]. `load_delta` verifies `lineage.quantization_fingerprint` against
   `base_model` unconditionally before any codec runs, then runs the codec loader (which checks the architecture hash)
-  before `_check_base_checkpoint`; quantized base models mark bundles `metadata["mergeable"] is False` and traverse
-  `QArray` sub-leaves in `_dtype_summary` and `_reject_unselected_changes`. The document is parsed with
-  `meristax._io.parse_document`, and the lineage, `FeatureSpec` and calibration objects with
-  `meristax._io.require_fields`. Size limits, file digests, schema version, architecture hash, `sha256:` base-checkpoint
-  hash, and the lineage's logical-ID table hash, quantization fingerprint, and preprocessing fingerprint (against
-  `feature_spec`) are checked on load and raise `FineTuneBundleError` [serialization.py:\_open_artifact]
+  before `_check_base_checkpoint`; weight-quantized base models (`has_quantized_weights`) mark bundles
+  `metadata["mergeable"] is False`, `save_delta` rejects unconverted `LearnedQuantizer` leaves (`ValueError` naming
+  `lignax.convert`), and `_dtype_summary` and `_reject_unselected_changes` traverse both `QArray` and `StaticQuantizer`
+  sub-leaves. The document is parsed with `meristax._io.parse_document`, and the lineage, `FeatureSpec` and calibration
+  objects with `meristax._io.require_fields`. Size limits, file digests, schema version, architecture hash, `sha256:`
+  base-checkpoint hash, and the lineage's logical-ID table hash, quantization fingerprint, and preprocessing fingerprint
+  (against `feature_spec`) are checked on load and raise `FineTuneBundleError` [serialization.py:\_open_artifact]
   [serialization.py:\_encode_value] [serialization.py:\_check_schema] [serialization.py:\_check_base_checkpoint]
   [serialization.py:\_check_bundle_lineage_consistency] [serialization.py:\_apply_trainable_delta]
-- `l2_sp_loss`, `adapter_norm_loss`, `task_vector_norm_loss`, and `ewc_loss` read each leaf's `ParamInfo` tags (the
-  tagger's, else the declared tagger's, plus module tags) and leave buffers out, so buffers are never penalized.
-  `l2_sp_loss` describes *reference* with the tags of *model*; `ewc_loss` still pairs every inexact leaf of the model,
-  anchor, and Fisher trees, skipping the model's buffers. One list of PEFT method tags, the union of the mergeable and
-  unmergeable tag sets of `peft/merge.py`, is the default `tags` of `adapter_norm_loss` and what the `l2_sp_loss` shared
-  mask (`backbone`, `transferred_trainable`) leaves out besides `head`, so every PEFT method's leaves count as adapters.
-  The `l2_sp_loss` new-head penalty (`new_mask` `head` or `newly_initialized`) takes only leaves whose resolved tags
-  include `head`, the same rule as the shared mask, so fields such as `iou_head` are not pulled toward zero without that
-  tag [regularization.py:\_trainable_entries] [regularization.py:ewc_loss] [regularization.py:adapter_norm_loss]
+- `l2_sp_loss`, `adapter_norm_loss`, `task_vector_norm_loss`, `ewc_loss`, and `mixout_tree` read each leaf's resolved
+  tags (the tagger's, else the declared tagger's, plus module tags) and exclude `NEVER_TRAINABLE_TAGS` (`buffer`,
+  `peft.metadata`, `quant.frozen`) as well as `"quant.scale"` / `"quant.zero_point"` leaves, so frozen state and learned
+  quantization scales/zero-points are never penalized or mixed out. `l2_sp_loss` describes *reference* with the tags of
+  *model*; `ewc_loss` still pairs every inexact leaf of the model, anchor, and Fisher trees, skipping the model's
+  buffers. One list of PEFT method tags, the union of the mergeable and unmergeable tag sets of `peft/merge.py`, is the
+  default `tags` of `adapter_norm_loss` and what the `l2_sp_loss` shared mask (`backbone`, `transferred_trainable`)
+  leaves out besides `head`, so every PEFT method's leaves count as adapters. The `l2_sp_loss` new-head penalty
+  (`new_mask` `head` or `newly_initialized`) takes only leaves whose resolved tags include `head`, the same rule as the
+  shared mask, so fields such as `iou_head` are not pulled toward zero without that tag
+  [regularization.py:\_trainable_entries] [regularization.py:ewc_loss] [regularization.py:adapter_norm_loss]
   [regularization.py:\_PEFT_TAGS] [regularization.py:\_include_l2_new_path]
 - Calibration directories use the same layout and checks, with `calibration.json` (format
   `meristax.finetune.calibration` version 1, the encoded artifacts under `artifacts`) and `calibration.safetensors`.

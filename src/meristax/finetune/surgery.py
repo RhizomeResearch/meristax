@@ -10,7 +10,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
-from meristax.core._quantize import logical_owner_slot
+from meristax.core._quantize import is_act_quant_wrapper, logical_owner_slot
+from meristax.core.layers._apply import _unwrap_layer
 from meristax.core.layers.dropout import DropPath, DropPathAdd
 
 from ._typing import Path, PyTree
@@ -355,6 +356,18 @@ def _resolve_module_selector_path(
     return _resolve_single_module_path(model, selector, tagger=tagger)
 
 
+def _collapse_act_quant_path(model: PyTree, module_path: Path) -> Path:
+    current: Any = model
+    for index, part in enumerate(module_path):
+        try:
+            current = get_path(current, (part,))
+        except (AttributeError, IndexError, KeyError, TypeError):
+            return module_path
+        if is_act_quant_wrapper(current):
+            return module_path[: index + 1]
+    return module_path
+
+
 def _resolve_single_module_path(
     model: PyTree,
     selector: TargetSpec,
@@ -364,7 +377,8 @@ def _resolve_single_module_path(
     paths: set[tuple[str | int, ...]] = set()
     for info in resolve_target(model, selector, allow_empty=False, tagger=tagger):
         owner_slot = logical_owner_slot(model, info.path, fields=None)
-        paths.add(owner_slot[0] if owner_slot is not None else info.path[:-1])
+        module_path = owner_slot[0] if owner_slot is not None else info.path[:-1]
+        paths.add(_collapse_act_quant_path(model, module_path))
     if len(paths) != 1:
         raise ValueError(
             "replace_head requires exactly one target module; "
@@ -428,20 +442,23 @@ _HEAD_LAYERS = (eqx.nn.Linear, eqx.nn.Conv)
 def _head_layer(head: Any, *, first: bool) -> eqx.nn.Linear | eqx.nn.Conv | None:
     """Return the first (or last) linear or conv layer of a head, if inspectable."""
 
-    if isinstance(head, _HEAD_LAYERS):
-        return head
+    unwrapped = _unwrap_layer(head)
+    if isinstance(unwrapped, _HEAD_LAYERS):
+        return unwrapped
     for name in ("linear", "projection"):
-        layer = getattr(head, name, None)
-        if isinstance(layer, _HEAD_LAYERS):
-            return layer
-    nested_head = getattr(head, "head", None)
-    if nested_head is not None and nested_head is not head:
+        layer = getattr(unwrapped, name, None)
+        if layer is not None:
+            inner = _unwrap_layer(layer)
+            if isinstance(inner, _HEAD_LAYERS):
+                return inner
+    nested_head = getattr(unwrapped, "head", None)
+    if nested_head is not None and nested_head is not unwrapped:
         layer = _head_layer(nested_head, first=first)
         if layer is not None:
             return layer
-    layers = getattr(head, "layers", None)
+    layers = getattr(unwrapped, "layers", None)
     if layers:
-        edge = layers[0] if first else layers[-1]
+        edge = _unwrap_layer(layers[0] if first else layers[-1])
         if isinstance(edge, _HEAD_LAYERS):
             return edge
     return None

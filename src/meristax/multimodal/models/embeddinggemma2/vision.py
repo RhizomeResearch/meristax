@@ -12,8 +12,10 @@ from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray, UInt8
 
 from meristax.core._prng import split_optional_key
 from meristax.core.layers._apply import _apply_linear, _layer_compute_dtype
+from meristax.core.layers._quantize import AttentionActQuant
 from meristax.core.layers.attention import (
     AttentionImplementation,
+    _check_cudnn_act_quant,
     _check_implementation,
     _fused_attention,
     chunked_attention,
@@ -130,6 +132,7 @@ class VisionAttention(eqx.Module):
     q_norm: eqx.nn.RMSNorm
     k_norm: eqx.nn.RMSNorm
     v_norm: eqx.nn.RMSNorm
+    act_quant: AttentionActQuant | None
     num_heads: int = eqx.field(static=True)
     head_dim: int = eqx.field(static=True)
     attention_chunk_size: int = eqx.field(static=True)
@@ -167,6 +170,7 @@ class VisionAttention(eqx.Module):
         self.v_norm = eqx.nn.RMSNorm(
             head_dim, eps=rms_norm_eps, use_weight=False, use_bias=False
         )
+        self.act_quant = None
 
     def __call__(
         self,
@@ -192,6 +196,7 @@ class VisionAttention(eqx.Module):
         v = rms_norm(self.v_norm, v)
 
         if self.implementation == "cudnn":
+            _check_cudnn_act_quant(self.act_quant)
             # cuDNN uses 4-byte contiguous-prefix sequence lengths (matching NaFlex
             # tail padding) instead of materializing an (H, N, N) dense mask.
             valid_len = jnp.sum(valid.astype(jnp.int32))
@@ -212,6 +217,7 @@ class VisionAttention(eqx.Module):
                 chunk_size=self.attention_chunk_size,
                 scale=1.0,
                 inference=inference,
+                act_quant=self.act_quant,
             )
 
         merged = jnp.swapaxes(attn_out, 0, 1).reshape(seq_len, -1)

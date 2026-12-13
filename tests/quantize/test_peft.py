@@ -1058,3 +1058,382 @@ def test_quantized_hashing_unselected_change_detection_and_dtype_summary(
     assert extract_quantization_fingerprint(q_base, include_compute_dtype=True) != (
         extract_quantization_fingerprint(q_base_bf16_cd, include_compute_dtype=True)
     )
+
+
+_TINY_VIT_CFG = {
+    "img_size": 32,
+    "in_channels": 3,
+    "dim": 32,
+    "patch_size": 8,
+    "num_heads": [4],
+    "depths": [1],
+    "num_classes": 4,
+}
+
+
+def test_activation_quantization_peft_and_weight_order_invariance():
+    import meristax.quantize as mxq
+    from meristax.core._quantize import is_act_quant_wrapper
+    from meristax.finetune.peft.lora import iter_adalora_modules
+    from meristax.finetune.peft.prompts import VPTShallowConfig
+    from meristax.vision.models import VisionTransformer
+
+    vit = VisionTransformer(**_TINY_VIT_CFG, key=jr.PRNGKey(70))
+    img = jr.normal(jr.PRNGKey(71), (3, 32, 32))
+    qkv_target = TargetSpec(tags_any=("attention.qkv",))
+    dyn_spec = lignax.presets.a8_dynamic_per_token
+
+    # 1. Bidirectional PEFT <-> A order-invariance across all 15 first-stage PEFT apply_* methods.
+    vit_act = mxq.prepare_activations(
+        vit, mxq.activation_plan(vit, dyn_spec, asymmetry="auto")
+    )
+    eva_acts = {
+        "blocks.0.blocks.0.attn.qkv": jr.normal(jr.PRNGKey(72), (16, 32)),
+    }
+    peft_appliers = [
+        (
+            "lora",
+            lambda m: apply_lora(
+                m, LoRAConfig(rank=4, target=qkv_target), key=jr.PRNGKey(1)
+            ),
+        ),
+        (
+            "lora_fa",
+            lambda m: apply_lora_fa(
+                m, LoRAFAConfig(rank=4, target=qkv_target), key=jr.PRNGKey(1)
+            ),
+        ),
+        (
+            "randlora",
+            lambda m: apply_randlora(
+                m,
+                RandLoRAConfig(rank=4, basis_count=4, target=qkv_target),
+                key=jr.PRNGKey(1),
+            ),
+        ),
+        (
+            "fourierft",
+            lambda m: apply_fourierft(
+                m,
+                FourierFTConfig(num_coefficients=8, target=qkv_target),
+                key=jr.PRNGKey(1),
+            ),
+        ),
+        (
+            "adalora",
+            lambda m: apply_adalora(
+                m, AdaLoRAConfig(rank=4, target=qkv_target), key=jr.PRNGKey(1)
+            ),
+        ),
+        (
+            "eva_lora",
+            lambda m: apply_eva_lora(
+                m,
+                EVAInitializerConfig(rank_budget=4, per_layer_min_rank=2),
+                activation_artifacts=eva_acts,
+                target=qkv_target,
+                key=jr.PRNGKey(1),
+            ),
+        ),
+        (
+            "dora",
+            lambda m: apply_dora(
+                m, DoRAConfig(rank=4, target=qkv_target), key=jr.PRNGKey(1)
+            ),
+        ),
+        ("ia3", lambda m: apply_ia3(m, IA3Config(target=qkv_target))),
+        (
+            "vera",
+            lambda m: apply_vera(
+                m, VeRAConfig(rank=4, target=qkv_target), key=jr.PRNGKey(1)
+            ),
+        ),
+        (
+            "scale_shift",
+            lambda m: apply_scale_shift(m, ScaleShiftConfig(target=qkv_target)),
+        ),
+        (
+            "orthogonal",
+            lambda m: apply_orthogonal_adapters(
+                m, OrthogonalAdapterConfig(block_size=16, target=qkv_target)
+            ),
+        ),
+        (
+            "adapters",
+            lambda m: apply_adapters(m, AdapterConfig(bottleneck=8), key=jr.PRNGKey(1)),
+        ),
+        (
+            "adaptformer",
+            lambda m: apply_adaptformer(
+                m, AdaptFormerConfig(bottleneck=8), key=jr.PRNGKey(1)
+            ),
+        ),
+        (
+            "prefixes",
+            lambda m: apply_prefixes(
+                m, PrefixConfig(num_prefix_tokens=4), key=jr.PRNGKey(1)
+            ),
+        ),
+        (
+            "prompts",
+            lambda m: apply_prompts(
+                m, VPTShallowConfig(num_tokens=4), key=jr.PRNGKey(1)
+            ),
+        ),
+    ]
+    for name, applier in peft_appliers:
+        m_ap = applier(vit_act)
+        out_ap = m_ap(img, inference=True)
+        assert out_ap.shape == (4,) and jnp.all(jnp.isfinite(out_ap)), (
+            f"A->PEFT failed: {name}"
+        )
+
+        m_p = applier(vit)
+        m_pa = mxq.prepare_activations(
+            m_p, mxq.activation_plan(m_p, dyn_spec, asymmetry="auto")
+        )
+        out_pa = m_pa(img, inference=True)
+        assert out_pa.shape == (4,) and jnp.all(jnp.isfinite(out_pa)), (
+            f"PEFT->A failed: {name}"
+        )
+        assert jnp.allclose(out_ap, out_pa, atol=1e-5), (
+            f"A->PEFT vs PEFT->A output mismatch for {name}: "
+            f"max_diff={float(jnp.max(jnp.abs(out_ap - out_pa))):.3e}"
+        )
+
+        if name == "adalora":
+            adalora_mods = iter_adalora_modules(m_ap)
+            assert (
+                adalora_mods and ".layer" not in adalora_mods[0][1].metadata.logical_id
+            )
+        if name == "lora":
+            assert is_act_quant_wrapper(m_ap.blocks[0].blocks[0].attn.qkv)
+            assert is_act_quant_wrapper(m_pa.blocks[0].blocks[0].attn.qkv)
+            merged = merge_peft(m_ap)
+            assert jnp.allclose(merged(img, inference=True), out_ap, atol=1e-5)
+
+    # 2. Bidirectional W <-> A order-invariance
+    nf4 = lignax.presets.make_nf4(block_size=16)
+    w_then_a = mxq.prepare_activations(
+        lignax.convert(
+            lignax.prepare(vit, mxq.weight_plan(vit, nf4, min_in_features=16))
+        ),
+        mxq.activation_plan(vit, dyn_spec, asymmetry="auto"),
+    )
+    a_then_w = lignax.convert(
+        lignax.prepare(vit_act, mxq.weight_plan(vit_act, nf4, min_in_features=16))
+    )
+    assert jnp.allclose(
+        mxq.call_resolved(w_then_a, lambda m: m(img, inference=True)),
+        mxq.call_resolved(a_then_w, lambda m: m(img, inference=True)),
+        atol=1e-5,
+    )
+
+
+def test_activation_quantization_qlora_qdora_lifecycle_and_loftq(tmp_path: Path):
+    import meristax.quantize as mxq
+    from meristax.core._quantize import is_act_quant_wrapper
+    from meristax.serialization import save_model
+    from meristax.vision.layers.attention import MaskedKeyAttention
+    from meristax.vision.models import VisionTransformer
+
+    vit = VisionTransformer(**_TINY_VIT_CFG, key=jr.PRNGKey(70))
+    img = jr.normal(jr.PRNGKey(71), (3, 32, 32))
+    qkv_target = TargetSpec(tags_any=("attention.qkv",))
+    dyn_spec = lignax.presets.a8_dynamic_per_token
+    nf4 = lignax.presets.make_nf4(block_size=16)
+
+    # QLoRA + A full lifecycle: calibrate(learned) -> apply_lora -> convert -> strip_lora -> save_model + save_delta -> load_delta
+    q_base = lignax.convert(
+        lignax.prepare(vit, mxq.weight_plan(vit, nf4, min_in_features=16))
+    )
+    a_plan = mxq.activation_plan(
+        q_base, lignax.presets.a8_learned_per_tensor, asymmetry="auto"
+    )
+    q_learned, _ = mxq.calibrate_activations(
+        q_base, a_plan, lambda m, x: m(x, inference=True), [(img,)], mode="learned"
+    )
+    qlora_learned = apply_lora(
+        q_learned, LoRAConfig(rank=4, target=qkv_target), key=jr.PRNGKey(73)
+    )
+    spec_peft = TrainableSpec(mode="peft", method_name="lora", train_head=False)
+    with pytest.raises(ValueError, match="lignax.convert"):
+        save_delta(
+            qlora_learned,
+            tmp_path / "fail_unconverted",
+            base_model=q_learned,
+            spec=spec_peft,
+            method="lora",
+        )
+
+    qlora_conv = lignax.convert(qlora_learned)
+    q_base_conv = strip_lora(qlora_conv)
+    save_model(tmp_path / "qlora_act_base", q_base_conv, _TINY_VIT_CFG)
+    bundle = save_delta(
+        qlora_conv,
+        tmp_path / "qlora_act_delta",
+        base_model=q_base_conv,
+        spec=spec_peft,
+        method="lora",
+    )
+    assert bundle.metadata["mergeable"] is False
+    reloaded = load_delta(q_base_conv, tmp_path / "qlora_act_delta")
+    assert jnp.allclose(
+        mxq.call_resolved(reloaded, lambda m: m(img, inference=True)),
+        mxq.call_resolved(qlora_conv, lambda m: m(img, inference=True)),
+        atol=1e-6,
+    )
+
+    fc2_aq = qlora_conv.blocks[0].blocks[0].mlp.fc2.quantizer
+    assert isinstance(fc2_aq, lignax.StaticQuantizer) and fc2_aq.zero_point is not None
+    mut_zp = eqx.tree_at(
+        lambda m: m.blocks[0].blocks[0].mlp.fc2.quantizer.zero_point,
+        qlora_conv,
+        jnp.where(fc2_aq.zero_point == 0, jnp.uint8(1), jnp.uint8(0)),
+    )
+    with pytest.raises(ValueError, match="differ from base_model"):
+        save_delta(
+            mut_zp,
+            tmp_path / "fail_act_zp",
+            base_model=q_base_conv,
+            spec=spec_peft,
+            method="lora",
+        )
+    assert "uint8" in _dtype_summary(qlora_conv)
+
+    vit_act = mxq.prepare_activations(
+        vit, mxq.activation_plan(vit, dyn_spec, asymmetry="auto")
+    )
+    float_lora_act = apply_lora(
+        vit_act, LoRAConfig(rank=4, target=qkv_target), key=jr.PRNGKey(74)
+    )
+    b_float = save_delta(
+        float_lora_act,
+        tmp_path / "float_act_delta",
+        base_model=vit_act,
+        spec=spec_peft,
+        method="lora",
+    )
+    assert b_float.metadata["mergeable"] is True
+
+    # QDoRA + A MaskedKeyAttention zero-probe under call_resolved(checkpoint=True)
+    vit_mk = VisionTransformer(
+        **_TINY_VIT_CFG, attn_layer=MaskedKeyAttention, key=jr.PRNGKey(75)
+    )
+    q_mk = lignax.convert(
+        lignax.prepare(vit_mk, mxq.weight_plan(vit_mk, nf4, min_in_features=16))
+    )
+    qdora_mk = apply_dora(
+        q_mk, DoRAConfig(rank=4, target=qkv_target), key=jr.PRNGKey(76)
+    )
+    qdora_mk_a, _ = mxq.calibrate_activations(
+        qdora_mk,
+        mxq.activation_plan(
+            qdora_mk, lignax.presets.a8_static_per_tensor, asymmetry="auto"
+        ),
+        lambda m, x: m(x, inference=True),
+        [(img,)],
+        mode="static",
+    )
+    out_mk_f = mxq.call_resolved(
+        qdora_mk_a, lambda m: m(img, inference=True), checkpoint=False
+    )
+    out_mk_t = mxq.call_resolved(
+        qdora_mk_a, lambda m: m(img, inference=True), checkpoint=True
+    )
+    assert jnp.allclose(out_mk_f, out_mk_t, atol=1e-5)
+
+    # apply_loftq stale pre-ActQuantized plan raises actionable error; rebuilt plan succeeds
+    stale_w_plan = mxq.weight_plan(vit, nf4, min_in_features=16)
+    with pytest.raises(ValueError, match="Rebuild weight_plan"):
+        mxq.apply_loftq(
+            vit_act,
+            stale_w_plan,
+            LoRAConfig(rank=4, target=qkv_target),
+            svd="full",
+            key=jr.PRNGKey(78),
+        )
+    fresh_w_plan = mxq.weight_plan(vit_act, nf4, min_in_features=16)
+    loftq_act = mxq.apply_loftq(
+        vit_act,
+        fresh_w_plan,
+        LoRAConfig(rank=4, target=qkv_target),
+        svd="full",
+        key=jr.PRNGKey(78),
+    )
+    assert is_act_quant_wrapper(loftq_act.blocks[0].blocks[0].attn.qkv)
+    assert jnp.all(
+        jnp.isfinite(mxq.call_resolved(loftq_act, lambda m: m(img, inference=True)))
+    )
+
+
+def test_activation_quantization_heads_fixed_codes_and_analysis():
+    import meristax.quantize as mxq
+    from meristax.core.layers._apply import _apply_linear
+    from meristax.finetune.feature_extraction import (
+        extract_features,
+        make_attention_pool_probe,
+    )
+    from meristax.finetune.heads import (
+        ContrastiveProjectionHead,
+        CTCHead,
+        DenseFeatureAdapter,
+        LayerNormReadoutHead,
+        LinearHead,
+        MLPHead,
+        MultiLabelHead,
+        ProjectionHead,
+    )
+    from meristax.utils import cost_analysis
+    from meristax.vision.models import VisionTransformer
+
+    vit = VisionTransformer(**_TINY_VIT_CFG, key=jr.PRNGKey(70))
+    img = jr.normal(jr.PRNGKey(71), (3, 32, 32))
+    dyn_spec = lignax.presets.a8_dynamic_per_token
+    vit_act = mxq.prepare_activations(
+        vit, mxq.activation_plan(vit, dyn_spec, asymmetry="auto")
+    )
+
+    # All 7 non-identity vector readout heads + DenseFeatureAdapter batched dispatch & pure-float guard
+    x_seq = jr.normal(jr.PRNGKey(77), (5, 16))
+    heads = [
+        LinearHead(16, 4, key=jr.PRNGKey(1)),
+        LayerNormReadoutHead(16, LinearHead(16, 4, key=jr.PRNGKey(2))),
+        MultiLabelHead(16, 4, key=jr.PRNGKey(3)),
+        MLPHead(16, 4, hidden_dim=16, key=jr.PRNGKey(4)),
+        ProjectionHead(16, 4, hidden_dim=16, key=jr.PRNGKey(5)),
+        ContrastiveProjectionHead(16, 4, hidden_dim=16, key=jr.PRNGKey(6)),
+        CTCHead(16, 4, key=jr.PRNGKey(7)),
+        DenseFeatureAdapter(16, 8, key=jr.PRNGKey(8)),
+    ]
+    for head in heads:
+        assert head._is_batched_dispatch is False
+        h_plan = mxq.activation_plan(head, dyn_spec, include_head=True)
+        h_act = mxq.prepare_activations(head, h_plan)
+        assert h_act._is_batched_dispatch is True
+        y_head = _apply_linear(h_act, x_seq, inference=True)
+        assert y_head.shape[0] == 5 and jnp.all(jnp.isfinite(y_head))
+
+    # Direct feature extraction, AttentionPoolingProbe, prepare_fixed_codes, encoder_array_digest, cost_analysis
+    feats = extract_features(vit_act, img, inference=True)
+    assert jnp.all(jnp.isfinite(feats))
+    probe = make_attention_pool_probe(
+        vit_act, in_features=32, out_features=4, num_heads=2, key=jr.PRNGKey(79)
+    )
+    assert probe(img, inference=True).shape == (4,)
+
+    q_w8_a = mxq.prepare_activations(
+        lignax.convert(
+            lignax.prepare(
+                vit,
+                mxq.weight_plan(vit, lignax.presets.w8_per_channel, min_in_features=16),
+            )
+        ),
+        mxq.activation_plan(vit, dyn_spec, asymmetry="auto"),
+    )
+    fixed_wa = mxq.prepare_fixed_codes(q_w8_a)
+    assert jnp.all(
+        jnp.isfinite(mxq.call_resolved(fixed_wa, lambda m: m(img, inference=True)))
+    )
+    assert encoder_array_digest(vit_act) != encoder_array_digest(vit)
+    assert cost_analysis(vit_act, img)["gflops"] > 0.0

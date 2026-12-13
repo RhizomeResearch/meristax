@@ -22,9 +22,15 @@ The subpackages layer as follows:
   preprocessing (`multimodal/preprocessing.py`) lazy and JAX-free outside `multimodal/models/`.
 - `finetune` operates on any of those models: trainable selection, PEFT wrappers, heads, merging, and delta
   serialization.
-- `quantize` integrates with `lignax` (`>=0.1.1,<0.2.0`): Equinox-aware `weight_plan`, per-layer rematerialized
-  `call_resolved`, fixed-code tuning with `prepare_fixed_codes` and `freeze_codes`, and streamed `apply_loftq`. Imported
-  explicitly as `meristax.quantize` (`mxq`); `import meristax` and pure-float paths never import `lignax`.
+- `quantize` integrates with `lignax` (`>=0.1.2,<0.2.0`): Equinox-aware `weight_plan`, `activation_plan`,
+  `explain_activations`, `prepare_activations`, `strip_activations`, streaming O(1)-memory `calibrate_activations`,
+  per-layer rematerialized `call_resolved`, fixed-code tuning with `prepare_fixed_codes` and `freeze_codes`, and
+  streamed `apply_loftq`. Imported explicitly as `meristax.quantize` (`mxq`); `import meristax` and pure-float paths
+  never import `lignax`.
+- `onnx` is a lazy leaf subpackage (`meristax.onnx`, `mxonnx`) behind the `meristax[onnx]` extra providing offline
+  profile validation (`validate_onnx_profile`), float and quantized ONNX export with >2 GiB external-data staging
+  (`export_onnx`), and dual-pass ONNX Runtime verification with `Q/DQ` fusion telemetry (`verify_onnx`). Never imported
+  by top-level `meristax`, `core`, `quantize`, or `serialization`.
 - `conversion` ports PyTorch weights into Equinox models for the maintainer scripts in the repository's `models/`
   directory.
 
@@ -137,19 +143,29 @@ only writer of `_hub_manifest.json`.
 - Checkpoint format (`[serialization.py:_FORMAT]`, `[serialization.py:_FORMAT_VERSION]`,
   `[serialization.py:_CONFIG_FIELDS]`):
   - `config.json` is canonical JSON with the `_CONFIG_FIELDS` fields (format `meristax.checkpoint`, version 1) plus an
-    optional `"quantization"` object (`{"schema_version": 1, "weights": <PlanManifest>, "fingerprint": ...}`, omitted on
-    float checkpoints and rejecting explicit `null` or unknown keys); `has_state` is true exactly when
-    `state.safetensors` exists and the model has `StateIndex` leaves;
+    optional `"quantization"` object (`{"schema_version": 1, "weights": ..., "activations": ..., "fingerprint": ...}`,
+    with at least one of `"weights"` or `"activations"`, omitted on float checkpoints and rejecting explicit `null` or
+    unknown keys); weight-only checkpoints keep `fingerprint == weights_manifest.fingerprint()`, while checkpoints with
+    `"activations"` hash `canonical_json(sorted_section_pairs)` over the section fingerprints; `has_state` is true
+    exactly when `state.safetensors` exists and the model has `StateIndex` leaves;
   - quantized checkpoints pack sub-byte (`bits <= 4`) `QArray.values` into `uint8` lanes and widen sub-byte
-    `QArray.zero_point` to `int8`/`uint8` one leaf at a time on host (`_PackedValuesProxy`, `_WidenedZeroPointProxy`)
-    after checking concreteness and aliasing on the original arrays (`[serialization.py:_require_concrete_unaliased]`),
-    verifying exact Meristax-to-Lignax key-path bijection, and rejecting active fixed-code tuning weights,
-    `FakeQuantized`, `QArray(packed=True)`, 0-D sub-byte `QArray`, and quantized models holding `_is_peft_wrapper`
-    submodules (`ValueError`). On inspect and load, `[serialization.py:_validate_quantization_headers]` validates packed
-    wire headers, rejects stray headers under quantized paths, and enforces unpacked `CheckpointLimits` before reading
-    tensor payloads; host decoding validates trailing pad bits and code bounds, unpacks into 64-byte-aligned host
-    buffers, preserves exact stored `QArray` leaf dtypes under `dtype=` (updating `QArray.compute_dtype` via
-    `lignax.with_compute_dtype`), and never imports `lignax` on pure-float checkpoints;
+    `QArray.zero_point` and `StaticQuantizer.zero_point` to `int8`/`uint8` one leaf at a time on host
+    (`_PackedValuesProxy`, `_WidenedZeroPointProxy`) after checking concreteness and aliasing on the original arrays
+    (`[serialization.py:_require_concrete_unaliased]`), verifying exact Meristax-to-Lignax key-path bijection, and
+    rejecting active fixed-code tuning weights, `FakeQuantized`, `LearnedQuantizer`, `QArray(packed=True)`, 0-D sub-byte
+    `QArray`, and any quantized model (`has_quantized_nodes`) holding `_is_peft_wrapper` submodules (`ValueError`). On
+    inspect and load, `[serialization.py:_validate_quantization_headers]` validates weight and activation headers
+    (including zero-tensor `DynamicQuantizer` entries), rejects stray headers under quantized paths, and enforces
+    unpacked `CheckpointLimits` before reading tensor payloads; Pass A reconstructs `ActQuantized` (`<P>.quantizer`) and
+    `AttentionActQuant` (`<A>.act_quant.<site>`) containers (failing closed on `load_weights` pre-wrapped backbone
+    mismatches, skipping missing checkpoint activation paths and extra unmatched template wrappers under `strict=False`,
+    and skipping/unwrapping mismatched top-level and composite head wrappers—including `Identity` heads, same-shape
+    mismatched head quantizers, and custom `parameter_tags` taggers via stripped `ActQuantized` paths and real weight
+    candidates—under `ignore_mismatched_head=True`), Pass B applies weight manifests, host decoding validates trailing
+    pad bits and code bounds (including widened sub-byte `StaticQuantizer.zero_point`), unpacks into 64-byte-aligned
+    host buffers, preserves exact stored `QArray` and `StaticQuantizer` leaf dtypes under `dtype=` (`skip_dtype_cast`
+    and `exact_dtype_names`, updating `QArray.compute_dtype` via `lignax.with_compute_dtype`), and never imports
+    `lignax` on pure-float checkpoints;
   - each weight file's `safetensors` metadata holds `format`, `format_version`, `model_signature` (`sha256:` over the
     sorted tensor names and shapes, not dtypes, so a bfloat16 copy keeps its signature; `[serialization.py:_signature]`
     over `[core/paths.py:named_arrays]`), `config_sha256` (binding it to its `config.json`) and `architecture`, plus
@@ -259,8 +275,13 @@ only writer of `_hub_manifest.json`.
   `EmbeddingGemma2PreprocessingSpec`, prompts, NaFlex image/video, and HTK log-mel audio).
 - finetune: [./finetune/EGM.md](./finetune/EGM.md) - fine-tuning plans, `TargetSpec` selection, PEFT wrappers, heads and
   probes, recipes, regularization, calibration, model merging, and delta and bundle serialization.
-- quantize: [./quantize/EGM.md](./quantize/EGM.md) - `lignax` weight planning (`weight_plan`), per-layer
-  weight-rematerialized forward resolution (`call_resolved`), and host-streamed LoftQ initialization (`apply_loftq`).
+- quantize: [./quantize/EGM.md](./quantize/EGM.md) - `lignax` weight and activation planning (`weight_plan`,
+  `activation_plan`, `explain_activations`, `prepare_activations`, `strip_activations`), streaming calibration
+  (`calibrate_activations`), per-layer weight-rematerialized forward resolution (`call_resolved`), fixed-code tuning
+  (`prepare_fixed_codes`, `freeze_codes`), and host-streamed LoftQ initialization (`apply_loftq`).
+- onnx: [./onnx/EGM.md](./onnx/EGM.md) - lazy ONNX deployment profile validation (`validate_onnx_profile`), float and
+  quantized ONNX export with >2 GiB external-data staging (`export_onnx`), and dual-pass ORT verification with `Q/DQ`
+  fusion telemetry (`verify_onnx`).
 - conversion: [./conversion/EGM.md](./conversion/EGM.md) - PyTorch-to-Equinox weight conversion helpers.
 
 ## Global Invariants
@@ -309,7 +330,8 @@ only writer of `_hub_manifest.json`.
   model registry. Modality package roots (`vision`, `language`, `audio`, `tabular`, `timeseries`, `multimodal`) register
   nothing and keep host preprocessing/tokenizers free of JAX and Equinox.
 - Optional dependencies are imported lazily and raise `ImportError` that names the extra: `tokenizers` (`tokenizers`),
-  `multimodal` (`meristax[tokenizers]`, Pillow), `extras` (Pillow, scikit-learn, matplotlib), and `torch` (torch, timm).
+  `multimodal` (`meristax[tokenizers]`, Pillow), `extras` (Pillow, scikit-learn, matplotlib), `onnx` (`jax2onnx`,
+  `onnx`, `onnx-ir`; plus `onnxruntime` / `onnxruntime-gpu` for `verify_onnx`), and `torch` (torch, timm).
 - Cross-device collectives: `vision/query_training` (`psum`, `pmin`) when an `axis_name` is given
   (`[vision/query_training/_loss.py:reduce_query_losses]`), and PMT's `ReferenceBatchNorm` (`psum`) on every
   non-inference call, over its `axis_name`, which defaults to `pmt_batch`

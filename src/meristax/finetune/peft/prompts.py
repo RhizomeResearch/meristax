@@ -24,7 +24,7 @@ from meristax.core._quantize import (
     materialize_weight_deterministic,
 )
 from meristax.core.intermediates import intermediate_indices
-from meristax.core.layers._apply import _apply_linear
+from meristax.core.layers._apply import _apply_linear, _unwrap_layer
 from meristax.core.layers.generic import BlockChunk
 from meristax.core.layers.rotary import RotaryFactors, insert_rotary_identity
 
@@ -459,11 +459,7 @@ def _patch_fan_in(model: PyTree) -> int | None:
 
     patch_embed = getattr(model, "patch_embed", None)
     patch_size = getattr(patch_embed, "patch_size", None)
-    proj = getattr(patch_embed, "proj", None)
-    # PEFT wrappers, such as scale-shift on the patch convolution, keep the
-    # wrapped projection as ``base``.
-    while hasattr(proj, "base"):
-        proj = proj.base
+    proj = _unwrap_layer(getattr(patch_embed, "proj", None))
     in_channels = getattr(proj, "in_channels", None)
     if patch_size is None or in_channels is None:
         return None

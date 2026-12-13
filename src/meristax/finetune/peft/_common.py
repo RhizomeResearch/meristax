@@ -13,7 +13,11 @@ import jax.numpy as jnp
 import jax.random as jr
 
 from ...core._prng import split_optional_key
-from ...core._quantize import is_quantized_weight, logical_owner_slot
+from ...core._quantize import (
+    is_inside_activation_quantizer,
+    is_quantized_weight,
+    logical_owner_slot,
+)
 from ...core.layers._apply import (
     _apply_module_last_dim,
     _call_vector_module,
@@ -285,6 +289,8 @@ def resolve_module_targets(
     def owning_modules(selected: Iterable[ParamInfo]) -> set[Path]:
         modules: set[Path] = set()
         for info in selected:
+            if is_inside_activation_quantizer(model, info.path):
+                continue
             slot = logical_owner_slot(model, info.path, fields=owners)
             if slot is not None:
                 modules.add(slot[0])

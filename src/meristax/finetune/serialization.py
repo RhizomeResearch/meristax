@@ -63,8 +63,10 @@ from meristax._safetensors import (
 )
 from meristax.core._quantize import (
     extract_quantization_fingerprint,
-    has_quantized_nodes,
+    has_quantized_weights,
+    is_learned_quantizer,
     is_qarray,
+    is_static_quantizer,
     iter_qarray_children,
     logical_param_count,
 )
@@ -310,6 +312,9 @@ def save_delta(
 
     if not isinstance(path, (str, os.PathLike)):
         raise TypeError("save_delta path must be a str or os.PathLike.")
+    _reject_unconverted_learned_quantizers(model, label="model")
+    if base_model is not None:
+        _reject_unconverted_learned_quantizers(base_model, label="base_model")
     if isinstance(model_state, eqx.nn.State):
         model_state = state_arrays(state_index_paths(model), model_state)
     resolved_base_model = base_model
@@ -1953,11 +1958,30 @@ def _delta_param_count(
     return count
 
 
+def _reject_unconverted_learned_quantizers(tree: PyTree, *, label: str) -> None:
+    for leaf in jtu.tree_leaves(tree, is_leaf=is_learned_quantizer):
+        if is_learned_quantizer(leaf):
+            raise ValueError(
+                f"save_delta cannot serialize {label} with unconverted "
+                "LearnedQuantizer leaves; freeze them with lignax.convert(...) first."
+            )
+
+
+def _is_qarray_or_static_quantizer(node: Any) -> bool:
+    return is_qarray(node) or is_static_quantizer(node)
+
+
 def _dtype_summary(tree: PyTree) -> dict[str, int]:
     summary: dict[str, int] = {}
-    for leaf in jtu.tree_leaves(tree, is_leaf=is_qarray):
+    for leaf in jtu.tree_leaves(tree, is_leaf=_is_qarray_or_static_quantizer):
         if is_qarray(leaf):
             for _, child in iter_qarray_children(leaf):
+                if eqx.is_array(child):
+                    dtype = str(jnp.dtype(child.dtype))
+                    summary[dtype] = summary.get(dtype, 0) + int(child.size)
+            continue
+        if is_static_quantizer(leaf):
+            for child in jtu.tree_leaves(leaf):
                 if eqx.is_array(child):
                     dtype = str(jnp.dtype(child.dtype))
                     summary[dtype] = summary.get(dtype, 0) + int(child.size)
@@ -2138,12 +2162,19 @@ def _capture_trainable_delta(
 
 def _unselected_check_leaves(tree: PyTree) -> dict[TreePath, Any]:
     leaves: dict[TreePath, Any] = {}
-    for key_path, leaf in jtu.tree_leaves_with_path(tree, is_leaf=is_qarray):
+    for key_path, leaf in jtu.tree_leaves_with_path(
+        tree, is_leaf=_is_qarray_or_static_quantizer
+    ):
         path = key_path_to_path(key_path)
         if is_qarray(leaf):
             for field_name, child in iter_qarray_children(leaf):
                 if eqx.is_array(child):
                     leaves[(*path, field_name)] = child
+            continue
+        if is_static_quantizer(leaf):
+            for sub_kp, child in jtu.tree_leaves_with_path(leaf):
+                if eqx.is_array(child):
+                    leaves[(*path, *key_path_to_path(sub_kp))] = child
             continue
         if eqx.is_inexact_array(leaf):
             leaves[path] = leaf
@@ -2336,7 +2367,7 @@ def _metadata_scalar(value: Any) -> Any:
 
 
 def _is_mergeable(bundle: FineTuneBundle, *, base_model: PyTree | None = None) -> bool:
-    if base_model is not None and has_quantized_nodes(base_model):
+    if base_model is not None and has_quantized_weights(base_model):
         return False
     return _codec_for_load(bundle.method).is_mergeable(bundle)
 

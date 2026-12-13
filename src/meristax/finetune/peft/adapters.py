@@ -12,6 +12,10 @@ import jax.random as jr
 import jax.tree_util as jtu
 
 from meristax.core._prng import split_optional_key
+from meristax.core._quantize import (
+    is_inside_activation_quantizer,
+    strip_act_quant_layer_path,
+)
 from meristax.core.ops import softmax
 from meristax.core.parameters import buffer
 
@@ -1532,7 +1536,9 @@ def _target_block_paths(
     tagger: Tagger | None,
 ) -> tuple[Path, ...]:
     block_paths = {
-        _block_path(info.path) for info in resolve_target(model, target, tagger=tagger)
+        _block_path(info.path, model=model)
+        for info in resolve_target(model, target, tagger=tagger)
+        if not is_inside_activation_quantizer(model, info.path)
     }
     block_paths.discard(())
     if not block_paths and not target.allow_empty:
@@ -1543,12 +1549,14 @@ def _target_block_paths(
     return tuple(sorted(block_paths, key=path_to_str))
 
 
-def _block_path(path: Path) -> Path:
+def _block_path(path: Path, *, model: PyTree | None = None) -> Path:
     parts = tuple(str(part) for part in path)
     for index in range(len(parts) - 2, -1, -1):
         part = parts[index]
         if part in {"blocks", "block"}:
             return path[: index + 2]
+    if model is not None:
+        return strip_act_quant_layer_path(model, path)[:-1]
     return path[:-1]
 
 

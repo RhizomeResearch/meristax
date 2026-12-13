@@ -1,0 +1,637 @@
+"""Tests for lazy meristax.onnx (mxonnx) validation, quantized export, and dual-pass verification."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import jax.random as jr
+import numpy as np
+import pytest
+
+onnx = pytest.importorskip("onnx")
+onnx_ir = pytest.importorskip("onnx_ir")
+jax2onnx = pytest.importorskip("jax2onnx")
+ort = pytest.importorskip("onnxruntime")
+
+import lignax
+import lignax.export_ops
+from onnx import TensorProto, helper
+
+import meristax.finetune as mxft
+import meristax.onnx as mxonnx
+import meristax.quantize as mxq
+from meristax.core.layers import Attention, with_attention_implementation
+from meristax.finetune.peft.lora import LoRAConfig, apply_lora
+
+
+class _TinyLinearBlock(eqx.Module):
+    fc1: eqx.nn.Linear
+    fc2: eqx.nn.Linear
+
+    def __init__(self, key: jax.Array):
+        k1, k2 = jr.split(key)
+        self.fc1 = eqx.nn.Linear(16, 16, key=k1)
+        self.fc2 = eqx.nn.Linear(16, 8, key=k2)
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        return self.fc2(jax.nn.gelu(self.fc1(x)))
+
+
+def test_onnx_lazy_import_firewall_and_pure_float_lignax_isolation():
+    # 1. `import meristax.onnx` must NOT load jax2onnx, onnx, onnx_ir, onnxruntime, or lignax.
+    probe_import = """
+import sys
+import meristax.onnx as mxonnx
+for banned in ("jax2onnx", "onnx", "onnx_ir", "onnxruntime", "lignax"):
+    assert banned not in sys.modules, f"{banned} eagerly imported on import meristax.onnx"
+assert hasattr(mxonnx, "export_onnx")
+assert "lignax" not in sys.modules
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", probe_import],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    # 2. Pure-float export_onnx AND verify_onnx must NOT import lignax or meristax.quantize.
+    probe_float = """
+import sys
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import jax.random as jr
+import numpy as np
+import meristax.onnx as mxonnx
+
+lin = eqx.nn.Linear(8, 4, key=jr.PRNGKey(0))
+proto = mxonnx.export_onnx(
+    lin,
+    lambda m, x: jax.vmap(m)(x),
+    inputs=[jax.ShapeDtypeStruct((2, 8), jnp.float32)],
+    opset=18,
+    input_names=["x"],
+    output_names=["y"],
+)
+report = mxonnx.verify_onnx(
+    proto,
+    lin,
+    lambda m, x: jax.vmap(m)(x),
+    [(np.ones((2, 8), dtype=np.float32),)],
+)
+assert report.batches_tested == 1
+assert "lignax" not in sys.modules, "lignax imported during pure-float export/verify"
+assert "meristax.quantize" not in sys.modules, "meristax.quantize imported during pure-float export/verify"
+"""
+    res_f = subprocess.run(
+        [sys.executable, "-c", probe_float], capture_output=True, text=True, check=False
+    )
+    assert res_f.returncode == 0, res_f.stdout + res_f.stderr
+
+
+def test_validate_onnx_profile_matrix_and_allow_unconverted():
+    k = jr.PRNGKey(1)
+    model = _TinyLinearBlock(k)
+
+    # 1. Pure float model passes plain_onnx, onnx_qdq, ort_cpu at opset 18; rejects opset < 18
+    for prof in ("plain_onnx", "onnx_qdq", "ort_cpu"):
+        rep = mxonnx.validate_onnx_profile(model, prof, opset=18)
+        assert rep.ok, rep.issues
+    rep_low = mxonnx.validate_onnx_profile(model, "plain_onnx", opset=17)
+    assert not rep_low.ok and rep_low.issues[0].code == "opset_too_low"
+    with pytest.raises(ValueError, match="opset_too_low"):
+        rep_low.raise_for_issues()
+
+    # 2. cuDNN attention rejected across all profiles
+    attn_cudnn = with_attention_implementation(
+        Attention(dim=16, num_heads=2, key=k), "cudnn"
+    )
+    assert not mxonnx.validate_onnx_profile(attn_cudnn, "plain_onnx", opset=18).ok
+
+    # 3. bf16 Conv requires opset >= 22
+    conv_bf16 = eqx.nn.Conv2d(4, 4, 3, key=k)
+    conv_bf16 = eqx.tree_at(
+        lambda m: m.weight, conv_bf16, conv_bf16.weight.astype(jnp.bfloat16)
+    )
+    rep_c21 = mxonnx.validate_onnx_profile(conv_bf16, "plain_onnx", opset=21)
+    assert (
+        not rep_c21.ok
+        and rep_c21.issues[0].code == "bf16_conv_opset"
+        and rep_c21.required_opset == 22
+    )
+    assert mxonnx.validate_onnx_profile(conv_bf16, "plain_onnx", opset=22).ok
+
+    # 4. QAT FakeQuantized / LearnedQuantizer rejected when allow_unconverted=False, projected when True
+    w8_spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=8, signed=True),
+            scales=(lignax.ScaleLevel(lignax.Channel((-1,)), "float32", True),),
+        ),
+        range=lignax.Learned(),
+    )
+    w_plan = mxq.weight_plan(model, w8_spec, min_in_features=8)
+    fq_model = lignax.prepare(model, w_plan)
+    a_plan = mxq.activation_plan(fq_model, lignax.presets.a8_learned_per_tensor)
+    x_cal = jr.normal(jr.PRNGKey(2), (4, 16))
+    qat_model, _ = mxq.calibrate_activations(
+        fq_model, a_plan, lambda m, inp: jax.vmap(m)(inp), [(x_cal,)], mode="learned"
+    )
+
+    rep_strict = mxonnx.validate_onnx_profile(
+        qat_model, "ort_cpu", opset=21, allow_unconverted=False
+    )
+    codes = {i.code for i in rep_strict.issues}
+    assert "unconverted_fake_quantized" in codes
+    assert "unconverted_learned_quantizer" in codes
+
+    rep_projected = mxonnx.validate_onnx_profile(
+        qat_model, "ort_cpu", opset=21, allow_unconverted=True
+    )
+    assert rep_projected.ok, rep_projected.issues
+
+    # FakeQuantized compute_dtype override & stochastic weight rounding under allow_unconverted=True
+    fq_bf16 = lignax.with_compute_dtype(
+        lignax.prepare(
+            model,
+            mxq.weight_plan(model, lignax.presets.w8_per_channel, min_in_features=8),
+        ),
+        jnp.bfloat16,
+    )
+    rep_fq_ort = mxonnx.validate_onnx_profile(
+        fq_bf16, profile="ort_cpu", opset=21, allow_unconverted=True
+    )
+    assert not rep_fq_ort.ok
+    assert any(issue.code == "ort_cpu_compute_dtype" for issue in rep_fq_ort.issues)
+    rep_fq_qdq21 = mxonnx.validate_onnx_profile(
+        fq_bf16, profile="onnx_qdq", opset=21, allow_unconverted=True
+    )
+    assert not rep_fq_qdq21.ok
+    assert any(
+        issue.code == "opset_too_low" and issue.required_opset == 23
+        for issue in rep_fq_qdq21.issues
+    )
+    assert mxonnx.validate_onnx_profile(
+        fq_bf16, profile="onnx_qdq", opset=23, allow_unconverted=True
+    ).ok
+
+    stoch_w_spec = lignax.QSpec(
+        encoding=lignax.presets.w8_per_channel.encoding,
+        range=lignax.absmax,
+        rounding="stochastic",
+    )
+    fq_stoch = lignax.prepare(
+        model, mxq.weight_plan(model, stoch_w_spec, min_in_features=8)
+    )
+    assert mxonnx.validate_onnx_profile(
+        fq_stoch, profile="onnx_qdq", opset=21, allow_unconverted=True
+    ).ok
+
+    # Packed QArray inside Conv2d returns packed_qarray issue instead of raising
+    conv_f32 = eqx.nn.Conv2d(8, 8, 3, padding=1, key=k)
+    w4_ch_conv = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=4, signed=True),
+            scales=(lignax.ScaleLevel(lignax.Channel((-1,)), "float32", True),),
+        ),
+        range=lignax.absmax,
+    )
+    conv_packed = lignax.pack_tree(
+        lignax.convert(
+            lignax.prepare(
+                conv_f32,
+                mxq.weight_plan(
+                    conv_f32, w4_ch_conv, allow_conv=True, min_in_features=1
+                ),
+            )
+        )
+    )
+    rep_packed_conv = mxonnx.validate_onnx_profile(
+        conv_packed, profile="plain_onnx", opset=18
+    )
+    assert not rep_packed_conv.ok
+    assert any(issue.code == "packed_qarray" for issue in rep_packed_conv.issues)
+
+    # 5. Converted W8A8 passes ort_cpu @ opset 18; W4 Block Linear requires opset >= 21; W4 Conv rejected on ort_cpu
+    converted = lignax.convert(qat_model)
+    assert mxonnx.validate_onnx_profile(converted, "ort_cpu", opset=18).ok
+
+    int4_block = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=4, signed=True),
+            scales=(lignax.ScaleLevel(lignax.Block(-1, 8), "float32", True),),
+        ),
+        range=lignax.absmax,
+    )
+    w4_model = lignax.convert(
+        lignax.prepare(model, mxq.weight_plan(model, int4_block, min_in_features=8))
+    )
+    rep_w4_18 = mxonnx.validate_onnx_profile(w4_model, "ort_cpu", opset=18)
+    assert not rep_w4_18.ok and rep_w4_18.required_opset == 21
+    assert mxonnx.validate_onnx_profile(w4_model, "ort_cpu", opset=21).ok
+
+    # bf16 compute_dtype on QArray requires opset >= 23 in onnx_qdq and rejected in ort_cpu
+    w8_bf16 = lignax.with_compute_dtype(converted, jnp.bfloat16)
+    assert not mxonnx.validate_onnx_profile(w8_bf16, "onnx_qdq", opset=21).ok
+    assert mxonnx.validate_onnx_profile(w8_bf16, "onnx_qdq", opset=23).ok
+    assert not mxonnx.validate_onnx_profile(w8_bf16, "ort_cpu", opset=23).ok
+
+    # DynamicQuantizer allowed in plain_onnx, rejected in onnx_qdq/ort_cpu
+    dyn_model = mxq.prepare_activations(
+        model, mxq.activation_plan(model, lignax.presets.a8_dynamic_per_token)
+    )
+    assert mxonnx.validate_onnx_profile(dyn_model, "plain_onnx", opset=18).ok
+    assert not mxonnx.validate_onnx_profile(dyn_model, "onnx_qdq", opset=21).ok
+
+    # Packed QArray, _FixedCodes, and unmerged PEFT rejected
+    assert not mxonnx.validate_onnx_profile(
+        lignax.pack_tree(w4_model), "plain_onnx", opset=18
+    ).ok
+    lora_w4 = apply_lora(
+        w4_model,
+        LoRAConfig(rank=2, target=mxft.TargetSpec(include=("fc1",))),
+        key=jr.PRNGKey(3),
+    )
+    assert not mxonnx.validate_onnx_profile(lora_w4, "plain_onnx", opset=18).ok
+    fc_fixed = mxq.prepare_fixed_codes(w4_model)
+    assert not mxonnx.validate_onnx_profile(fc_fixed, "plain_onnx", opset=18).ok
+
+
+def test_export_onnx_auto_fallback_metadata_external_data_and_plain_quantized_parity(
+    tmp_path: Path,
+):
+    model = _TinyLinearBlock(jr.PRNGKey(5))
+    w8_spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=8, signed=True),
+            scales=(lignax.ScaleLevel(lignax.Channel((-1,)), "float32", True),),
+        ),
+        range=lignax.absmax,
+    )
+    q_model = lignax.convert(
+        lignax.prepare(model, mxq.weight_plan(model, w8_spec, min_in_features=8))
+    )
+    a_plan = mxq.activation_plan(
+        q_model, lignax.presets.a8_static_per_tensor, asymmetry="auto"
+    )
+    cal_x = jr.normal(jr.PRNGKey(6), (4, 16))
+    w8a8, _ = mxq.calibrate_activations(
+        q_model, a_plan, lambda m, inp: jax.vmap(m)(inp), [(cal_x,)], mode="static"
+    )
+
+    # Without lignax Q/DQ plugins in jax2onnx 0.19.0:
+    # - profile="auto" falls back cleanly to "plain_onnx"
+    # - explicit profile="onnx_qdq" / "ort_cpu" fails closed with RuntimeError
+    with pytest.raises(RuntimeError, match="lignax.dequantize_linear"):
+        mxonnx.export_onnx(
+            w8a8,
+            lambda m, x: jax.vmap(m)(x),
+            inputs=[jax.ShapeDtypeStruct((2, 16), jnp.float32)],
+            profile="onnx_qdq",
+            opset=21,
+        )
+
+    proto = mxonnx.export_onnx(
+        w8a8,
+        lambda m, x: jax.vmap(m)(x),
+        inputs=[jax.ShapeDtypeStruct((2, 16), jnp.float32)],
+        profile="auto",
+        opset=21,
+        input_names=["x"],
+        output_names=["y"],
+    )
+    meta = {p.key: p.value for p in proto.metadata_props}
+    assert meta["meristax.onnx.profile"] == "plain_onnx"
+    assert meta["meristax.onnx.lowering_mode"] == "plain_onnx"
+    assert meta["meristax.onnx.opset"] == "21"
+    assert "meristax.lignax_version" in meta
+    assert "meristax.quantization.fingerprint" in meta
+
+    # Verify exported plain_onnx quantized graph on ORT CPU (dual-pass)
+    sample = np.asarray(jr.normal(jr.PRNGKey(7), (2, 16)), dtype=np.float32)
+    v_rep = mxonnx.verify_onnx(proto, w8a8, lambda m, x: jax.vmap(m)(x), [(sample,)])
+    assert v_rep.profile == "plain_onnx"
+    assert v_rep.opt_off_vs_jax[0].max_abs_diff < 1e-4
+
+    # External data staging above threshold, error on output_path=None above threshold,
+    # and stale .onnx.data cleanup when rewriting below threshold.
+    with pytest.raises(ValueError, match="external_data_threshold"):
+        mxonnx.export_onnx(
+            model,
+            lambda m, x: jax.vmap(m)(x),
+            inputs=[jax.ShapeDtypeStruct((2, 16), jnp.float32)],
+            output_path=None,
+            external_data_threshold=64,
+        )
+
+    ext_path = tmp_path / "model.onnx"
+    big_lin = eqx.nn.Linear(32, 32, key=jr.PRNGKey(70))
+    big_sample = np.asarray(jr.normal(jr.PRNGKey(71), (2, 32)), dtype=np.float32)
+    written = mxonnx.export_onnx(
+        big_lin,
+        lambda m, x: jax.vmap(m)(x),
+        inputs=[jax.ShapeDtypeStruct((2, 32), jnp.float32)],
+        output_path=ext_path,
+        external_data_threshold=64,
+    )
+    assert written == ext_path
+    assert ext_path.is_file()
+    data_path = tmp_path / "model.onnx.data"
+    assert data_path.is_file() and data_path.stat().st_size > 0
+    ext_meta = {
+        prop.key: prop.value
+        for prop in onnx.load(str(ext_path), load_external_data=False).metadata_props
+    }
+    assert ext_meta.get("meristax.onnx.external_data_file") == "model.onnx.data"
+    # Verify path-based verify_onnx works cleanly on external-data files too
+    v_ext = mxonnx.verify_onnx(
+        ext_path, big_lin, lambda m, x: jax.vmap(m)(x), [(big_sample,)]
+    )
+    assert v_ext.opt_off_vs_jax[0].max_abs_diff < 1e-4
+
+    # When all tensors are <= 1024 bytes, no empty .onnx.data file or dangling metadata is written
+    tiny_path = tmp_path / "tiny.onnx"
+    tiny_lin = eqx.nn.Linear(4, 4, key=jr.PRNGKey(72))
+    mxonnx.export_onnx(
+        tiny_lin,
+        lambda m, x: jax.vmap(m)(x),
+        inputs=[jax.ShapeDtypeStruct((2, 4), jnp.float32)],
+        output_path=tiny_path,
+        external_data_threshold=32,
+    )
+    assert not (tmp_path / "tiny.onnx.data").exists()
+    tiny_meta = {
+        prop.key: prop.value
+        for prop in onnx.load(str(tiny_path), load_external_data=False).metadata_props
+    }
+    assert "meristax.onnx.external_data_file" not in tiny_meta
+
+    # Rewriting single-file below threshold removes stale .onnx.data if present
+    data_path.write_bytes(b"stale")
+    mxonnx.export_onnx(
+        model,
+        lambda m, x: jax.vmap(m)(x),
+        inputs=[jax.ShapeDtypeStruct((2, 16), jnp.float32)],
+        output_path=ext_path,
+        external_data_threshold=10_000_000,
+    )
+    assert not data_path.exists()
+
+
+def test_qdq_closed_jaxpr_contract_with_state_input_symbolic_batch_and_vmap():
+    # Acceptance check #5A: verify Q/DQ primitive equations under StateInput-lifted QArray.values,
+    # symbolic batch "B", and jax.vmap with zero constant-folding of weights and 0D/1D folded scales.
+    model = _TinyLinearBlock(jr.PRNGKey(8))
+    w8_spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=8, signed=True),
+            scales=(lignax.ScaleLevel(lignax.Channel((-1,)), "float32", True),),
+        ),
+        range=lignax.absmax,
+    )
+    q_model = lignax.convert(
+        lignax.prepare(model, mxq.weight_plan(model, w8_spec, min_in_features=8))
+    )
+    a_plan = mxq.activation_plan(
+        q_model, lignax.presets.a8_static_per_tensor, asymmetry="auto"
+    )
+    cal_x = jr.normal(jr.PRNGKey(9), (4, 16))
+    w8a8, _ = mxq.calibrate_activations(
+        q_model, a_plan, lambda m, inp: jax.vmap(m)(inp), [(cal_x,)], mode="static"
+    )
+
+    b_sym = jax.export.symbolic_shape("B")[0]
+    x_sym = jax.ShapeDtypeStruct((b_sym, 16), jnp.float32)
+
+    # Lift QArray.values as traced arguments (mirroring jax2onnx StateInput lifting)
+    w_fc1_vals = w8a8.fc1.layer.weight.values
+    w_fc2_vals = w8a8.fc2.layer.weight.values
+
+    def entry(w1_v, w2_v, x):
+        m = eqx.tree_at(
+            lambda t: (t.fc1.layer.weight.values, t.fc2.layer.weight.values),
+            w8a8,
+            (w1_v, w2_v),
+        )
+        with lignax.export_ops.lowering_context(mode="qdq"):
+            resolved = mxq._resolve.resolve_unwrapped(m)
+            return jax.vmap(resolved)(x)
+
+    closed = jax.make_jaxpr(entry)(
+        jax.ShapeDtypeStruct(w_fc1_vals.shape, w_fc1_vals.dtype),
+        jax.ShapeDtypeStruct(w_fc2_vals.shape, w_fc2_vals.dtype),
+        x_sym,
+    )
+    prims = [eqn.primitive.name for eqn in closed.jaxpr.eqns]
+    assert prims.count("lignax.dequantize_linear") == 2
+    assert prims.count("lignax.quantize_dequantize_linear") == 2
+    # Scales must be folded constants (no spurious squeeze eqns feeding dequantize_linear)
+    assert "squeeze" not in prims
+    # Verify per-channel weight axis and per-tensor activation axis
+    dq_eqns = [
+        e for e in closed.jaxpr.eqns if e.primitive.name == "lignax.dequantize_linear"
+    ]
+    qdq_eqns = [
+        e
+        for e in closed.jaxpr.eqns
+        if e.primitive.name == "lignax.quantize_dequantize_linear"
+    ]
+    assert all(e.params["axis"] == 0 for e in dq_eqns)
+    assert all(e.params["axis"] is None for e in qdq_eqns)
+
+
+def test_verify_onnx_synthetic_qdq_fusion_telemetry_and_hygiene(tmp_path: Path):
+    # Acceptance check #5B: synthetic onnx.helper Q/DQ W8A8 graph fuses to MatMulIntegerToFloat
+    # (or QLinearMatMul), and W4A32 block-wise graph fuses to MatMulNBits on ORT CPU!
+    rng = np.random.default_rng(12)
+    x_val = rng.standard_normal((3, 16)).astype(np.float32)
+    w_f32 = rng.standard_normal((16, 8)).astype(np.float32) * 0.25
+
+    # 1. Synthetic W8A8 Q/DQ MatMul (opset 21): X -> Q -> DQ -> MatMul(DQ(W_int8)) -> Y
+    x_scale = np.float32(np.max(np.abs(x_val)) / 127.0)
+    x_zp = np.int8(0)
+    w_scale = np.float32(np.max(np.abs(w_f32)) / 127.0)
+    w_zp = np.int8(0)
+    w_q = np.clip(np.rint(w_f32 / w_scale), -127, 127).astype(np.int8)
+
+    w8a8_graph = helper.make_graph(
+        nodes=[
+            helper.make_node("QuantizeLinear", ["x", "x_scale", "x_zp"], ["x_q"]),
+            helper.make_node("DequantizeLinear", ["x_q", "x_scale", "x_zp"], ["x_dq"]),
+            helper.make_node("DequantizeLinear", ["w_q", "w_scale", "w_zp"], ["w_dq"]),
+            helper.make_node("MatMul", ["x_dq", "w_dq"], ["y"]),
+        ],
+        name="synthetic_w8a8_qdq",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, ["B", 16])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, ["B", 8])],
+        initializer=[
+            helper.make_tensor("x_scale", TensorProto.FLOAT, [], [float(x_scale)]),
+            helper.make_tensor("x_zp", TensorProto.INT8, [], [int(x_zp)]),
+            helper.make_tensor(
+                "w_q", TensorProto.INT8, [16, 8], w_q.flatten().tolist()
+            ),
+            helper.make_tensor("w_scale", TensorProto.FLOAT, [], [float(w_scale)]),
+            helper.make_tensor("w_zp", TensorProto.INT8, [], [int(w_zp)]),
+        ],
+    )
+    w8a8_model = helper.make_model(
+        w8a8_graph, opset_imports=[helper.make_opsetid("", 21)]
+    )
+    w8a8_model.ir_version = 10
+
+    def ref_w8a8(_m: Any, x: jax.Array) -> jax.Array:
+        xq = jnp.clip(jnp.rint(x / x_scale), -128.0, 127.0) * x_scale
+        wdq = jnp.asarray(w_q, dtype=jnp.float32) * w_scale
+        return xq @ wdq
+
+    dummy = eqx.nn.Identity()
+    # Symbolic batch "B" with < 2 batches emits UserWarning
+    with pytest.warns(UserWarning, match="symbolic batch"):
+        rep_warn = mxonnx.verify_onnx(
+            w8a8_model, dummy, ref_w8a8, [(x_val,)], require_qdq_fusion=True
+        )
+    assert rep_warn.raw_qdq_ops == {"DequantizeLinear": 2, "QuantizeLinear": 1}
+    assert sum(rep_warn.fused_quant_ops.values()) >= 1
+    assert any(
+        op in rep_warn.fused_quant_ops
+        for op in ("MatMulIntegerToFloat", "QLinearMatMul", "MatMulInteger", "QGemm")
+    )
+
+    # 2 batches suppresses symbolic batch warning
+    rep_ok = mxonnx.verify_onnx(
+        w8a8_model,
+        dummy,
+        ref_w8a8,
+        [(x_val,), (x_val[:1],)],
+        require_qdq_fusion=True,
+    )
+    assert rep_ok.batches_tested == 2
+
+    # 2. Synthetic W4A32 block-wise MatMul (opset 21) -> MatMulNBits fusion on ORT CPU
+    # K=32, N=16, block_size=16 -> W_int4 shape (32, 16), scale shape (2, 16) with axis=0, block_size=16
+    x4 = rng.standard_normal((2, 32)).astype(np.float32)
+    w4_f32 = rng.standard_normal((32, 16)).astype(np.float32) * 0.25
+    w4_blocks = w4_f32.reshape(2, 16, 16)
+    w4_scale = (np.max(np.abs(w4_blocks), axis=1) / 7.0).astype(np.float32)  # (2, 16)
+    w4_q = (
+        np.clip(np.rint(w4_blocks / w4_scale[:, None, :]), -8, 7)
+        .astype(np.int8)
+        .reshape(32, 16)
+    )
+    w4_zp = np.zeros((2, 16), dtype=np.int8)
+
+    # Pack signed int4 values into ONNX INT4 TensorProto using onnx.helper.make_tensor
+    w4_proto = helper.make_tensor(
+        "w4_q", TensorProto.INT4, [32, 16], w4_q.flatten().tolist()
+    )
+    w4_zp_proto = helper.make_tensor(
+        "w4_zp", TensorProto.INT4, [2, 16], w4_zp.flatten().tolist()
+    )
+
+    w4_graph = helper.make_graph(
+        nodes=[
+            helper.make_node(
+                "DequantizeLinear",
+                ["w4_q", "w4_scale", "w4_zp"],
+                ["w4_dq"],
+                axis=0,
+                block_size=16,
+            ),
+            helper.make_node("MatMul", ["x", "w4_dq"], ["y"]),
+        ],
+        name="synthetic_w4_block_qdq",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 32])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 16])],
+        initializer=[
+            w4_proto,
+            helper.make_tensor(
+                "w4_scale", TensorProto.FLOAT, [2, 16], w4_scale.flatten().tolist()
+            ),
+            w4_zp_proto,
+        ],
+    )
+    w4_model = helper.make_model(w4_graph, opset_imports=[helper.make_opsetid("", 21)])
+    w4_model.ir_version = 10
+
+    def ref_w4(_m: Any, x: jax.Array) -> jax.Array:
+        wdq = (
+            jnp.asarray(w4_q.reshape(2, 16, 16), dtype=jnp.float32)
+            * jnp.asarray(w4_scale[:, None, :], dtype=jnp.float32)
+        ).reshape(32, 16)
+        return x @ wdq
+
+    rep_w4 = mxonnx.verify_onnx(
+        w4_model, dummy, ref_w4, [(x4,)], require_qdq_fusion=True
+    )
+    assert "MatMulNBits" in rep_w4.fused_quant_ops
+
+    # 3. Leaked PRNG op fails closed; require_qdq_fusion=True fails on pure-float graph
+    leaked_graph = helper.make_graph(
+        nodes=[helper.make_node("RandomNormalLike", ["x"], ["y"])],
+        name="leaked_prng",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 8])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 8])],
+    )
+    leaked_model = helper.make_model(
+        leaked_graph, opset_imports=[helper.make_opsetid("", 18)]
+    )
+    with pytest.raises(ValueError, match="leaked"):
+        mxonnx.verify_onnx(
+            leaked_model, dummy, lambda _m, x: x, [(np.zeros((2, 8), np.float32),)]
+        )
+
+    float_proto = mxonnx.export_onnx(
+        _TinyLinearBlock(jr.PRNGKey(13)),
+        lambda m, x: jax.vmap(m)(x),
+        inputs=[jax.ShapeDtypeStruct((2, 16), jnp.float32)],
+        opset=18,
+    )
+    with pytest.raises(ValueError, match="fused 0"):
+        mxonnx.verify_onnx(
+            float_proto,
+            _TinyLinearBlock(jr.PRNGKey(13)),
+            lambda m, x: jax.vmap(m)(x),
+            [(np.zeros((2, 16), np.float32),)],
+            require_qdq_fusion=True,
+        )
+
+    # 4. Unnamed duplicate Q/DQ nodes across multiple batches are counted accurately per run,
+    # and bare arrays in sample_batches are rejected with TypeError.
+    s_t = helper.make_tensor("s", TensorProto.FLOAT, [], [0.1])
+    zp_t = helper.make_tensor("zp", TensorProto.UINT8, [], [128])
+    dup_graph = helper.make_graph(
+        nodes=[
+            helper.make_node("QuantizeLinear", ["x", "s", "zp"], ["q1"]),
+            helper.make_node("DequantizeLinear", ["q1", "s", "zp"], ["d1"]),
+            helper.make_node("Relu", ["d1"], ["r1"]),
+            helper.make_node("QuantizeLinear", ["r1", "s", "zp"], ["q2"]),
+            helper.make_node("DequantizeLinear", ["q2", "s", "zp"], ["y"]),
+        ],
+        name="unnamed_dup_qdq",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])],
+        initializer=[s_t, zp_t],
+    )
+    dup_model = helper.make_model(
+        dup_graph, opset_imports=[helper.make_opsetid("", 21)]
+    )
+    dup_model.ir_version = 10
+
+    def ref_dup(_m: Any, x: jax.Array) -> jax.Array:
+        d1 = (jnp.clip(jnp.rint(x / 0.1) + 128.0, 0.0, 255.0) - 128.0) * 0.1
+        r1 = jax.nn.relu(d1)
+        return (jnp.clip(jnp.rint(r1 / 0.1) + 128.0, 0.0, 255.0) - 128.0) * 0.1
+
+    b1 = np.full((2, 4), 0.3, dtype=np.float32)
+    b2 = np.full((2, 4), -0.2, dtype=np.float32)
+    dup_rep = mxonnx.verify_onnx(dup_model, dummy, ref_dup, [(b1,), (b2,)])
+    assert dup_rep.remaining_qdq_ops == {"DequantizeLinear": 2, "QuantizeLinear": 2}
+
+    with pytest.raises(TypeError, match="tuple or list"):
+        mxonnx.verify_onnx(dup_model, dummy, ref_dup, [b1])  # type: ignore[list-item]

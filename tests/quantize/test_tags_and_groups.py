@@ -9,6 +9,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
+import jax.tree_util as jtu
 import lignax
 import pytest
 
@@ -455,6 +456,58 @@ def test_fixed_code_tuning_preserves_codes_and_dequantization_gradients(
     assert jnp.allclose(frozen.weight.dequantize(), weight * 1.17)
 
 
+def test_fixed_code_tuning_positivity_floor_and_recovery_gradient():
+    base = eqx.nn.Linear(8, 1, use_bias=False, key=jr.key(0))
+    spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            lignax.IntFormat(bits=4, signed=True),
+            (lignax.ScaleLevel(lignax.Block(-1, 8), "float32", True),),
+        ),
+        range=lignax.AbsMax(),
+    )
+    weight = jnp.array([[1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]])
+    q = lignax.quantize(weight, spec)
+    q_holder = eqx.tree_at(lambda m: m.weight, base, q)
+
+    for bad_min_scale in (0.0, -1e-4, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="min_scale"):
+            mxq.prepare_fixed_codes(q_holder, min_scale=bad_min_scale)
+
+    min_scale = 1e-3
+    model = mxq.prepare_fixed_codes(q_holder, min_scale=min_scale)
+    plan = mxft.prepare_finetune(model, trainable=mxft.quant_scales_trainable_spec())
+    codes_sum = float(jnp.sum(q.values.astype(jnp.float32)))
+    assert codes_sum > 0.0
+
+    def _loss(p, f, sign, checkpoint):
+        return sign * mxq.call_resolved(
+            eqx.combine(p, f),
+            lambda layer: layer(jnp.ones(8))[0],
+            checkpoint=checkpoint,
+        )
+
+    run = eqx.filter_jit(eqx.filter_value_and_grad(_loss))
+    # Negative scale clamps to min_scale in forward, passes negative recovery gradient
+    # (pushing scale upward), and zeroes positive gradient (blocking deeper negative drift).
+    neg_params = eqx.tree_at(
+        lambda m: m.weight.scale, plan.trainable, jnp.full_like(q.scale, -0.5)
+    )
+    for checkpoint in (False, True):
+        val_pos, grad_pos = run(neg_params, plan.frozen, 1.0, checkpoint)
+        assert jnp.allclose(val_pos, codes_sum * min_scale)
+        assert jnp.allclose(grad_pos.weight.scale, 0.0)
+
+        val_rec, grad_rec = run(neg_params, plan.frozen, -1.0, checkpoint)
+        assert jnp.allclose(val_rec, -codes_sum * min_scale)
+        assert jnp.allclose(grad_rec.weight.scale, -codes_sum)
+
+    # freeze_codes hard-clamps non-positive scales to min_scale.
+    frozen = mxq.freeze_codes(plan.combine(neg_params))
+    assert jnp.allclose(frozen.weight.scale, min_scale)
+    assert jnp.all(frozen.weight.scale > 0.0)
+    assert jnp.array_equal(frozen.weight.values, q.values)
+
+
 def test_role_precedence_disjoint_llrd_groups_and_scale_only_selection():
     # Role precedence: quant.scale and quant.zero_point beat PEFT tags; structural roles beat quant.latent
     assert infer_role({"quant.scale", "adapter", "attention.qkv"}) == "quant.scale"
@@ -616,3 +669,144 @@ def test_trainable_report_conservation_and_quantization_fingerprints():
     ).report
     assert "attention.qkv" in e2e_report.frozen_by_label
     assert "head" in e2e_report.frozen_by_label
+
+
+def test_activation_quantizer_tags_labels_regularizers_conservation_and_surgery():
+    from meristax.finetune.heads import LinearHead
+    from meristax.finetune.regularization import (
+        adapter_norm_loss,
+        ewc_loss,
+        l2_sp_loss,
+        mixout_tree,
+        task_vector_norm_loss,
+    )
+    from meristax.finetune.surgery import replace_head
+    from meristax.vision.models import VisionTransformer
+
+    vit = VisionTransformer(
+        img_size=32,
+        in_channels=3,
+        dim=32,
+        patch_size=8,
+        num_heads=[4],
+        depths=[1],
+        num_classes=4,
+        key=jr.PRNGKey(60),
+    )
+    img = jr.normal(jr.PRNGKey(61), (3, 32, 32))
+    plan = mxq.activation_plan(
+        vit, lignax.presets.a8_learned_per_tensor, include_head=True, asymmetry="auto"
+    )
+    cal_learned, _ = mxq.calibrate_activations(
+        vit, plan, lambda m, x: m(x, inference=True), [(img,)], mode="learned"
+    )
+    cal_static = lignax.convert(cal_learned)
+
+    # 1. Tags on float weights inside ActQuantized strip '.layer'; quantizer leaves strip projection tags.
+    infos = {info.logical_id: info for info in mxft.iter_param_infos(cal_learned)}
+    qkv_weight = next(
+        i for k, i in infos.items() if k.endswith("attn.qkv.layer.weight")
+    )
+    assert "attention.qkv" in qkv_weight.tags and "weight" in qkv_weight.tags
+
+    qkv_scale = next(
+        i for k, i in infos.items() if k.endswith("attn.qkv.quantizer.raw_scale")
+    )
+    assert {
+        "quant.scale",
+        "quant.activation",
+        "quant.activation.input",
+    } <= qkv_scale.tags
+    assert "weight" not in qkv_scale.tags
+    assert "attention.qkv" not in qkv_scale.tags
+
+    probs_zp = next(
+        i for k, i in infos.items() if k.endswith("act_quant.probs.raw_zero_point")
+    )
+    assert {
+        "quant.zero_point",
+        "quant.activation",
+        "quant.activation.probs",
+    } <= probs_zp.tags
+
+    # 2. Optimizer labels & TrainableReport conservation across modes (static + learned trainable/frozen).
+    for mode_spec in (
+        mxft.TrainableSpec(mode="full"),
+        mxft.TrainableSpec(mode="head"),
+        mxft.quant_scales_trainable_spec(),
+    ):
+        ft_learned = mxft.prepare_finetune(cal_learned, trainable=mode_spec)
+        rep = ft_learned.report
+        assert (
+            rep.trainable_params + sum(rep.frozen_by_label.values()) == rep.total_params
+        )
+
+        if mode_spec != mxft.quant_scales_trainable_spec():
+            ft_static = mxft.prepare_finetune(cal_static, trainable=mode_spec)
+            rep_s = ft_static.report
+            assert (
+                rep_s.trainable_params + sum(rep_s.frozen_by_label.values())
+                == rep_s.total_params
+            )
+
+    full_plan = mxft.prepare_finetune(
+        cal_learned, trainable=mxft.TrainableSpec(mode="full")
+    )
+    assert "quant_act_scale_no_decay" in full_plan.group_specs
+    assert "quant_act_zero_point_no_decay" in full_plan.group_specs
+    assert "quant.activation" in full_plan.group_specs["quant_act_scale_no_decay"].tags
+    assert full_plan.group_specs["quant_act_scale_no_decay"].weight_decay is False
+    assert full_plan.group_specs["quant_act_zero_point_no_decay"].weight_decay is False
+
+    # 3. All regularizers & mixout_tree exclude quant.scale / quant.zero_point leaves.
+    mutated = jtu.tree_map_with_path(
+        lambda kp, x: (
+            x + 5.0
+            if eqx.is_inexact_array(x)
+            and any(str(p).endswith(("raw_scale", "raw_zero_point")) for p in kp)
+            else x
+        ),
+        cal_learned,
+    )
+    assert float(l2_sp_loss(mutated, cal_learned)) == 0.0
+    ones_fisher = jtu.tree_map(
+        lambda x: jnp.ones_like(x) if eqx.is_inexact_array(x) else x, cal_learned
+    )
+    assert float(ewc_loss(mutated, cal_learned, ones_fisher)) == 0.0
+    assert (
+        float(adapter_norm_loss(mutated, tags=("quant.scale", "quant.zero_point")))
+        == 0.0
+    )
+    delta_only_scales = jtu.tree_map_with_path(
+        lambda kp, x: (
+            jnp.full_like(x, 3.0)
+            if eqx.is_inexact_array(x)
+            and any(str(p).endswith(("raw_scale", "raw_zero_point")) for p in kp)
+            else (jnp.zeros_like(x) if eqx.is_inexact_array(x) else x)
+        ),
+        cal_learned,
+    )
+    assert float(task_vector_norm_loss(delta_only_scales)) == 0.0
+
+    mixed = mixout_tree(
+        mutated, cal_learned, key=jr.PRNGKey(62), p=0.5, inference=False
+    )
+    for kp, orig_leaf, mix_leaf in zip(
+        [k for k, _ in jtu.tree_leaves_with_path(mutated)],
+        jtu.tree_leaves(mutated),
+        jtu.tree_leaves(mixed),
+        strict=True,
+    ):
+        if eqx.is_inexact_array(orig_leaf) and any(
+            str(p).endswith(("raw_scale", "raw_zero_point", "base_scale")) for p in kp
+        ):
+            assert jnp.array_equal(orig_leaf, mix_leaf)
+
+    # 4. replace_head collapses ActQuantized head paths and unwraps head dimensions cleanly.
+    new_head = LinearHead(32, 7, key=jr.PRNGKey(63))
+    replaced = replace_head(
+        cal_static, new_head, selector=mxft.TargetSpec(tags_any=("head",))
+    )
+    assert isinstance(replaced.head, LinearHead)
+    assert jnp.array_equal(replaced.head.linear.weight, new_head.linear.weight)
+    assert replaced(img, inference=True).shape == (7,)

@@ -1,0 +1,816 @@
+"""Tests for activation quantization containers, attention sites, and activation_plan."""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import jax.random as jr
+import lignax
+import pytest
+
+import meristax.quantize as mxq
+from meristax.core.layers import (
+    ActQuantized,
+    Attention,
+    AttentionActQuant,
+    CrossAttention,
+    Mlp,
+    SwiGlu,
+    with_attention_implementation,
+)
+from meristax.core.layers._apply import _apply_linear, _apply_module_last_dim
+from meristax.core.layers.activation import (
+    _ACT_REGISTRY,
+    _ONE_SIDED_ACTS,
+    is_one_sided_activation,
+    register_act,
+)
+from meristax.core.layers.attention import chunked_attention
+from meristax.core.layers.ffn import WeightNormLinear
+from meristax.core.layers.rotary import make_1d_rotary_factors
+from meristax.core.ops import softmax
+from meristax.finetune.config import TargetSpec
+from meristax.finetune.peft.prefix import PrefixAttention
+from meristax.multimodal.models.embeddinggemma2.audio import (
+    AudioFeedForward,
+    AudioLightConv1d,
+    ClippableLinear,
+)
+from meristax.multimodal.models.embeddinggemma2.text import (
+    TextAttention,
+    TextMLP,
+    _block_local_sliding_attention,
+)
+from meristax.multimodal.models.embeddinggemma2.vision import (
+    VisionAttention,
+    VisionAxialRotaryEmbedding,
+    VisionMLP,
+)
+from meristax.vision.layers.attention import WindowedAttention
+from meristax.vision.layers.convolution import ConvNeXtBlock
+from meristax.vision.models import VisionTransformer
+
+
+def _dyn_q() -> lignax.DynamicQuantizer:
+    return lignax.DynamicQuantizer(spec=lignax.presets.a8_dynamic_per_token)
+
+
+def _static_q(*, scale: float = 0.05, symmetric: bool = True) -> lignax.StaticQuantizer:
+    spec = (
+        lignax.presets.a8_static_per_tensor
+        if symmetric
+        else lignax.QSpec(
+            encoding=lignax.Encoding(
+                format=lignax.IntFormat(bits=8, signed=False),
+                scales=(lignax.ScaleLevel(lignax.Tensor(), "float32", False),),
+            ),
+            range=lignax.fixed,
+        )
+    )
+    return lignax.StaticQuantizer.from_range(
+        jnp.float32(-scale * 127.0 if symmetric else 0.0),
+        jnp.float32(scale * 127.0 if symmetric else scale * 255.0),
+        spec,
+    )
+
+
+def test_containers_validation_static_delegation_and_batched_dispatch():
+    lin = eqx.nn.Linear(16, 8, key=jr.PRNGKey(0))
+    dq = _dyn_q()
+    stoch_q = lignax.DynamicQuantizer(
+        spec=dataclasses.replace(
+            lignax.presets.a8_dynamic_per_token, rounding="stochastic"
+        )
+    )
+
+    with pytest.raises(ValueError, match="non-None"):
+        ActQuantized(lin, None)
+    with pytest.raises(ValueError, match="Stochastic"):
+        ActQuantized(lin, stoch_q)
+
+    wrapped = ActQuantized(lin, dq)
+    with pytest.raises(ValueError, match="cannot wrap another ActQuantized"):
+        ActQuantized(wrapped, dq)
+
+    # Static Equinox dataclass fields delegate, while dynamic arrays (.weight/.bias) do not.
+    assert wrapped.in_features == 16
+    assert wrapped.out_features == 8
+    assert not hasattr(wrapped, "weight")
+    assert not hasattr(wrapped, "bias")
+    assert wrapped._needs_key is False
+
+    # AttentionActQuant rejects all-None and stochastic rounding.
+    with pytest.raises(ValueError, match="at least one"):
+        AttentionActQuant()
+    with pytest.raises(ValueError, match="Stochastic"):
+        AttentionActQuant(probs=stoch_q)
+
+    # _call_batched handles both flatten_leading=False (_apply_linear) and True (_apply_module_last_dim).
+    x3 = jr.normal(jr.PRNGKey(1), (2, 4, 16))
+    y_lin = _apply_linear(wrapped, x3)
+    y_flat = _apply_module_last_dim(wrapped, x3)
+    assert y_lin.shape == (2, 4, 8)
+    assert jnp.allclose(y_lin, y_flat, atol=1e-6)
+
+    # Direct 1D vector invocation also quantizes input.
+    x1 = jr.normal(jr.PRNGKey(2), (16,))
+    assert jnp.allclose(wrapped(x1), lin(dq(x1)), atol=1e-6)
+
+    # ClippableLinear._call_batched preserves input/output clamping around ActQuantized.linear.
+    clip_lin = ClippableLinear(16, 8, key=jr.PRNGKey(3))
+    clip_lin = eqx.tree_at(
+        lambda m: (m.input_min, m.input_max, m.output_min, m.output_max),
+        clip_lin,
+        (
+            jnp.float32(-0.5),
+            jnp.float32(0.5),
+            jnp.float32(-0.25),
+            jnp.float32(0.25),
+        ),
+    )
+    clip_wrapped = eqx.tree_at(
+        lambda m: m.linear, clip_lin, ActQuantized(clip_lin.linear, dq)
+    )
+    x2 = jr.normal(jr.PRNGKey(4), (5, 16)) * 3.0
+    out_batched = _apply_linear(clip_wrapped, x2)
+    out_flat = _apply_module_last_dim(clip_wrapped, x2)
+    out_ref = jnp.clip(
+        jax.vmap(clip_lin.linear)(dq(jnp.clip(x2, -0.5, 0.5))), -0.25, 0.25
+    )
+    assert jnp.allclose(out_batched, out_ref, atol=1e-6)
+    assert jnp.allclose(out_flat, out_ref, atol=1e-6)
+
+
+def test_inactive_attention_act_quant_produces_identical_stablehlo_and_cudnn_guards():
+    from meristax.core.layers.attention import _unfused_dot_product_attention
+
+    key = jr.PRNGKey(10)
+    x = jr.normal(jr.PRNGKey(11), (8, 16))
+    ctx = jr.normal(jr.PRNGKey(12), (6, 16))
+    q_sdpa = jr.normal(jr.PRNGKey(20), (4, 8, 4))
+    k_sdpa = jr.normal(jr.PRNGKey(21), (4, 6, 4))
+    v_sdpa = jr.normal(jr.PRNGKey(22), (4, 6, 4))
+
+    def _strip_fn_name(hlo: str) -> str:
+        return "\n".join(
+            line for line in hlo.splitlines() if not line.startswith("module @")
+        )
+
+    # 1. _unfused_dot_product_attention(..., act_quant=None) emits string-identical
+    # StableHLO to the inline pre-refactor SDPA expression (both ellipsis and rank-3 modes).
+    def baseline_sdpa_ellipsis(q, k, v):
+        attn = jnp.einsum(
+            "...hqd,...hkd->...hqk", q, k, preferred_element_type=jnp.float32
+        ) / jnp.sqrt(4)
+        attn = jax.nn.softmax(attn, axis=-1, where=None).astype(q.dtype)
+        return jnp.einsum("...hqk,...hkd->...hqd", attn, v)
+
+    def baseline_sdpa_rank3(q, k, v):
+        attn = jnp.einsum(
+            "hqd,hkd->hqk", q, k, preferred_element_type=jnp.float32
+        ) / jnp.sqrt(4)
+        attn = jax.nn.softmax(attn, axis=-1, where=None).astype(q.dtype)
+        return jnp.einsum("hqk,hkd->hqd", attn, v)
+
+    hlo_ref_e = _strip_fn_name(
+        jax.jit(baseline_sdpa_ellipsis)
+        .lower(q_sdpa, k_sdpa, v_sdpa)
+        .as_text("stablehlo")
+    )
+    hlo_act_e = _strip_fn_name(
+        jax.jit(
+            lambda q, k, v: _unfused_dot_product_attention(
+                q,
+                k,
+                v,
+                head_dim=4,
+                out_dtype=q.dtype,
+                use_ellipsis=True,
+                act_quant=None,
+            )
+        )
+        .lower(q_sdpa, k_sdpa, v_sdpa)
+        .as_text("stablehlo")
+    )
+    assert hlo_act_e == hlo_ref_e
+
+    hlo_ref_r3 = _strip_fn_name(
+        jax.jit(baseline_sdpa_rank3).lower(q_sdpa, k_sdpa, v_sdpa).as_text("stablehlo")
+    )
+    hlo_act_r3 = _strip_fn_name(
+        jax.jit(
+            lambda q, k, v: _unfused_dot_product_attention(
+                q,
+                k,
+                v,
+                head_dim=4,
+                out_dtype=q.dtype,
+                use_ellipsis=False,
+                act_quant=None,
+            )
+        )
+        .lower(q_sdpa, k_sdpa, v_sdpa)
+        .as_text("stablehlo")
+    )
+    assert hlo_act_r3 == hlo_ref_r3
+
+    # 2. Attention, CrossAttention, PrefixAttention emit zero quant ops when act_quant=None
+    attn = Attention(dim=16, num_heads=4, key=key)
+    cross = CrossAttention(dim=16, num_heads=4, key=key)
+    pref_state = jnp.zeros((2, 4, 3, 4), dtype=jnp.float32)
+    pref = PrefixAttention(attn, pref_state)
+    assert attn.act_quant is None and cross.act_quant is None
+    for hlo in (
+        jax.jit(lambda m, inp: m(inp, inference=True))
+        .lower(attn, x)
+        .as_text("stablehlo"),
+        jax.jit(lambda m, qx, kv: m(qx, kv, inference=True))
+        .lower(cross, x, ctx)
+        .as_text("stablehlo"),
+        jax.jit(lambda m, inp: m(inp, inference=True))
+        .lower(pref, x)
+        .as_text("stablehlo"),
+    ):
+        assert "stablehlo.dot" in hlo
+        assert "stablehlo.round_nearest" not in hlo
+
+    # 3. chunked_attention with pad_q > 0 must NOT emit tail-mask ops when act_quant is None,
+    # whereas active probs quantization emits the tail-row validity comparison.
+    q = jr.normal(jr.PRNGKey(13), (4, 7, 4))
+    k = jr.normal(jr.PRNGKey(14), (2, 7, 4))
+    v = jr.normal(jr.PRNGKey(15), (2, 7, 4))
+    hlo_chunk_none = (
+        jax.jit(
+            lambda a, b, c: chunked_attention(a, b, c, chunk_size=4, inference=True)
+        )
+        .lower(q, k, v)
+        .as_text("stablehlo")
+    )
+    hlo_chunk_active = (
+        jax.jit(
+            lambda a, b, c: chunked_attention(
+                a,
+                b,
+                c,
+                chunk_size=4,
+                inference=True,
+                act_quant=AttentionActQuant(probs=_static_q(symmetric=False)),
+            )
+        )
+        .lower(q, k, v)
+        .as_text("stablehlo")
+    )
+    assert "stablehlo.select" not in hlo_chunk_none
+    assert hlo_chunk_none.count("stablehlo.compare") == 1
+    assert "stablehlo.select" in hlo_chunk_active
+    assert "stablehlo.round_nearest_even" in hlo_chunk_active
+
+    # 5. TextAttention & VisionAttention default act_quant is None
+    t_attn = TextAttention(
+        dim=16,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=4,
+        is_sliding=True,
+        sliding_window=2,
+        sliding_window_block_size=4,
+        full_attention_chunk_size=4,
+        key=key,
+    )
+    v_attn = VisionAttention(
+        dim=16, num_heads=4, head_dim=4, attention_chunk_size=4, key=key
+    )
+    assert t_attn.act_quant is None
+    assert v_attn.act_quant is None
+
+    # cuDNN rejection across Attention, CrossAttention, PrefixAttention, VisionAttention,
+    # and with_attention_implementation(..., "cudnn").
+    aq = AttentionActQuant(probs=_static_q(symmetric=False))
+    attn_q = eqx.tree_at(lambda m: m.act_quant, attn, aq, is_leaf=lambda v: v is None)
+    cross_q = eqx.tree_at(lambda m: m.act_quant, cross, aq, is_leaf=lambda v: v is None)
+    v_attn_q = eqx.tree_at(
+        lambda m: m.act_quant, v_attn, aq, is_leaf=lambda v: v is None
+    )
+    pref_q = PrefixAttention(attn_q, pref_state)
+
+    for mod in (attn_q, cross_q, v_attn_q, pref_q):
+        with pytest.raises(ValueError, match="with_attention_implementation"):
+            with_attention_implementation(mod, "cudnn")
+
+    # Direct forward-time cuDNN guard when implementation="cudnn" and act_quant is set
+    attn_cudnn = eqx.tree_at(
+        lambda m: m.act_quant,
+        with_attention_implementation(attn, "cudnn"),
+        aq,
+        is_leaf=lambda v: v is None,
+    )
+    with pytest.raises(ValueError, match="cudnn"):
+        attn_cudnn(x, inference=True)
+    v_cudnn = eqx.tree_at(
+        lambda m: m.act_quant,
+        with_attention_implementation(v_attn, "cudnn"),
+        aq,
+        is_leaf=lambda v: v is None,
+    )
+    rope = VisionAxialRotaryEmbedding(head_dim=4)
+    pos = jnp.zeros((8, 2), dtype=jnp.int32)
+    with pytest.raises(ValueError, match="cudnn"):
+        v_cudnn(
+            x, jnp.ones((8,), dtype=jnp.bool_), rope, rope.factors(pos), inference=True
+        )
+    pref_cudnn = PrefixAttention(attn_cudnn, pref_state)
+    with pytest.raises(ValueError, match="cudnn"):
+        pref_cudnn(x, inference=True)
+
+
+def test_chunked_and_sliding_attention_gqa_mqa_validation_and_lsq_gradient_parity():
+    key = jr.PRNGKey(20)
+    # 5D GQA & MQA (kv_heads=1, q_heads=4) with head-indexed mask and pad_q > 0
+    q = jr.normal(key, (4, 7, 8))
+    k = jr.normal(jr.PRNGKey(21), (1, 7, 8))
+    v = jr.normal(jr.PRNGKey(22), (1, 7, 8))
+    head_mask = jnp.ones((4, 7, 7), dtype=jnp.bool_).at[:, :, -1].set(False)
+    aq = AttentionActQuant(
+        q=_static_q(), k=_static_q(), v=_static_q(), probs=_static_q(symmetric=False)
+    )
+    out_unchunked = chunked_attention(
+        q, k, v, allowed=head_mask, chunk_size=7, inference=True, act_quant=aq
+    )
+    out_chunked = chunked_attention(
+        q, k, v, allowed=head_mask, chunk_size=3, inference=True, act_quant=aq
+    )
+    assert jnp.allclose(out_unchunked, out_chunked, atol=1e-5, rtol=1e-5)
+
+    # Reject DynamicQuantizer(Tensor()) and query-axis-varying static/learned scales on probs
+    dyn_tensor_aq = AttentionActQuant(
+        probs=lignax.DynamicQuantizer(spec=lignax.presets.a8_per_tensor)
+    )
+    with pytest.raises(ValueError, match="DynamicQuantizer"):
+        chunked_attention(
+            q, k, v, chunk_size=3, inference=True, act_quant=dyn_tensor_aq
+        )
+
+    q_varying_spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=8, signed=False),
+            scales=(
+                lignax.ScaleLevel(
+                    lignax.Channel(reduce_axes=(-3, -1)), "float32", False
+                ),
+            ),
+        ),
+        range=lignax.fixed,
+    )
+    q_varying_sq = lignax.StaticQuantizer.from_range(
+        jnp.zeros((1, 7, 1), dtype=jnp.float32),
+        jnp.ones((1, 7, 1), dtype=jnp.float32),
+        q_varying_spec,
+    )
+    with pytest.raises(ValueError, match="query-axis-varying"):
+        chunked_attention(
+            q,
+            k,
+            v,
+            chunk_size=3,
+            inference=True,
+            act_quant=AttentionActQuant(probs=q_varying_sq),
+        )
+
+    # Analytical LSQ gradient parity: chunked_attention vs unchunked LearnedQuantizer(grad_scale="lsq")
+    lsq_probs_spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=8, signed=False),
+            scales=(lignax.ScaleLevel(lignax.Tensor(), "float32", False),),
+        ),
+        range=lignax.Learned(init="minmax", grad_scale="lsq"),
+    )
+    lsq_q = lignax.LearnedQuantizer.from_range(
+        jnp.float32(0.0), jnp.float32(1.0), lsq_probs_spec
+    )
+    q2 = jr.normal(jr.PRNGKey(23), (2, 7, 8))
+    k2 = jr.normal(jr.PRNGKey(24), (2, 7, 8))
+    v2 = jr.normal(jr.PRNGKey(25), (2, 7, 8))
+    valid_keys = jnp.array([True, True, True, True, True, True, False])
+
+    def loss_chunked(lq: lignax.LearnedQuantizer, chunk_sz: int) -> jax.Array:
+        out = chunked_attention(
+            q2,
+            k2,
+            v2,
+            allowed=valid_keys[None, None, :],
+            chunk_size=chunk_sz,
+            inference=True,
+            act_quant=AttentionActQuant(probs=lq),
+        )
+        return jnp.sum(out**2)
+
+    g_unchunked = jax.grad(loss_chunked)(lsq_q, 7)
+    g_chunked = jax.grad(loss_chunked)(lsq_q, 3)
+    assert jnp.allclose(
+        g_chunked.raw_scale, g_unchunked.raw_scale, rtol=1e-5, atol=1e-5
+    )
+    assert jnp.allclose(
+        g_chunked.raw_zero_point, g_unchunked.raw_zero_point, rtol=1e-5, atol=1e-5
+    )
+
+    # Verify exact closed-form LSQ 1 / sqrt(N * qmax) scaling against grad_scale=None
+    noscale_q = lignax.LearnedQuantizer.from_range(
+        jnp.float32(0.0),
+        jnp.float32(1.0),
+        dataclasses.replace(
+            lsq_probs_spec, range=lignax.Learned(init="minmax", grad_scale=None)
+        ),
+    )
+    g_noscale = jax.grad(loss_chunked)(noscale_q, 3)
+    expected_factor = 1.0 / (float(2 * 7 * 7) * 255.0) ** 0.5
+    assert jnp.allclose(
+        g_chunked.raw_scale, g_noscale.raw_scale * expected_factor, rtol=1e-5, atol=1e-5
+    )
+
+    # Block-local sliding attention: verify long sequence (num_blocks > 1, pad_right > 0)
+    # matches dense sliding attention and has matching LSQ gradients.
+    seq_len = 11
+    q_s = jr.normal(jr.PRNGKey(26), (4, seq_len, 8))
+    k_s = jr.normal(jr.PRNGKey(27), (2, seq_len, 8))
+    v_s = jr.normal(jr.PRNGKey(28), (2, seq_len, 8))
+    key_valid = jnp.ones((seq_len,), dtype=jnp.bool_).at[-1].set(False)
+    pos = jnp.arange(seq_len, dtype=jnp.int32)
+    band = jnp.abs(pos[:, None] - pos[None, :]) <= 2
+    dense_allowed = (band & key_valid[None, :])[None, :, :]
+    out_dense_s = chunked_attention(
+        q_s,
+        k_s,
+        v_s,
+        allowed=dense_allowed,
+        chunk_size=seq_len,
+        scale=1.0,
+        inference=True,
+        act_quant=aq,
+    )
+    out_block_s = _block_local_sliding_attention(
+        q_s,
+        k_s,
+        v_s,
+        key_valid,
+        sliding_window=2,
+        block_size=4,
+        inference=True,
+        act_quant=aq,
+    )
+    assert jnp.allclose(out_dense_s, out_block_s, atol=1e-5, rtol=1e-5)
+
+    # Analytical LSQ scaling factor in _block_local_sliding_attention uses (q_heads * seq_len * win_len)
+    win_len = 4 + 2 * 2
+    g_slide_lsq = jax.grad(
+        lambda lq: jnp.sum(
+            _block_local_sliding_attention(
+                q_s,
+                k_s,
+                v_s,
+                key_valid,
+                sliding_window=2,
+                block_size=4,
+                inference=True,
+                act_quant=AttentionActQuant(probs=lq),
+            )
+            ** 2
+        )
+    )(lsq_q)
+    g_slide_plain = jax.grad(
+        lambda lq: jnp.sum(
+            _block_local_sliding_attention(
+                q_s,
+                k_s,
+                v_s,
+                key_valid,
+                sliding_window=2,
+                block_size=4,
+                inference=True,
+                act_quant=AttentionActQuant(probs=lq),
+            )
+            ** 2
+        )
+    )(noscale_q)
+    slide_factor = 1.0 / (float(4 * seq_len * win_len) * 255.0) ** 0.5
+    assert jnp.allclose(
+        g_slide_lsq.raw_scale,
+        g_slide_plain.raw_scale * slide_factor,
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    # Full TextAttention forward with rotary and act_quant on sliding path
+    t_attn = TextAttention(
+        dim=16,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=4,
+        is_sliding=True,
+        sliding_window=2,
+        sliding_window_block_size=4,
+        full_attention_chunk_size=4,
+        key=jr.PRNGKey(29),
+    )
+    t_attn_q = eqx.tree_at(
+        lambda m: m.act_quant, t_attn, aq, is_leaf=lambda v: v is None
+    )
+    rotary = make_1d_rotary_factors(seq_len, 4, theta=10000.0)
+    t_out = t_attn_q(
+        jr.normal(jr.PRNGKey(30), (seq_len, 16)), key_valid, rotary, inference=True
+    )
+    assert t_out.shape == (seq_len, 16)
+    assert jnp.all(jnp.isfinite(t_out))
+
+
+def test_one_sided_activation_and_children_truth_table():
+    # Built-in one-sided functions & wrappers
+    for fn in (
+        jax.nn.relu,
+        jax.nn.relu6,
+        jax.nn.gelu,
+        jax.nn.silu,
+        jax.nn.swish,
+        jax.nn.elu,
+        jax.nn.celu,
+        jax.nn.selu,
+        jax.nn.softplus,
+        jax.nn.hard_swish,
+        jax.nn.sigmoid,
+        jax.nn.hard_sigmoid,
+        softmax,
+        eqx.nn.Lambda(jax.nn.gelu),
+        functools.partial(jax.nn.gelu, approximate=True),
+        functools.partial(jax.nn.elu, alpha=1.0),
+        functools.partial(jax.nn.celu, alpha=0.5),
+    ):
+        assert is_one_sided_activation(fn), f"Expected one-sided: {fn!r}"
+
+    # Two-sided & elu/celu alpha > 1.0
+    for fn in (
+        jnp.tanh,
+        jax.nn.tanh,
+        functools.partial(jax.nn.elu, alpha=1.5),
+        functools.partial(jax.nn.celu, alpha=2.0),
+        lambda x: x,
+    ):
+        assert not is_one_sided_activation(fn), f"Expected two-sided: {fn!r}"
+
+    # Custom register_act(..., one_sided=True)
+    def _custom_one_sided(x):
+        return jnp.maximum(x, 0.0)
+
+    try:
+        register_act(name="_test_one_sided_tmp", one_sided=True)(_custom_one_sided)
+        assert is_one_sided_activation(_custom_one_sided)
+    finally:
+        _ACT_REGISTRY.pop("_test_one_sided_tmp", None)
+        _ONE_SIDED_ACTS.discard(_custom_one_sided)
+
+    # Module _one_sided_input_children truth table
+    k = jr.PRNGKey(31)
+    assert Mlp(
+        16, hidden_dim=32, act_layer="gelu", key=k
+    )._one_sided_input_children() == ("fc2",)
+    assert (
+        Mlp(
+            16, hidden_dim=32, act_layer="gelu", norm_layer="layernorm", key=k
+        )._one_sided_input_children()
+        == ()
+    )
+    assert (
+        Mlp(16, hidden_dim=32, act_layer=jax.nn.tanh, key=k)._one_sided_input_children()
+        == ()
+    )
+    assert ConvNeXtBlock(16, use_grn=False, key=k)._one_sided_input_children() == (
+        "pwconv2",
+    )
+    assert ConvNeXtBlock(16, use_grn=True, key=k)._one_sided_input_children() == ()
+    assert AudioFeedForward(16, ffn_mult=2, key=k)._one_sided_input_children() == (
+        "fc2",
+    )
+    assert AudioLightConv1d(
+        16, conv_kernel_size=3, key=k
+    )._one_sided_input_children() == ("linear_end",)
+    assert not hasattr(SwiGlu(16, hidden_dim=32, key=k), "_one_sided_input_children")
+    assert not hasattr(TextMLP(16, 32, key=k), "_one_sided_input_children")
+    assert not hasattr(VisionMLP(16, 32, key=k), "_one_sided_input_children")
+
+
+def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
+    k = jr.PRNGKey(40)
+    vit = VisionTransformer(
+        img_size=32,
+        in_channels=3,
+        dim=32,
+        patch_size=8,
+        num_heads=[4],
+        depths=[1],
+        num_classes=4,
+        key=k,
+    )
+
+    # 1. asymmetry="auto" flips probs & Mlp.fc2 to unsigned uint8 MinMax, keeps qkv/proj/fc1 signed symmetric.
+    plan_auto = mxq.activation_plan(
+        vit, lignax.presets.a8_dynamic_per_token, asymmetry="auto"
+    )
+    by_path = {s.path: s for s in plan_auto.sites}
+    fc2_site = next(s for p, s in by_path.items() if p.endswith("mlp.fc2.quantizer"))
+    fc1_site = next(s for p, s in by_path.items() if p.endswith("mlp.fc1.quantizer"))
+    probs_site = next(s for p, s in by_path.items() if p.endswith("act_quant.probs"))
+
+    assert fc2_site.asymmetry_reason == "one_sided_activation"
+    assert fc2_site.spec.encoding.format == lignax.IntFormat(bits=8, signed=False)
+    assert fc2_site.spec.encoding.scales[0].symmetric is False
+    assert isinstance(fc2_site.spec.range, lignax.MinMax)
+
+    assert probs_site.asymmetry_reason == "attention_probs"
+    assert probs_site.spec.encoding.format == lignax.IntFormat(bits=8, signed=False)
+    assert probs_site.spec.encoding.scales[0].symmetric is False
+    assert isinstance(probs_site.spec.range, lignax.MinMax)
+
+    assert fc1_site.asymmetry_reason == "two_sided"
+    assert fc1_site.spec.encoding.format.signed is True
+    assert fc1_site.spec.encoding.scales[0].symmetric is True
+    assert isinstance(fc1_site.spec.range, lignax.AbsMax)
+
+    # Head and patch embedding excluded by default, reported by explain_activations.
+    report = mxq.explain_activations(vit, plan_auto)
+    assert report.matched == plan_auto.sites
+    skipped_dict = dict(report.skipped)
+    assert any("head" in p for p in skipped_dict)
+    assert any("patch_embed" in p for p in skipped_dict)
+
+    # 2. asymmetry="from_spec" keeps spec verbatim; "symmetric_only" forces signed AbsMax / Learned(init="absmax").
+    asym_dyn = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=8, signed=False),
+            scales=(lignax.ScaleLevel(lignax.per_token(), "float32", False),),
+        ),
+        range=lignax.MinMax(),
+    )
+    plan_from = mxq.activation_plan(vit, asym_dyn, asymmetry="from_spec")
+    assert all(
+        s.spec == asym_dyn and s.asymmetry_reason == "from_spec"
+        for s in plan_from.sites
+    )
+
+    plan_sym = mxq.activation_plan(vit, asym_dyn, asymmetry="symmetric_only")
+    assert all(
+        s.spec.encoding.format.signed is True
+        and s.spec.encoding.scales[0].symmetric is True
+        and isinstance(s.spec.range, lignax.AbsMax)
+        for s in plan_sym.sites
+    )
+
+    # Learned init flips absmax <-> minmax deterministically; FloatFormat stays unchanged; CustomRangeEstimator fails.
+    plan_learned = mxq.activation_plan(
+        vit, lignax.presets.a8_learned_per_tensor, asymmetry="auto"
+    )
+    l_fc2 = next(s for s in plan_learned.sites if s.path.endswith("mlp.fc2.quantizer"))
+    assert (
+        isinstance(l_fc2.spec.range, lignax.Learned)
+        and l_fc2.spec.range.init == "minmax"
+    )
+
+    fp8_spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.formats.get("fp8_e4m3fn"),
+            scales=(lignax.ScaleLevel(lignax.Tensor(), "float32", True),),
+        ),
+        range=lignax.absmax,
+    )
+    plan_fp8 = mxq.activation_plan(vit, fp8_spec, asymmetry="auto")
+    assert all(s.asymmetry_reason == "non_integer_format" for s in plan_fp8.sites)
+
+    @dataclasses.dataclass(frozen=True)
+    class _DummyCustomRange:
+        def estimate(self, x_f32, encoding, eps):
+            return jnp.ones((), dtype=jnp.float32), None, None
+
+    custom_spec = lignax.QSpec(
+        encoding=lignax.presets.a8_dynamic_per_token.encoding,
+        range=_DummyCustomRange(),
+    )
+    with pytest.raises(ValueError, match="custom range estimator"):
+        mxq.activation_plan(vit, custom_spec, asymmetry="auto")
+
+    # 3. prepare_activations installs DynamicQuantizer & rejects static/learned plans; strip_activations round-trips.
+    with pytest.raises(ValueError, match="calibrate_activations"):
+        mxq.prepare_activations(vit, plan_learned)
+
+    w_act = mxq.prepare_activations(vit, plan_auto)
+    img = jr.normal(jr.PRNGKey(41), (3, 32, 32))
+    out_dyn = w_act(img, inference=True)
+    assert out_dyn.shape == (4,) and jnp.all(jnp.isfinite(out_dyn))
+
+    stripped = mxq.strip_activations(w_act)
+    assert jnp.allclose(
+        stripped(img, inference=True), vit(img, inference=True), atol=1e-6
+    )
+
+    # 4. Conv granularity adaptation, grouped conv exclusion, ConvTranspose/WeightNormLinear/non-consolidated attn.
+    class _MixedMod(eqx.Module):
+        conv2d: eqx.nn.Conv2d
+        dwconv: eqx.nn.Conv2d
+        deconv: eqx.nn.ConvTranspose2d
+        wn: WeightNormLinear
+        win_attn: WindowedAttention
+        cnext: ConvNeXtBlock
+        audio_ffn: AudioFeedForward
+
+    mixed = _MixedMod(
+        conv2d=eqx.nn.Conv2d(8, 8, 3, padding=1, key=jr.PRNGKey(50)),
+        dwconv=eqx.nn.Conv2d(8, 8, 3, padding=1, groups=8, key=jr.PRNGKey(51)),
+        deconv=eqx.nn.ConvTranspose2d(8, 8, 2, key=jr.PRNGKey(52)),
+        wn=WeightNormLinear(8, 8, key=jr.PRNGKey(53)),
+        win_attn=WindowedAttention(
+            dim=16, num_heads=2, resolution=4, seq_len=16, key=jr.PRNGKey(54)
+        ),
+        cnext=ConvNeXtBlock(8, use_grn=False, key=jr.PRNGKey(55)),
+        audio_ffn=AudioFeedForward(8, ffn_mult=2, key=jr.PRNGKey(56)),
+    )
+    mixed_plan = mxq.activation_plan(
+        mixed, lignax.presets.a8_dynamic_per_token, asymmetry="auto"
+    )
+    m_by_path = {s.path: s for s in mixed_plan.sites}
+    # Dynamic per_token (-1,) adapts to (-3,) on Conv2d (C, H, W)
+    assert m_by_path["conv2d.quantizer"].spec.encoding.scales[
+        0
+    ].granularity == lignax.Channel((-3,))
+    # ConvNeXt V1 pwconv2 and AudioFeedForward fc2.linear are one-sided unsigned!
+    assert (
+        m_by_path["cnext.pwconv2.quantizer"].asymmetry_reason == "one_sided_activation"
+    )
+    assert (
+        m_by_path["audio_ffn.fc2.linear.quantizer"].asymmetry_reason
+        == "one_sided_activation"
+    )
+    # WindowedAttention projections still get ActQuantized while unsupported attention probs are reported skipped.
+    assert "win_attn.qkv.quantizer" in m_by_path
+    m_report = mxq.explain_activations(mixed, mixed_plan)
+    m_skipped = dict(m_report.skipped)
+    assert m_skipped["dwconv.quantizer"] == "grouped_conv"
+    assert m_skipped["deconv.quantizer"] == "unsupported_module"
+    assert m_skipped["wn.quantizer"] == "unsupported_module"
+    assert m_skipped["win_attn.act_quant.probs"] == "unsupported_attention"
+
+    # Conv skips Block granularity and static spatial-pixel Channel((-conv_ndim,))
+    block_spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=8, signed=True),
+            scales=(lignax.ScaleLevel(lignax.Block(-1, 4), "float32", True),),
+        ),
+        range=lignax.absmax,
+    )
+    with pytest.raises(ValueError, match="incompatible_conv_granularity"):
+        mxq.activation_plan(mixed.conv2d, block_spec)
+
+    static_spatial_pixel_spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=8, signed=True),
+            scales=(lignax.ScaleLevel(lignax.Channel((-3,)), "float32", True),),
+        ),
+        range=lignax.fixed,
+    )
+    with pytest.raises(ValueError, match="incompatible_conv_granularity"):
+        mxq.activation_plan(mixed.conv2d, static_spatial_pixel_spec)
+
+    # Static per-channel Channel((-2, -1)) is accepted on Conv2d (C, H, W)
+    static_per_ch_spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=8, signed=True),
+            scales=(lignax.ScaleLevel(lignax.Channel((-2, -1)), "float32", True),),
+        ),
+        range=lignax.fixed,
+    )
+    conv_ch_plan = mxq.activation_plan(
+        mixed.conv2d, static_per_ch_spec, asymmetry="from_spec"
+    )
+    assert conv_ch_plan.sites[0].spec == static_per_ch_spec
+
+    # Nested partial alpha precedence in is_one_sided_activation (outermost wins)
+    assert (
+        is_one_sided_activation(
+            functools.partial(functools.partial(jax.nn.elu, alpha=2.0), alpha=0.5)
+        )
+        is True
+    )
+    assert (
+        is_one_sided_activation(
+            functools.partial(functools.partial(jax.nn.elu, alpha=0.5), alpha=2.0)
+        )
+        is False
+    )
+
+    # TargetSpec filtering on activation_plan
+    t_plan = mxq.activation_plan(
+        vit,
+        lignax.presets.a8_dynamic_per_token,
+        target=TargetSpec(tags_any=("attention.qkv",)),
+    )
+    assert all("attn" in s.path for s in t_plan.sites)
+    assert any(s.kind == "probs" for s in t_plan.sites)

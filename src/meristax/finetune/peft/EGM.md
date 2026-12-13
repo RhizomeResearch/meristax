@@ -173,20 +173,21 @@ VPT, P-Tuning v2), and BitFit.
   [prompts.py:\_validate_prompt_config] [scale_shift.py:\_check_output_axis]
 - Every `apply_*` that takes a `TargetSpec` resolves it with the tagger it receives, else the one the model declares.
   The LoRA family, DoRA, IA3, VeRA, OFT, and scale/shift resolve it to the modules owning a selected `weight` or `bias`
-  leaf (or `scale` for scale/shift), so a selected loose array is skipped; when no module is left, they raise
-  `ValueError` unless empty targets are allowed. A module holding a leaf tagged `buffer` among those its merge rewrites
-  (`weight`; `weight` and `bias` for IA3 and scale/shift) is never wrapped, and a target selecting only such modules
-  raises `ValueError` unless `allow_empty`. `DoRALinear` and `OrthogonalLinear` compute with their base's weight array
-  (`_reads_base_weight`), so a target selecting a module inside one raises `ValueError` when another of these methods is
-  applied, and is skipped when DoRA or OFT itself is applied again [\_common.py:resolve_module_targets]
-  [\_common.py:\_check_base_is_free]
+  leaf (or `scale` for scale/shift), skipping standalone activation quantizers and loose arrays; when no module is left,
+  they raise `ValueError` unless empty targets are allowed. `apply_eva_lora` and `apply_adalora` strip trailing
+  `ActQuantized` `"layer"` segments when matching activation artifacts or recording logical parameter IDs. A module
+  holding a leaf tagged `buffer` among those its merge rewrites (`weight`; `weight` and `bias` for IA3 and scale/shift)
+  is never wrapped, and a target selecting only such modules raises `ValueError` unless `allow_empty`. `DoRALinear` and
+  `OrthogonalLinear` compute with their base's weight array (`_reads_base_weight`), so a target selecting a module
+  inside one raises `ValueError` when another of these methods is applied, and is skipped when DoRA or OFT itself is
+  applied again [\_common.py:resolve_module_targets] [\_common.py:\_check_base_is_free]
 - `apply_adapters`, `add_adapter`, and `apply_adaptformer` instead map every selected leaf to its enclosing block (the
-  path through the part after the innermost `blocks` or `block` part, else the leaf's parent) and check neither the
-  leaf's owning module nor buffers; when every selected leaf maps to the model root, they raise `ValueError` unless
-  `target.allow_empty` [adapters.py:\_target_block_paths] [adapters.py:\_block_path]. `apply_prefixes`, `apply_prompts`,
-  and `apply_adapter_fusion` take no `TargetSpec` and no tagger: they select supported attentions, wrap the whole model,
-  or match adapter sites by path parts [prefix.py:apply_prefixes] [prompts.py:apply_prompts]
-  [adapters.py:apply_adapter_fusion]
+  path through the part after the innermost `blocks` or `block` part, else the leaf's parent with `ActQuantized`
+  `"layer"` segments stripped) and check neither the leaf's owning module nor buffers; when every selected leaf maps to
+  the model root, they raise `ValueError` unless `target.allow_empty` [adapters.py:\_target_block_paths]
+  [adapters.py:\_block_path]. `apply_prefixes`, `apply_prompts`, and `apply_adapter_fusion` take no `TargetSpec` and no
+  tagger: they select supported attentions, wrap the whole model, or match adapter sites by path parts
+  [prefix.py:apply_prefixes] [prompts.py:apply_prompts] [adapters.py:apply_adapter_fusion]
 - A target that is not linear raises `TypeError`. `apply_dora`, `apply_ia3`, and `apply_vera` require exactly
   `eqx.nn.Linear`; the LoRA family and `apply_orthogonal_adapters` accept any linear-like module (callable, with a
   two-dimensional inexact `weight`); `apply_scale_shift` wraps any module with a `weight`, `bias`, or `scale` leaf whose
@@ -218,9 +219,9 @@ VPT, P-Tuning v2), and BitFit.
   `meristax.serialization.save_model`, `meristax.quantize.weight_plan`, and `prompts._holds_peft_wrappers` detect PEFT
   wrappers without circular imports. Folding or merging into a quantized (`QArray` / `FakeQuantized`) base, PiSSA
   initialization on a quantized base, and loading a PiSSA `base_weight_delta` onto a quantized base raise `ValueError` /
-  `FineTuneBundleError`; `hash_inexact_pytree` hashes unpacked quantized weights via `canonical_quantized_bytes`
-  [\_common.py:require_linear_base] [lora.py:\_pissa_prepare] [dora.py:\_fold_dora] [adapters.py:OrthogonalLinear]
-  [scale_shift.py:\_fold_scale_shift] [\_compat.py:hash_inexact_pytree]
+  `FineTuneBundleError`; `hash_inexact_pytree` hashes unpacked quantized weights and standalone activation quantizers
+  via `canonical_quantized_bytes` [\_common.py:require_linear_base] [lora.py:\_pissa_prepare] [dora.py:\_fold_dora]
+  [adapters.py:OrthogonalLinear] [scale_shift.py:\_fold_scale_shift] [\_compat.py:hash_inexact_pytree]
 - Merge contract: `merge` raises `ValueError` if the wrapper is not mergeable or already merged, adds the delta cast to
   the base weight dtype, and sets `merged=True`; `unmerge` of an unmerged wrapper returns it unchanged; a merged wrapper
   returns `base(x)` [lora.py:AdaLoRAModule] [lora.py:\_merge_additive_lora] [adapters.py:OrthogonalLinear]
@@ -312,8 +313,12 @@ VPT, P-Tuning v2), and BitFit.
   [lora.py:LoRAFALinear] [dora.py:DoRALinear] [dora.py:\_init_magnitude] [adapters.py:\_cayley]
   [lora.py:RandLoRALinear.delta_weight] [lora.py:FourierFTLinear.delta_weight]
   [adapters.py:OrthogonalLinear.effective_weight]
-- When the base attention has `implementation == "cudnn"`, `PrefixAttention` calls `_fused_attention` instead of the
-  float32-logit softmax path and rejects active attention dropout [prefix.py:PrefixAttention]
+- When the base attention has `implementation == "cudnn"`, `PrefixAttention` rejects active `self.base.act_quant` via
+  `_check_cudnn_act_quant`, calls `_fused_attention` instead of `_unfused_dot_product_attention`, and rejects active
+  attention dropout. On `"xla"`, `PrefixAttention` delegates SDPA to
+  `meristax.core.layers.attention._unfused_dot_product_attention` (preserving `jnp.promote_types(..., jnp.float32)`
+  accumulation and applying `self.base.act_quant`) and unwraps `qkv`/`proj` via `_unwrap_layer` and
+  `_layer_compute_dtype` [prefix.py:PrefixAttention]
 - Adapter linears, bottleneck `residual_scale`, AdaptFormer `scale`, and `ScaleShift` scale and shift are float32
   parameters; `BottleneckAdapter`, `AdaptFormerAdapter`, and `ScaleShift` cast their output back to the activation dtype
   [adapters.py:BottleneckAdapter] [adapters.py:AdaptFormerAdapter] [scale_shift.py:ScaleShift]
@@ -358,8 +363,8 @@ VPT, P-Tuning v2), and BitFit.
   `TextTransformerEncoder`/`CausalTextTransformer` (no `blocks`/`token_embed`) are rejected up front
   [prompts.py:\_check_supported_base]. Prompts are cast to the token dtype at use. `init="auto"` (the `PromptConfig`
   default, inherited by the VPT and P-Tuning v2 configs) resolves to `"vpt_xavier_uniform"` when the base's
-  `patch_embed` has a `patch_size` and a `proj` (unwrapped through PEFT wrappers' `base`) with `in_channels` (ViT, AST),
-  and to `"normal"` otherwise. `"vpt_xavier_uniform"` draws float32 `U(-v, v)`,
+  `patch_embed` has a `patch_size` and a `proj` (unwrapped through `core.layers._apply._unwrap_layer`) with
+  `in_channels` (ViT, AST), and to `"normal"` otherwise. `"vpt_xavier_uniform"` draws float32 `U(-v, v)`,
   `v = sqrt(6 / (in_channels * prod(patch_size) + dim))`, independently per layer (KMnP/vpt vit_prompt/vit.py:56-70 at
   4410440; VPT's 3 is its RGB patch conv's `in_channels`, so AST uses 1), and raises `ValueError` without a patch
   projection. `"normal"` draws float32 `N(0, init_std**2)`. `"from_embedding_if_available"` (the `SoftPromptConfig`

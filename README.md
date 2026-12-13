@@ -23,9 +23,10 @@ to its rights holders and is not covered by Meristax's licenses.*
   TabPFN-3, and T0, downloaded on demand with pinned digests ([pretrained models](docs/pretrained.md)).
 - **Segmentation.** EoMT and PMT mask transformers, query-segmentation losses, and SAM 3.1 concept segmentation,
   interactive prompts, and video tracking ([segmentation](docs/segmentation.md), [SAM 3.1](docs/sam3.md)).
-- **Quantization (QAT, QLoRA, QDoRA, LoftQ).** Declarative `lignax` weight plans, per-layer rematerialized resolution
-  (`meristax.quantize`), learned-scale QAT and fixed-code tuning, QLoRA/QDoRA/LoftQ adapters, and host-streamed packed
-  `safetensors` checkpoints ([quantization](docs/quantization.md)).
+- **Quantization (W8A8/W4A8, Calibration, QAT, QLoRA, QDoRA, LoftQ).** Declarative `lignax` weight and activation plans
+  (`meristax.quantize`), streaming O(1)-memory activation calibration, per-layer rematerialized resolution,
+  learned-scale QAT and fixed-code tuning, QLoRA/QDoRA/LoftQ adapters, and host-streamed packed `safetensors`
+  checkpoints ([quantization](docs/quantization.md)).
 - **Fine-tuning on any Equinox model.** Trainability plans, layer-wise learning-rate decay, LoRA, DoRA, adapters,
   prompts and other PEFT methods, heads and probes, regularizers, model merging, and delta checkpoints
   ([fine-tuning](docs/finetuning/index.md)).
@@ -35,9 +36,10 @@ to its rights holders and is not covered by Meristax's licenses.*
   plus `BlockChunk` for staged architectures ([customization](docs/customization.md)).
 - **Numerically careful.** Softmax, norms, and losses compute in float32 under `bfloat16`, with opt-in cuDNN attention
   ([mixed precision](docs/precision.md)).
-- **Safe, shareable checkpoints.** `config.json` plus named `safetensors`, streamed to any dtype and device, verified
-  against pinned digests within resource limits, and pushed to or loaded from the Hugging Face Hub
-  ([checkpoints](docs/checkpoints.md)); ONNX export of feature extractors ([export](docs/export.md)).
+- **Safe, shareable checkpoints and ONNX export.** `config.json` plus named `safetensors`, streamed to any dtype and
+  device, verified against pinned digests within resource limits, and pushed to or loaded from the Hugging Face Hub
+  ([checkpoints](docs/checkpoints.md)); lazy `meristax.onnx` profile validation, float and quantized (>2 GiB) export,
+  and dual-pass ONNX Runtime verification ([export](docs/export.md)).
 
 ## Supported Models
 
@@ -62,12 +64,13 @@ pip install meristax
 
 Meristax supports Python 3.12 to 3.14. Optional extras add features that need heavier dependencies:
 
-| Extra        | Installs                         | Enables                                                                      |
-| ------------ | -------------------------------- | ---------------------------------------------------------------------------- |
-| `extras`     | Pillow, scikit-learn, matplotlib | Image loading, NaFlex ViT preprocessing, and feature-map visualization       |
-| `tokenizers` | `tokenizers` (Rust)              | `ClipBpeTokenizer`, `SentencePieceTokenizer`, and `EmbeddingGemma2Tokenizer` |
-| `multimodal` | `meristax[tokenizers]`, Pillow   | EmbeddingGemma 2 image/video preprocessing alongside text and audio          |
-| `torch`      | torch, timm                      | Converting PyTorch checkpoints                                               |
+| Extra        | Installs                         | Enables                                                                                                                    |
+| ------------ | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `extras`     | Pillow, scikit-learn, matplotlib | Image loading, NaFlex ViT preprocessing, and feature-map visualization                                                     |
+| `tokenizers` | `tokenizers` (Rust)              | `ClipBpeTokenizer`, `SentencePieceTokenizer`, and `EmbeddingGemma2Tokenizer`                                               |
+| `multimodal` | `meristax[tokenizers]`, Pillow   | EmbeddingGemma 2 image/video preprocessing alongside text and audio                                                        |
+| `onnx`       | jax2onnx, onnx, onnx-ir          | `meristax.onnx` export (float, quantized, >2 GiB); install `onnxruntime` or `onnxruntime-gpu` separately for `verify_onnx` |
+| `torch`      | torch, timm                      | Converting PyTorch checkpoints                                                                                             |
 
 ```bash
 pip install "meristax[multimodal]"

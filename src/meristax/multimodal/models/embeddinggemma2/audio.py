@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import equinox as eqx
 import jax
@@ -15,6 +15,7 @@ from jaxtyping import Array, Bool, Float, PRNGKeyArray
 from meristax.core._prng import split_optional_key
 from meristax.core.layers._apply import (
     _apply_linear,
+    _apply_module_last_dim,
     _call_vector_module,
     _layer_compute_dtype,
     _needs_key,
@@ -46,6 +47,7 @@ def _clip_for_norm(x: jax.Array, gradient_clipping: float) -> jax.Array:
 class ClippableLinear(eqx.Module):
     """Bias-free linear layer with non-trained scalar input/output clamp bounds."""
 
+    _act_quant_target_attr: ClassVar[str] = "linear"
     linear: Any
     input_min: jax.Array = buffer()
     input_max: jax.Array = buffer()
@@ -68,6 +70,32 @@ class ClippableLinear(eqx.Module):
     @property
     def _needs_key(self) -> bool:
         return _needs_key(self.linear)
+
+    def _call_batched(
+        self,
+        x: jax.Array,
+        *,
+        key: PRNGKeyArray | None = None,
+        inference: bool | None = None,
+        site: int = 0,
+        flatten_leading: bool = False,
+    ) -> jax.Array:
+        x = jnp.clip(
+            x,
+            jax.lax.stop_gradient(self.input_min).astype(x.dtype),
+            jax.lax.stop_gradient(self.input_max).astype(x.dtype),
+        )
+        if flatten_leading:
+            x = _apply_module_last_dim(
+                self.linear, x, key=key, inference=inference, site=site
+            )
+        else:
+            x = _apply_linear(self.linear, x, key=key, inference=inference, site=site)
+        return jnp.clip(
+            x,
+            jax.lax.stop_gradient(self.output_min).astype(x.dtype),
+            jax.lax.stop_gradient(self.output_max).astype(x.dtype),
+        )
 
     def __call__(
         self,
@@ -243,6 +271,9 @@ class AudioFeedForward(eqx.Module):
         )
         self.residual_weight = float(residual_weight)
         self.gradient_clipping = float(gradient_clipping)
+
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        return ("fc2",)
 
     def __call__(
         self,
@@ -452,6 +483,9 @@ class AudioLightConv1d(eqx.Module):
         )
         self.linear_end = ClippableLinear(dim, dim, key=ke)
         self.gradient_clipping = float(gradient_clipping)
+
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        return ("linear_end",)
 
     def __call__(
         self,

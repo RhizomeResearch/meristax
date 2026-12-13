@@ -1,0 +1,74 @@
+# meristax.onnx
+
+## Overview
+
+Lazy leaf subpackage for offline ONNX deployment profile validation, float and quantized ONNX export with >2 GiB
+external-data staging, and dual-pass ONNX Runtime numerical and `Q/DQ` fusion verification. Callers import it directly
+as `import meristax.onnx as mxonnx`; neither top-level `meristax`, `meristax.core`, `meristax.quantize`, nor
+`meristax.serialization` imports this package.
+
+## Interface
+
+Public exports (lazily resolved via PEP 562 `__getattr__` in [`__init__.py`](./__init__.py)):
+
+- `OnnxProfileName`: `Literal["plain_onnx", "onnx_qdq", "ort_cpu"]` `[_profiles.py:OnnxProfileName]`.
+- `OnnxProfileIssue(path, code, message, required_opset=None)` and
+  `OnnxProfileReport(ok, profile, opset, required_opset, issues)` with `.raise_for_issues()` (raises `ValueError`)
+  `[_profiles.py:OnnxProfileIssue]` `[_profiles.py:OnnxProfileReport]`.
+- `validate_onnx_profile(model, profile="onnx_qdq", *, opset=21, allow_unconverted=False) -> OnnxProfileReport`
+  `[_profiles.py:validate_onnx_profile]`: validates attention implementation, `bfloat16` `Conv`/`ConvTranspose` opset
+  floors (`>= 22`), weight and activation encodings via `lignax.export_ops.onnx_lowering_params(..., scale_ndim=...)`
+  and `lignax.export_ops.MIN_ONNX_OPSET`, multi-host addressability, and unconverted/packed/PEFT preconditions in one
+  offline pass (`allow_unconverted=True` projects `FakeQuantized` and `LearnedQuantizer` to post-`lignax.convert()`
+  encodings for pre-QAT validation).
+- `export_onnx(model, fn, *, inputs, output_path=None, profile="auto", opset=21, external_data_threshold=1_932_735_283, input_names=None, output_names=None, model_name=None, **to_onnx_kwargs) -> onnx.ModelProto | Path`
+  `[_export.py:export_onnx]`: resolves `"auto"` to `"onnx_qdq"` only when quantized nodes exist, pass `"onnx_qdq"`
+  validation, and both `"lignax.dequantize_linear"` and `"lignax.quantize_dequantize_linear"` are registered in
+  `jax2onnx.plugins.plugin_system.PLUGIN_REGISTRY` after `import_all_plugins()`, otherwise `"plain_onnx"`. Traces
+  `fn(model, *inputs)` via `jax.tree_util.Partial`, lifting deduplicated non-empty `QArray.values` via
+  `jax2onnx.StateInput(..., overridable=False)` with `allow_unused_state=True` strictly under `mode="qdq"`, stamps
+  canonical `meristax.*` provenance on `ir_model.metadata_props`, recursively sums constant tensor bytes across
+  initializers, attributes, subgraphs, and functions, and writes either a single file via `meristax._io.atomic_file` or
+  a crash-ordered external-data pair (`<name>.onnx.data` replaced before `<name>.onnx`, emitting
+  `meristax.onnx.external_data_file` only when the external payload is non-empty) via `onnx_ir.save`.
+- `OutputDiffStats(output_name, max_abs_diff, max_rel_diff, mean_abs_diff, rmse, cosine_similarity)` and
+  `OnnxVerificationReport(profile, opset, batches_tested, raw_qdq_ops, fused_quant_ops, remaining_qdq_ops, opt_off_vs_jax, opt_on_vs_opt_off)`
+  `[_verify.py:OutputDiffStats]` `[_verify.py:OnnxVerificationReport]`.
+- `verify_onnx(onnx_model_or_path, model, fn, sample_batches, *, providers=("CPUExecutionProvider",), rtol=None, atol=None, min_cosine_similarity=None, require_qdq_fusion=False) -> OnnxVerificationReport`
+  `[_verify.py:verify_onnx]`: validates structure via path-based `onnx.checker.check_model`, warns (`UserWarning`) when
+  fewer than 2 batches are supplied for symbolic batch graphs, rejects leaked PRNG/remat/custom-`jax` ops, runs Pass A
+  (`ORT_DISABLE_ALL` vs. `eqx.filter_jit(fn)(resolve_unwrapped(model), *batch)`, default `rtol=1e-4, atol=1e-4`) and
+  Pass B (`ORT_ENABLE_ALL` pinning `session.qdq_matmulnbits_accuracy_level="0"` vs. Pass A, default `1e-4` float or
+  `rtol=1e-2, atol=1e-2, min_cosine_similarity=0.999` quantized), and collects ORT execution-profiler fusion telemetry
+  (`fused_quant_ops`, `remaining_qdq_ops`, bounded to the first `Session/model_run` window) into a temporary JSON file
+  removed in `finally`.
+
+## Invariants
+
+- **Lazy-import firewalls:** `import meristax.onnx` loads none of `jax2onnx`, `onnx`, `onnx_ir`, `onnxruntime`, or
+  `lignax`. Pure-float `validate_onnx_profile`, `export_onnx`, and `verify_onnx` never import `lignax` or
+  `meristax.quantize`. Missing export dependencies raise `ImportError` naming `meristax[onnx]`; missing `onnxruntime`
+  raises `ImportError` naming `onnxruntime` or `onnxruntime-gpu` (`meristax[onnx]` intentionally omits CPU `onnxruntime`
+  to avoid package conflicts with `onnxruntime-gpu`).
+- **Fail-closed profile and tracing checks:** Explicit `profile="onnx_qdq"` / `"ort_cpu"` raises `ValueError` on any
+  profile violation and `RuntimeError` when `PLUGIN_REGISTRY` lacks the `lignax.*` `Q/DQ` plugins. Passing `return_mode`
+  in `to_onnx_kwargs`, passing `output_path=None` when constant bytes reach `external_data_threshold`, leaked PRNG/remat
+  ops, tolerance violations, or `require_qdq_fusion=True` with zero fused operators raise `ValueError`. Missing-PRNG-key
+  errors during tracing append an `inference=True` hint.
+- **No >2 GiB in-memory `ModelProto`:** External-data exports stay in `onnx_ir` and write directly to disk;
+  `verify_onnx` inspects file paths via `onnx.checker.check_model(str(path))` and
+  `onnx.load(..., load_external_data=False)` and reads only kilobyte-scale ORT Chrome-trace profiler JSON.
+
+## Side Effects
+
+- `export_onnx` creates parent directories and writes `<output_path>` (and `<output_path>.data` when spilling external
+  data, or unlinks stale `<output_path>.data` on single-file writes) through same-directory staging directories or
+  `meristax._io.atomic_file`.
+- `verify_onnx` writes an ONNX Runtime profiler JSON file inside a temporary directory when `Q/DQ` ops are present or
+  `require_qdq_fusion=True`, removing it in `finally`.
+
+## Verification
+
+```bash
+devenv shell -- uv run pytest tests/interop/test_onnx_quantized.py tests/interop/test_onnx_export.py tests/conversion/test_cli.py -q
+```

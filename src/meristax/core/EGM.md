@@ -37,14 +37,15 @@ its submodule.
   starting with `pwconv`, all in any case (`Conv_0`, `DWConv`, `PWConv1`) `[tags.py:_add_conv_stage_tags]`.
   `[tags.py:CANONICAL_TAGS]` lists documented tag names (including `embedding.stem`, `mlp.gate`, `mlp.up`, `mlp.down`,
   `block.mlp.{gate,up,down}`, `multimodal.{text,vision,audio,projector}`, `quant.latent`, `quant.frozen`, `quant.scale`,
-  and `quant.zero_point`); `canonical_tags_for_path` also emits names outside it, such as `block.N`, `backbone`, `bias`,
-  `weight`, and those from `[tags.py:_add_peft_tags]` (`lora`, `adapter`). `[tags.py:_add_mlp_tags]` matches `mlp`,
-  `ffn`, `ffn1`, `ffn2`, and `feed_forward` containers and tags `fc1`, `fc2`, `gate`, `up`, and `down` sub-parts
-  (emitting `mlp.hidden`/`block.mlp.hidden` on `fc1`, `gate`, and `up`). `[tags.py:Path]` is the `tuple[str | int, ...]`
-  path type and `[tags.py:Tagger]` the `(path, leaf) -> Iterable[str]` type. `[tags.py:infer_block_depth]` returns the
-  innermost index under `blocks` or `block`, `[tags.py:infer_depth]` returns that index or falls back to the index that
-  follows `stages`, `[tags.py:infer_depth_from_tags]` returns the `N` of `block.N` (or `stage.N` with `axis="stage"`)
-  tags and raises `ValueError` when they name several indices or `axis` is neither `"block"` nor `"stage"`, and
+  `quant.zero_point`, `quant.activation`, and `quant.activation.{input,q,k,v,probs}`); `canonical_tags_for_path` also
+  emits names outside it, such as `block.N`, `backbone`, `bias`, `weight`, and those from `[tags.py:_add_peft_tags]`
+  (`lora`, `adapter`). `[tags.py:_add_mlp_tags]` matches `mlp`, `ffn`, `ffn1`, `ffn2`, and `feed_forward` containers and
+  tags `fc1`, `fc2`, `gate`, `up`, and `down` sub-parts (emitting `mlp.hidden`/`block.mlp.hidden` on `fc1`, `gate`, and
+  `up`). `[tags.py:Path]` is the `tuple[str | int, ...]` path type and `[tags.py:Tagger]` the
+  `(path, leaf) -> Iterable[str]` type. `[tags.py:infer_block_depth]` returns the innermost index under `blocks` or
+  `block`, `[tags.py:infer_depth]` returns that index or falls back to the index that follows `stages`,
+  `[tags.py:infer_depth_from_tags]` returns the `N` of `block.N` (or `stage.N` with `axis="stage"`) tags and raises
+  `ValueError` when they name several indices or `axis` is neither `"block"` nor `"stage"`, and
   `[tags.py:key_path_to_path]` converts a JAX key path to the path form. `[tags.py:resolve_tagger]` returns an explicit
   tagger, else the tree's own `parameter_tags(path, leaf)` method (how a model declares its tagger), else `None`; only
   the object passed is read, not wrappers or containers of models. `meristax.finetune` re-exports
@@ -70,14 +71,24 @@ its submodule.
 - `[_quantize.py]`: shared lazy `lignax` bridge that checks `"lignax" in sys.modules` before importing `lignax`:
   `REMAT_SAVE_NAME` (the `jax.ad_checkpoint.checkpoint_name` tag preserved across `call_resolved` remat boundaries),
   `QARRAY_CHILD_FIELDS`, `iter_qarray_children`, `is_qarray`, `is_fake_quantized`, `is_quantized_weight`,
-  `is_resolution_wrapper`, `is_fixed_code_weight`, `is_peft_wrapper`, `has_peft_wrappers`, `has_quantized_nodes`,
-  `has_unwrapped_quantized_nodes`, `resolve_unwrapped` (resolves unwrapped quantized leaves via `lignax.resolve` while
-  preserving existing resolution wrappers and differentiating the scales of fixed-code weights),
-  `require_unpacked_qarray`, `logical_weight_shape`, `logical_weight_dtype` (returns `weight.dtype` for plain arrays and
-  `ShapeDtypeStruct`, `weight.compute_dtype` for unpacked `QArray`s, `weight.compute_dtype` else `weight.weight.dtype`
-  for `FakeQuantized`, and recurses on `weight.base` for fixed-code weights), `logical_owner_slot`, `evaluate_tagger`,
-  `logical_param_count`, `materialize_weight_deterministic`, `canonical_quantized_bytes`, and
-  `extract_quantization_fingerprint`.
+  `is_resolution_wrapper`, `is_fixed_code_weight`, `is_peft_wrapper`, `is_act_quant_wrapper`, `is_attention_act_quant`,
+  `is_static_quantizer`, `is_learned_quantizer`, `is_dynamic_quantizer`, `is_activation_quantizer`, `has_peft_wrappers`,
+  `has_quantized_weights`, `has_quantized_activations`, `has_quantized_nodes`
+  (`has_quantized_weights or has_quantized_activations`), `has_unwrapped_quantized_weights`,
+  `strip_act_quant_layer_path`, `is_inside_activation_quantizer`, `resolve_unwrapped` (resolves unwrapped quantized
+  weights via `lignax.resolve` while preserving existing resolution wrappers and differentiating the scales of
+  fixed-code weights), `require_unpacked_qarray`, `logical_weight_shape`, `logical_weight_dtype` (returns `weight.dtype`
+  for plain arrays and `ShapeDtypeStruct`, `weight.compute_dtype` for unpacked `QArray`s, `weight.compute_dtype` else
+  `weight.weight.dtype` for `FakeQuantized`, and recurses on `weight.base` for fixed-code weights),
+  `logical_owner_slot`, `evaluate_tagger` (strips `ActQuantized`'s `"layer"` segment on both float and quantized weights
+  before tagger evaluation, and strips `"weight"`, `"bias"`, and projection-slot tags `"attention.*"`,
+  `"block.attention.*"`, `"mlp.*"`, `"block.mlp.*"` on leaves inside standalone activation quantizers while preserving
+  block-depth, `"head"`, `"multimodal.*"`, and `"quant.*"` tags), `logical_param_count` (counts trainable standalone
+  `LearnedQuantizer` `raw_scale`/`raw_zero_point` and counts frozen `StaticQuantizer` leaves and `base_scale` as `0`),
+  `materialize_weight_deterministic`, `canonical_quantized_bytes`, and `extract_quantization_fingerprint` (treating
+  standalone activation quantizers as `is_leaf` nodes with structural headers, appending child array byte chunks
+  strictly in `canonical_quantized_bytes(..., include_values=True)` while keeping `extract_quantization_fingerprint`
+  purely structural).
 - `[factory.py:build_model_variant]`:
   `build_model_variant(model_cls, registry, variant, *, pretrained=False, inference_mode=True, key=None, deepcopy_cfg=False, pretrained_identifiers=None, pretrained_label=None, allow_pretrained_overrides=True, dtype=None, device=None, ignore_mismatched_head=False, verify=None, revision=None, limits=None, **overrides)`.
   - It builds `model_cls(**(base_cfg | variant_cfg | overrides), key=key)`, where `registry[variant]` is the pair

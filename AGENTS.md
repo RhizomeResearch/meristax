@@ -5,10 +5,10 @@ Repository-specific reference for `Meristax` (`meristax`, Python 3.12–3.14 mul
 ## Blueprints, Specs, And Docs
 
 - **Codebase map & invariants:** Read [src/meristax/EGM.md](src/meristax/EGM.md) for package topology (`core`, `vision`,
-  `language`, `audio`, `multimodal`, `tabular`, `timeseries`, `finetune`, `quantize`, `conversion`), global invariants,
-  and links (directly or through each package's contract) to the other 29 per-directory `EGM.md` contracts. Read the
-  target directory's `EGM.md` (including its `## Verification` command) before modifying code in it. Note that `models/`
-  holds maintainer conversion and reference-generation scripts, not the installed package.
+  `language`, `audio`, `multimodal`, `tabular`, `timeseries`, `finetune`, `quantize`, `onnx`, `conversion`), global
+  invariants, and links (directly or through each package's contract) to the other 30 per-directory `EGM.md` contracts.
+  Read the target directory's `EGM.md` (including its `## Verification` command) before modifying code in it. Note that
+  `models/` holds maintainer conversion and reference-generation scripts, not the installed package.
 - **Design specs & references:** Authoritative specs live under [docs/designs/SITEMAP.md](docs/designs/SITEMAP.md).
   Mutate existing `docs/designs/0X-*.md` specs in place when behavior evolves—changes to `docs/designs/` require prior
   approval. See [docs/testing.md](docs/testing.md) and [tests/data/README.md](tests/data/README.md) for test tiers and
@@ -86,7 +86,11 @@ devenv shell -- uv run pytest -q                                                
   rely on import order to dodge a cycle; move a shared name to a lower-level module instead (e.g.
   `meristax.finetune._typing`). `src = ["src", "tests"]` makes test helper packages (`cases`, `support`) first-party.
 - **`jax` and `jax2onnx` coupling:** Do not work around `jax2onnx` bugs in Meristax; fix them upstream. Upgrade `jax` in
-  `uv.lock` only alongside a compatible `jax2onnx` release and verify `tests/interop/test_onnx_export.py`.
+  `uv.lock` only alongside a compatible `jax2onnx` release and verify `tests/interop/test_onnx_export.py` and
+  `tests/interop/test_onnx_quantized.py`. Keep `meristax.onnx` lazy (no eager `jax2onnx`/`onnx`/`onnx_ir`/`onnxruntime`
+  or `lignax` imports on `import meristax.onnx` or pure-float export/verify); `meristax[onnx]` omits CPU `onnxruntime`
+  to avoid conflicting with `onnxruntime-gpu`. Call `jax.effects_barrier()` before reading host state filled by
+  unordered `jax.debug.callback(..., ordered=False)` loops.
 - **GPU runs & numerical tolerances:** `uv.lock` installs CPU `jaxlib`; overlay CUDA wheels without mutating the lock
   via
   `devenv shell -- bash -c 'export LD_LIBRARY_PATH=/run/opengl-driver/lib:$LD_LIBRARY_PATH; uv run --with "jax[cuda12]==0.11.2" pytest ...'`,
@@ -108,11 +112,11 @@ devenv shell -- uv run pytest -q                                                
   untagged blocks offline and tiny; tag downloads `docs-test:network` (run with `MERISTAX_DOCS_NETWORK=1`), optional
   modules `docs-test:requires=<module>`, and never let an untagged block depend on a tagged one. Examples use
   `mx`-prefixed aliases (`mxvm`, `mxam`, `mxmm`, `mxtm`, `mxtsm`, `mxft` for `meristax.finetune`, `mxq` for
-  `meristax.quantize`), never Equimo-era names such as `eqft` or `em`. Verify the Auxinax guide with
-  `PYTHONPATH=<auxinax checkout>/src`, since Auxinax is not a dependency. To run Auxinax's cross-process integration
-  tests, install both checkouts editable in the same isolated environment. The fingerprint worker replaces `PYTHONPATH`
-  when it restarts. Count committed Auxinax updates with `update_with_status(...)` and `status.update_applied`; a finite
-  forward loss can have a nonfinite gradient.
+  `meristax.quantize`, `mxonnx` for `meristax.onnx`), never Equimo-era names such as `eqft` or `em`. Verify the Auxinax
+  guide with `PYTHONPATH=<auxinax checkout>/src`, since Auxinax is not a dependency. To run Auxinax's cross-process
+  integration tests, install both checkouts editable in the same isolated environment. The fingerprint worker replaces
+  `PYTHONPATH` when it restarts. Count committed Auxinax updates with `update_with_status(...)` and
+  `status.update_applied`; a finite forward loss can have a nonfinite gradient.
 - **Pretrained weights & publishing:** `src/meristax/_hub_manifest.json` pins every published checkpoint (repository,
   subfolder, 40-character commit, per-file SHA-256); `pretrained=True` accepts exactly the variants it lists, and
   `models/hub_publish.py` is its only writer. Publish staged `save_model` directories (one per variant under

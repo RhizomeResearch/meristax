@@ -18,7 +18,11 @@ import lignax.spec
 from jax.typing import DTypeLike
 from jaxtyping import PRNGKeyArray
 
-from meristax.core._quantize import has_peft_wrappers, has_quantized_nodes
+from meristax.core._quantize import (
+    has_peft_wrappers,
+    has_quantized_activations,
+    has_quantized_weights,
+)
 from meristax.core.tags import Path, Tagger, key_path_to_path
 
 if TYPE_CHECKING:
@@ -205,7 +209,7 @@ def apply_loftq[M: eqx.Module](
             "apply_loftq requires lora_config.init == 'kaiming_A_zero_B'; got "
             f"{lora_config.init!r}."
         )
-    if has_quantized_nodes(model):
+    if has_quantized_weights(model):
         raise ValueError(
             "apply_loftq expects an unquantized float model, but the model already "
             "holds QArray or FakeQuantized leaves."
@@ -234,7 +238,16 @@ def apply_loftq[M: eqx.Module](
         plan_specs[path] = chosen_spec
         return leaf
 
-    lignax.apply_plan(model, plan, _collect_plan)
+    try:
+        lignax.apply_plan(model, plan, _collect_plan)
+    except ValueError as exc:
+        if has_quantized_activations(model) and "matched zero leaves" in str(exc):
+            raise ValueError(
+                f"{exc} Rebuild weight_plan(model, ...) after "
+                "prepare_activations/calibrate_activations so weight paths match "
+                "ActQuantized '.layer' segments."
+            ) from exc
+        raise
 
     plan_by_mpath: dict[Path, lignax.QSpec] = {}
     for canonical_path, chosen_spec in plan_specs.items():
@@ -264,6 +277,13 @@ def apply_loftq[M: eqx.Module](
             target_only.append(module_path)
 
     if not target_and_plan:
+        if has_quantized_activations(model):
+            raise ValueError(
+                "apply_loftq found an empty intersection between lora_config.target "
+                "and plan on an activation-wrapped model. Rebuild weight_plan(model, ...) "
+                "after prepare_activations/calibrate_activations so weight paths match "
+                "ActQuantized '.layer' segments."
+            )
         raise ValueError(
             "apply_loftq found an empty intersection between lora_config.target and plan."
         )

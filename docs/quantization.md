@@ -1,8 +1,9 @@
-# Quantization (QAT, QLoRA, QDoRA, and LoftQ)
+# Quantization (Weights, Activations, Calibration, QAT, QLoRA, and Checkpoints)
 
-Meristax integrates with [Lignax](https://github.com/RhizomeResearch/lignax) to provide weight-only Quantization-Aware
-Training (QAT), QLoRA, QDoRA, LoftQ initialization, and host-streamed packed `safetensors` checkpoints across every
-modality. Import the Equinox integration surface as `mxq`:
+Meristax integrates with [Lignax](https://github.com/RhizomeResearch/lignax) to provide weight and activation
+quantization, streaming O(1)-memory activation calibration, Quantization-Aware Training (QAT), QLoRA, QDoRA, LoftQ
+initialization, and host-streamed packed `safetensors` checkpoints across every modality. Import the Equinox integration
+surface as `mxq`:
 
 ```python
 import dataclasses
@@ -123,6 +124,106 @@ assert lignax.tree_nbytes(q_model, packed=True) < lignax.tree_nbytes(model)
 assert cost_analysis(q_model, image)["gflops"] > 0
 ```
 
+## Activation Quantization and Streaming Calibration
+
+Meristax quantizes projection inputs (`ActQuantized`) and consolidated XLA attention operands (`AttentionActQuant`: `q`,
+`k`, `v`, `probs`) without modifying model definitions or breaking `jax.vmap` per-token/per-tensor scaling.
+
+### Dynamic W8A8 / W4A8 with `activation_plan`
+
+`mxq.activation_plan(model, spec, ...)` targets `eqx.nn.Linear` and `groups == 1` `eqx.nn.Conv` inputs alongside
+consolidated attention `probs` (`include_attention_probs=True`, `include_qkv_inputs=False` by default) while excluding
+heads, embeddings, norms, biases, and PEFT internals.
+
+- **`asymmetry="auto"` (default):** switches post-Softmax attention `probs` and one-sided post-activation projections
+  (declared via `_one_sided_input_children()` on `Mlp`, ConvNeXt V1 `ConvNeXtBlock`, and `EmbeddingGemma2` audio
+  `AudioFeedForward` / `AudioLightConv1d`) to unsigned asymmetric `uint8` (`MinMax` / `Learned(init="minmax")`),
+  reclaiming the ~50% unused negative integer range while leaving gated (`SwiGlu`, `TextMLP`, `VisionMLP`) and
+  post-norm/GRN (`NormFormer`, ConvNeXt V2) two-sided inputs symmetric `int8`. Pass `asymmetry="from_spec"` or
+  `"symmetric_only"` to override.
+- **Bidirectional order-invariance:** `activation_plan` and `prepare_activations` / `calibrate_activations` compose in
+  either order with `weight_plan` (`W <-> A`) and PEFT wrappers (`PEFT <-> A`); `mxq.strip_activations(model)` removes
+  all activation wrappers.
+- **cuDNN attention:** fused cuDNN attention (`implementation="cudnn"`) cannot run with active `act_quant`; switch to
+  `with_attention_implementation(model, "xla")` before installing activation quantizers.
+
+```python
+a_plan = mxq.activation_plan(
+    q_model,
+    lignax.presets.a8_dynamic_per_token,
+    asymmetry="auto",
+)
+a_report = mxq.explain_activations(q_model, a_plan)
+assert len(a_report.matched) == len(a_plan.sites)
+
+w4a8_dyn = mxq.prepare_activations(q_model, a_plan)
+dyn_out = mxq.call_resolved(w4a8_dyn, lambda m: m(image, inference=True))
+assert dyn_out.shape == (4,) and jnp.all(jnp.isfinite(dyn_out))
+
+# Strip activation quantizers cleanly back to the weight-only model:
+assert mxq.strip_activations(w4a8_dyn).blocks[0].blocks[0].attn.act_quant is None
+```
+
+### Streaming O(1)-Memory Static Calibration and Learned QAT Warm-Start
+
+Static (`lignax.presets.a8_static_per_tensor`) and learned (`lignax.presets.a8_learned_per_tensor`) plans require
+observed activation bounds via
+`mxq.calibrate_activations(model, plan, fn, batches, *, mode="static" | "learned", allow_unobserved=False)`:
+
+- **O(1) device memory and transform safety:** range probes reduce `(r_min, r_max, sample_count, nonfinite_count)`
+  on-device across `jax.vmap` (transferring 16 bytes per per-tensor site per batch) and compose cleanly through
+  `jax.jit`, nested `jax.vmap`, `jax.checkpoint`, `lax.map`, `DEQBlock`, and multi-host meshes.
+- **Always pass static `inference=True` inside `fn`:** disables dropout/drop-path and avoids PRNG-key errors. Pass
+  `allow_unobserved=True` when calibrating only one tower of a multimodal model (unvisited sites stay unwrapped).
+- **Min-max outlier note on Vision Transformers:** min-max static calibration captures extreme outlier or register
+  tokens on ViT backbones (such as DINOv2/DINOv3) and any unmasked padding tokens fed to projections; for outlier-heavy
+  backbones, prefer `mode="learned"` LSQ/LSQ+ QAT warm-started by `calibrate_activations` or dynamic per-token
+  activations (`lignax.presets.a8_dynamic_per_token`).
+- **Activation LSQ learning-rate scaling under `jax.vmap`:** because unbatched Meristax modules evaluate `n_group` per
+  example inside `jax.vmap(model)(batch)`, activation `LearnedQuantizer` LSQ step-size gradients scale by `sqrt(B)`
+  relative to batch-wide weight LSQ. Activation scales land in disjoint `quant_act_scale_no_decay` /
+  `quant_act_zero_point_no_decay` groups preserving the `"quant.activation"` tag so you can scale their learning rate
+  independently (for example `axft.GroupRule(tag="quant.activation", lr_multiplier=1.0 / math.sqrt(batch_size))` in
+  Auxinax).
+- **Single-call freeze:** after joint weight + activation QAT, a single `lignax.convert(qat_model)` freezes both
+  `FakeQuantized -> QArray` and standalone `LearnedQuantizer -> StaticQuantizer`.
+
+```python
+static_plan = mxq.activation_plan(
+    q_model, lignax.presets.a8_static_per_tensor, asymmetry="auto"
+)
+cal_batches = [(images[:2],), (images[2:],)]
+
+
+@eqx.filter_jit
+def cal_forward(m, batch_x):
+    return jax.vmap(lambda x: m(x, inference=True))(batch_x)
+
+
+w4a8_static, cal_report = mxq.calibrate_activations(
+    q_model, static_plan, cal_forward, cal_batches, mode="static"
+)
+assert cal_report.batches_processed == 2
+assert all(site.observed for site in cal_report.sites)
+assert mxq.call_resolved(w4a8_static, lambda m: m(image, inference=True)).shape == (4,)
+
+# Warm-start learned activation scales for QAT (LSQ/LSQ+), route via quant_act_* groups, then convert:
+learned_plan = mxq.activation_plan(
+    q_model, lignax.presets.a8_learned_per_tensor, asymmetry="auto"
+)
+w4a8_learned, _ = mxq.calibrate_activations(
+    q_model, learned_plan, cal_forward, cal_batches, mode="learned"
+)
+act_ft_plan = mxft.prepare_finetune(
+    w4a8_learned, trainable=mxft.quant_scales_trainable_spec()
+)
+assert "quant_act_scale_no_decay" in act_ft_plan.group_specs
+assert "quant_act_zero_point_no_decay" in act_ft_plan.group_specs
+assert "quant.activation" in act_ft_plan.group_specs["quant_act_scale_no_decay"].tags
+frozen_w4a8 = lignax.convert(w4a8_learned)
+assert isinstance(frozen_w4a8.blocks[0].blocks[0].attn.qkv.quantizer, lignax.StaticQuantizer)
+```
+
 ## Quantization-Aware Training (QAT)
 
 `lignax.prepare(model, plan)` replaces selected weights with `FakeQuantized` wrappers for QAT. Meristax's parameter
@@ -205,11 +306,14 @@ converted = lignax.convert(qat_model)
 ### Fixed-code scale tuning
 
 For the fixed-code update in [EfficientQAT §3](https://arxiv.org/pdf/2407.11062), start with converted single-level
-integer weights with FP32 scales. `prepare_fixed_codes` retains the frozen QArray and creates a trainable copy of each
-scale. The forward pass only dequantizes. No latent weight or straight-through rounding of the weight is involved. The
-optimizer sees physical scales, so choose the learning rate accordingly and project scales to positive values.
-Asymmetric zero points stay frozen unless you opt into `train_zero_points=True`, which uses clipped, rounded zero points
-with a straight-through gradient. Use `call_resolved` during training and `freeze_codes` before deployment.
+integer weights with FP32 scales. `prepare_fixed_codes(model, *, train_zero_points=False, min_scale=1e-8)` retains the
+frozen `QArray` and creates a trainable copy of each scale. The forward pass only dequantizes (clamping scales below at
+`min_scale` via an inward-passing straight-through floor so recovery gradients pass back upward), and `freeze_codes`
+hard-clamps `scale >= min_scale`. No latent weight or straight-through rounding of the weight is involved. The optimizer
+sees physical scales, so choose the learning rate accordingly (and optionally project `scale >= min_scale` in parameter
+space to prevent negative-scale drift). Asymmetric zero points stay frozen unless you opt into `train_zero_points=True`,
+which uses clipped, rounded zero points with a straight-through gradient. Use `call_resolved` during training and
+`freeze_codes` before deployment.
 
 ```python
 tuning = mxq.prepare_fixed_codes(converted)
@@ -315,24 +419,39 @@ assert jnp.allclose(
 
 ## Packed `safetensors` Checkpoints
 
-`meristax.serialization.save_model` automatically detects unpacked `QArray` leaves, records a canonical `PlanManifest`
-and fingerprint in `config.json["quantization"]`, packs sub-byte (`bits <= 4`) `values` into `uint8` lanes, and widens
-sub-byte `zero_point` tensors to `int8`/`uint8` one leaf at a time on the host. Float checkpoints omit `"quantization"`
-and stay byte-identical.
+`meristax.serialization.save_model` automatically detects unpacked `QArray` weights and activation quantizers
+(`StaticQuantizer` and zero-leaf `DynamicQuantizer`), records symmetric optional `"weights"` and `"activations"`
+manifests in `config.json["quantization"]`, packs sub-byte (`bits <= 4`) `QArray.values` into `uint8` lanes, and widens
+sub-byte `zero_point` tensors (`QArray` and `StaticQuantizer`) to `int8`/`uint8` one leaf at a time on the host. Float
+checkpoints omit `"quantization"` and weight-only checkpoints keep the exact same fingerprint format.
 
-- `save_model` rejects `FakeQuantized` (call `lignax.convert(model)` first), pre-packed `QArray(packed=True)`, 0-D
-  sub-byte `QArray`, and quantized models still carrying PEFT wrappers (save deltas with `mxft.save_delta`).
-- `from_pretrained`, `from_pretrained_with_state`, and `load_weights` unpack sub-byte weights into 64-byte-aligned host
-  buffers, validate trailing padding bits and code bounds, check unpacked `CheckpointLimits` before reading tensor
-  payloads, and place logical unpacked `QArray` leaves straight onto `device=`.
-- Passing `dtype=jnp.bfloat16` updates `QArray.compute_dtype` while keeping quantized payloads and scales in their exact
-  stored dtypes. Passing `ignore_mismatched_head=True` with a resized head (such as `num_classes=2`) keeps the freshly
-  initialized head while loading the quantized backbone.
+- `save_model` rejects `FakeQuantized`, unconverted `LearnedQuantizer` (call `lignax.convert(model)` first), pre-packed
+  `QArray(packed=True)`, 0-D sub-byte `QArray`, and any quantized model still carrying PEFT wrappers (strip/merge or
+  save deltas with `mxft.save_delta`).
+- `from_pretrained`, `from_pretrained_with_state`, and `load_weights` reconstruct `ActQuantized` and `AttentionActQuant`
+  containers automatically, unpack sub-byte weights into 64-byte-aligned host buffers, validate trailing padding bits
+  and code bounds, check unpacked `CheckpointLimits` before reading tensor payloads, and place leaves straight onto
+  `device=`.
+- Passing `dtype=jnp.bfloat16` updates `QArray.compute_dtype` while keeping quantized payloads and `StaticQuantizer`
+  scales/zero-points in their exact stored dtypes (`float32` / integer). Passing `ignore_mismatched_head=True` with a
+  resized head (such as `num_classes=2`) keeps a fresh float head (unwrapping/skipping any mismatched quantized head
+  projection) while loading the quantized backbone.
 
 ```python
 q_dir = save_model(Path("q_vit"), q_model, vit_cfg)
 info = inspect_checkpoint(q_dir, model=model)
 assert info.quantization is not None and info.quantization["schema_version"] == 1
+
+# Symmetric W+A checkpoint round-trip with BF16 compute casting and head resizing:
+wa_dir = save_model(Path("q_vit_w4a8"), w4a8_static, vit_cfg)
+wa_info = inspect_checkpoint(wa_dir)
+assert wa_info.quantization is not None
+assert {"weights", "activations"} <= set(wa_info.quantization)
+reloaded_wa_bf16 = from_pretrained(
+    wa_dir, dtype=jnp.bfloat16, num_classes=2, ignore_mismatched_head=True
+)
+assert reloaded_wa_bf16.blocks[0].blocks[0].attn.qkv.quantizer.scale.dtype == jnp.float32
+assert reloaded_wa_bf16.blocks[0].blocks[0].attn.qkv.layer.weight.compute_dtype == "bfloat16"
 
 # Cast compute_dtype to BF16 and resize the classifier head in one call:
 resized_bf16 = from_pretrained(
@@ -374,32 +493,58 @@ tags automatically drive optimizer routing and training-step hooks:
 
 - `quant.scale` and `quant.zero_point` groups automatically route to zero-decay FP32 AdamW even inside matrix-shaped
   structured optimizers (`axft.muon_adam_from_plan`) or low-precision moment policies
-  (`axft.PrecisionConfig(moment_dtype=jnp.bfloat16)`).
+  (`axft.PrecisionConfig(moment_dtype=jnp.bfloat16)`). Learned activation quantizer leaves additionally preserve
+  `quant.activation` in disjoint `quant_act_scale_no_decay` / `quant_act_zero_point_no_decay` groups so you can apply a
+  dedicated learning-rate multiplier via `axft.GroupRule(tag="quant.activation", lr_multiplier=...)`.
 - `axft.GroupRule(tag="quant.latent", weight_decay_value=0.0)` disables latent weight decay, and
   `axft.GroupRule(tag="quant.scale", freeze_after_steps=...)` freezes quantizer scales after a cooldown horizon.
-- `axft.compile_optimizer(..., project_params_fn=...)` runs post-update parameter feasibility projection (for example
-  clamping positive scales), and `axft.make_finetune_update_step(..., pass_quantization_key=True)` feeds Auxinax's
-  dedicated `"quantization"` RNG stream to `loss_fn(..., quantization_key=...)` for
-  `mxq.call_resolved(..., key=quantization_key, checkpoint=True)`.
+- `axft.compile_optimizer(..., project_params_fn=lambda p: lignax.clip_latent(p, frozen=ax_plan.frozen))` runs
+  post-update feasibility projection across partitioned `(trainable, frozen)` trees (clipping `FakeQuantized` latent
+  weights and clamping standalone `LearnedQuantizer` activation scales/zero-points), and
+  `axft.make_finetune_update_step(..., pass_quantization_key=True)` feeds Auxinax's dedicated `"quantization"` RNG
+  stream to `loss_fn(..., quantization_key=...)` for `mxq.call_resolved(..., key=quantization_key, checkpoint=True)`.
 
 ```python docs-test:requires=auxinax,optax
+import math
+
 import auxinax.finetune as axft
 
+# Calibrate learned activation scales, then prepare stochastic 4-bit weights (A -> W composition):
+act_cal, _ = mxq.calibrate_activations(
+    model,
+    mxq.activation_plan(model, lignax.presets.a8_learned_per_tensor, asymmetry="auto"),
+    cal_forward,
+    cal_batches,
+    mode="learned",
+)
+joint_qat = lignax.prepare(
+    act_cal,
+    mxq.weight_plan(
+        act_cal,
+        dataclasses.replace(asymmetric_w4, rounding="stochastic"),
+        min_in_features=16,
+    ),
+)
 ax_plan = mxft.prepare_finetune(
-    stoch_qat,
+    joint_qat,
     trainable=mxft.TrainableSpec(mode="full"),
     labels=mxft.LLRDConfig(decay=0.8),
 )
-ax_optim = axft.muon_adam_from_plan(
+ax_optim = axft.compile_optimizer(
     ax_plan,
-    total_steps=4,
-    base_lr=1e-3,
-    weight_decay=0.01,
+    recipe=axft.full_ft_adamw(total_steps=4, base_lr=1e-3, weight_decay=0.01),
+    method=axft.MuonConfig(),
     precision=axft.PrecisionConfig(moment_dtype=jnp.bfloat16),
     group_rules=(
         axft.GroupRule(tag="quant.latent", weight_decay_value=0.0, name="latent_no_decay"),
         axft.GroupRule(tag="quant.scale", freeze_after_steps=2, name="scale_cooldown"),
+        axft.GroupRule(
+            tag="quant.activation",
+            lr_multiplier=1.0 / math.sqrt(images.shape[0]),
+            name="act_vmap_lr",
+        ),
     ),
+    project_params_fn=lambda p: lignax.clip_latent(p, frozen=ax_plan.frozen),
 )
 
 
@@ -482,7 +627,23 @@ fmnist_vit = mxvm.VisionTransformer(
     img_size=28, in_channels=1, dim=32, patch_size=7, num_heads=4, depths=[1], num_classes=10, key=jr.PRNGKey(20)
 )
 q_fmnist = lignax.convert(lignax.prepare(fmnist_vit, mxq.weight_plan(fmnist_vit, nf4, min_in_features=16)))
-fmnist_logits = jax.vmap(lambda x: mxq.call_resolved(q_fmnist, lambda m: m(x, inference=True)))(bx)
+
+# Stream mini-batches from load_fashion_mnist directly into O(1)-memory static activation calibration:
+fmnist_cal_batches = (
+    (fashion_mnist_batch(train_imgs, train_lbls, np.arange(start, start + 4))[0],)
+    for start in range(0, len(train_imgs), 4)
+)
+q_fmnist_w4a8, fmnist_cal_report = mxq.calibrate_activations(
+    q_fmnist,
+    mxq.activation_plan(q_fmnist, lignax.presets.a8_static_per_tensor, asymmetry="auto"),
+    lambda m, batch_imgs: jax.vmap(lambda x: m(x, inference=True))(batch_imgs),
+    fmnist_cal_batches,
+    mode="static",
+)
+assert fmnist_cal_report.batches_processed == 2
+fmnist_logits = mxq.call_resolved(
+    q_fmnist_w4a8, lambda m: jax.vmap(lambda x: m(x, inference=True))(bx)
+)
 assert fmnist_logits.shape == (4, 10)
 ```
 
@@ -597,9 +758,19 @@ text_enc = mxlm.TextTransformerEncoder(
     dim=32, mlp_ratio=2.0, depth=1, num_heads=4, vocab_size=256, key=jr.PRNGKey(22)
 )
 q_text = lignax.convert(lignax.prepare(text_enc, mxq.weight_plan(text_enc, nf4, min_in_features=16)))
-text_feats = jax.vmap(
-    lambda t, msk: mxq.call_resolved(q_text, lambda mod: mod(t, msk, inference=True))
-)(jnp.asarray(sms_tok), jnp.asarray(sms_pad_mask))
+q_text_w4a8, _ = mxq.calibrate_activations(
+    q_text,
+    mxq.activation_plan(q_text, lignax.presets.a8_static_per_tensor, asymmetry="auto"),
+    lambda m, tok, pad: jax.vmap(lambda t, msk: m(t, msk, inference=True))(tok, pad),
+    [(jnp.asarray(sms_tok[:2]), jnp.asarray(sms_pad_mask[:2])), (jnp.asarray(sms_tok[2:]), jnp.asarray(sms_pad_mask[2:]))],
+    mode="static",
+)
+text_feats = mxq.call_resolved(
+    q_text_w4a8,
+    lambda m: jax.vmap(lambda t, msk: m(t, msk, inference=True))(
+        jnp.asarray(sms_tok), jnp.asarray(sms_pad_mask)
+    ),
+)
 assert text_feats.shape == (4, 32)
 ```
 
@@ -693,13 +864,25 @@ Any iterator that yields NumPy arrays works with JAX/Equinox loops—for example
 from datasets import load_dataset
 
 stream = load_dataset("zalando-datasets/fashion_mnist", split="train", streaming=True).with_format("numpy")
-for batch in stream.batch(batch_size=64):
-    imgs = np.stack([np.asarray(im, dtype=np.float32) for im in batch["image"]])[:, None, :, :]
-    imgs = jnp.asarray(imgs * (1.0 / 127.5) - 1.0)
-    lbls = jnp.asarray(batch["label"], dtype=jnp.int32)
-    # Pass (imgs, lbls) to your eqx.filter_jit training step wrapping mxq.call_resolved(..., checkpoint=True)
-    assert imgs.shape[1:] == (1, 28, 28) and lbls.shape == (imgs.shape[0],)
-    break
+
+
+def stream_fmnist_calibration_batches(max_batches: int = 4, batch_size: int = 64):
+    for step, batch in enumerate(stream.batch(batch_size=batch_size)):
+        imgs = np.stack([np.asarray(im, dtype=np.float32) for im in batch["image"]])[:, None, :, :]
+        yield (jnp.asarray(imgs * (1.0 / 127.5) - 1.0),)
+        if step + 1 >= max_batches:
+            break
+
+
+# Stream batches straight into calibrate_activations without materializing the dataset in RAM:
+cal_stream_vit, stream_report = mxq.calibrate_activations(
+    q_fmnist,
+    mxq.activation_plan(q_fmnist, lignax.presets.a8_static_per_tensor, asymmetry="auto"),
+    eqx.filter_jit(lambda m, batch_imgs: jax.vmap(lambda x: m(x, inference=True))(batch_imgs)),
+    stream_fmnist_calibration_batches(max_batches=2, batch_size=8),
+    mode="static",
+)
+assert stream_report.batches_processed == 2
 ```
 
 ## Custom PEFT Wrapper Markers

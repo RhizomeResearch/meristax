@@ -6,6 +6,7 @@ import pytest
 from meristax.conversion.utils import convert_params_from_torch
 from meristax.language.tokenizers import _require_tokenizers
 from meristax.multimodal.preprocessing import preprocess_image
+from meristax.onnx import export_onnx, verify_onnx
 from meristax.utils import PCAVisualizer, plot_image_and_feature_map
 from meristax.vision.io import load_image
 from meristax.vision.naflex import preprocess_naflex
@@ -97,3 +98,43 @@ def test_vision_preprocess_naflex_missing_pillow_names_extras_extra(monkeypatch)
         preprocess_naflex(object())
 
     _assert_recovery_message(exc_info, cause, "extras")
+
+
+@pytest.mark.parametrize("missing_package", ("jax2onnx", "onnx", "onnx_ir"))
+def test_export_onnx_missing_dependency_names_onnx_extra(monkeypatch, missing_package):
+    substitutes = {
+        pkg: SimpleNamespace()
+        for pkg in ("jax2onnx", "onnx", "onnx_ir")
+        if pkg != missing_package
+    }
+    cause = _make_import_fail(monkeypatch, missing_package, substitutes=substitutes)
+
+    with pytest.raises(ImportError) as exc_info:
+        export_onnx(object(), lambda m, x: x, inputs=[(1,)])  # type: ignore[arg-type]
+
+    _assert_recovery_message(exc_info, cause, "onnx")
+    assert missing_package in str(exc_info.value)
+
+
+def test_verify_onnx_missing_onnx_names_onnx_extra(monkeypatch):
+    cause = _make_import_fail(monkeypatch, "onnx")
+
+    with pytest.raises(ImportError) as exc_info:
+        verify_onnx(object(), object(), lambda m, x: x, [(object(),)])  # type: ignore[arg-type]
+
+    _assert_recovery_message(exc_info, cause, "onnx")
+
+
+def test_verify_onnx_missing_onnxruntime_names_runtime_packages(monkeypatch):
+    cause = _make_import_fail(
+        monkeypatch, "onnxruntime", substitutes={"onnx": SimpleNamespace()}
+    )
+
+    with pytest.raises(ImportError) as exc_info:
+        verify_onnx(object(), object(), lambda m, x: x, [(object(),)])  # type: ignore[arg-type]
+
+    assert exc_info.value.__cause__ is cause
+    message = str(exc_info.value)
+    assert "onnxruntime" in message
+    assert "onnxruntime-gpu" in message
+    assert "meristax[onnx]" not in message

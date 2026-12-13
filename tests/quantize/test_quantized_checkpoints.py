@@ -830,7 +830,7 @@ def test_quantized_checkpoint_rejects_malformed_manifest_and_stray_headers(
     _rebind_checkpoint_files(
         unk_dir,
         config_mutator=lambda c: (
-            c | {"quantization": c["quantization"] | {"activations": {}}}
+            c | {"quantization": c["quantization"] | {"compute": {}}}
         ),
     )
     with pytest.raises(ValueError, match="unknown fields"):
@@ -1021,3 +1021,413 @@ def test_quantized_checkpoint_rejects_corrupted_codes_and_padding_bits(
     _rebind_checkpoint_files(bad_pad_dir, tensor_mutator=_corrupt_pad)
     with pytest.raises(ValueError, match="padding bits"):
         load_weights(odd_lin, path=bad_pad_dir)
+
+
+def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_mismatch(
+    tmp_path: Path,
+) -> None:
+    from meristax.vision.models import VisionTransformer
+
+    vit_cfg = {
+        "img_size": 32,
+        "in_channels": 3,
+        "dim": 32,
+        "patch_size": 8,
+        "num_heads": [4],
+        "depths": [1],
+        "num_classes": 4,
+    }
+    vit = VisionTransformer(**vit_cfg, key=jr.PRNGKey(30))
+    img = jr.normal(jr.PRNGKey(31), (3, 32, 32))
+
+    # 1. Activation-only zero-tensor DynamicQuantizer checkpoint (no "weights" section)
+    dyn_plan = mxq.activation_plan(
+        vit, lignax.presets.a8_dynamic_per_token, asymmetry="auto"
+    )
+    vit_dyn = mxq.prepare_activations(vit, dyn_plan)
+    dyn_dir = save_model(tmp_path / "act_dyn", vit_dyn, vit_cfg)
+    dyn_info = inspect_checkpoint(dyn_dir)
+    assert dyn_info.quantization is not None
+    assert "weights" not in dyn_info.quantization
+    assert "activations" in dyn_info.quantization
+    assert all(
+        "scale_shape" not in entry
+        for entry in dyn_info.quantization["activations"]["entries"].values()
+    )
+
+    # Stray tensor under zero-tensor DynamicQuantizer path rejected
+    first_dyn_path = next(iter(dyn_info.quantization["activations"]["entries"]))
+    stray_dir = save_model(tmp_path / "act_dyn_stray", vit_dyn, vit_cfg)
+    _rebind_checkpoint_files(
+        stray_dir,
+        tensor_mutator=lambda t: (
+            t | {f"{first_dyn_path}.scale": np.array(1.0, np.float32)}
+        ),
+    )
+    with pytest.raises(ValueError, match="stray tensor"):
+        inspect_checkpoint(stray_dir)
+
+    loaded_dyn = from_pretrained(dyn_dir)
+    assert jnp.allclose(
+        loaded_dyn(img, inference=True), vit_dyn(img, inference=True), atol=1e-6
+    )
+
+    # 2. Activation-only calibrated StaticQuantizer checkpoint (including head) + dtype=bfloat16 protection
+    stat_plan = mxq.activation_plan(
+        vit, lignax.presets.a8_static_per_tensor, include_head=True, asymmetry="auto"
+    )
+    vit_stat, _ = mxq.calibrate_activations(
+        vit, stat_plan, lambda m, x: m(x, inference=True), [(img,)], mode="static"
+    )
+    stat_dir = save_model(tmp_path / "act_stat", vit_stat, vit_cfg)
+    loaded_stat_f32 = from_pretrained(stat_dir)
+    assert jnp.allclose(
+        loaded_stat_f32(img, inference=True), vit_stat(img, inference=True), atol=1e-6
+    )
+
+    loaded_stat_bf16 = from_pretrained(stat_dir, dtype=jnp.bfloat16)
+    # Float weights cast to bf16 while StaticQuantizer.scale stays float32!
+    assert (
+        loaded_stat_bf16.blocks[0].blocks[0].attn.qkv.layer.weight.dtype == jnp.bfloat16
+    )
+    assert (
+        loaded_stat_bf16.blocks[0].blocks[0].attn.qkv.quantizer.scale.dtype
+        == jnp.float32
+    )
+
+    # 3. Joint W+A checkpoint + ignore_mismatched_head=True on both from_pretrained and load_weights
+    nf4 = lignax.presets.make_nf4(block_size=16)
+    w_plan = mxq.weight_plan(vit, nf4, min_in_features=16, include_head=True)
+    vit_w = lignax.convert(lignax.prepare(vit, w_plan))
+    wa_plan = mxq.activation_plan(
+        vit_w, lignax.presets.a8_static_per_tensor, include_head=True, asymmetry="auto"
+    )
+    vit_wa, _ = mxq.calibrate_activations(
+        vit_w, wa_plan, lambda m, x: m(x, inference=True), [(img,)], mode="static"
+    )
+    wa_dir = save_model(tmp_path / "joint_wa", vit_wa, vit_cfg)
+    wa_info = inspect_checkpoint(wa_dir)
+    assert wa_info.quantization is not None
+    assert {"weights", "activations", "schema_version", "fingerprint"} == set(
+        wa_info.quantization
+    )
+
+    loaded_wa = from_pretrained(wa_dir)
+    assert jnp.allclose(
+        mxq.call_resolved(loaded_wa, lambda m: m(img, inference=True)),
+        mxq.call_resolved(vit_wa, lambda m: m(img, inference=True)),
+        atol=1e-6,
+    )
+
+    # Resized head (num_classes=10): from_pretrained skips wrapping mismatched head
+    resized_fp = from_pretrained(wa_dir, num_classes=10, ignore_mismatched_head=True)
+    assert isinstance(resized_fp.head, eqx.nn.Linear)
+    assert resized_fp.head.out_features == 10
+    assert jnp.all(
+        jnp.isfinite(mxq.call_resolved(resized_fp, lambda m: m(img, inference=True)))
+    )
+
+    # Resized head on pre-wrapped load_weights template: unwraps ActQuantized -> node.layer
+    vit_10 = VisionTransformer(**(vit_cfg | {"num_classes": 10}), key=jr.PRNGKey(32))
+    vit_10_pre = mxq.prepare_activations(
+        vit_10,
+        mxq.activation_plan(
+            vit_10,
+            lignax.presets.a8_dynamic_per_token,
+            include_head=True,
+            asymmetry="auto",
+        ),
+    )
+    # Matching backbone with static quantizers + mismatched pre-wrapped head
+    vit_10_stat, _ = mxq.calibrate_activations(
+        vit_10,
+        mxq.activation_plan(
+            vit_10,
+            lignax.presets.a8_static_per_tensor,
+            include_head=True,
+            asymmetry="auto",
+        ),
+        lambda m, x: m(x, inference=True),
+        [(img,)],
+        mode="static",
+    )
+    loaded_lw_10 = load_weights(vit_10_stat, path=wa_dir, ignore_mismatched_head=True)
+    assert isinstance(loaded_lw_10.head, eqx.nn.Linear)
+    assert jnp.array_equal(loaded_lw_10.head.weight, vit_10_stat.head.layer.weight)
+
+    # Pre-wrapped template mismatch (dynamic vs static) fails closed on load_weights
+    with pytest.raises(ValueError, match="Pre-wrapped ActQuantized"):
+        load_weights(vit_10_pre, path=wa_dir, ignore_mismatched_head=True)
+
+    # 4. Reject unconverted LearnedQuantizer and float-weight PEFT on activation-quantized save_model
+    vit_learned, _ = mxq.calibrate_activations(
+        vit, stat_plan, lambda m, x: m(x, inference=True), [(img,)], mode="learned"
+    )
+    with pytest.raises(ValueError, match="LearnedQuantizer"):
+        save_model(tmp_path / "fail_learned", vit_learned, vit_cfg)
+
+    vit_act_lora = apply_lora(
+        vit_stat,
+        LoRAConfig(rank=2, target=mxft.TargetSpec(tags_any=("attention.qkv",))),
+        key=jr.PRNGKey(33),
+    )
+    with pytest.raises(ValueError, match="PEFT"):
+        save_model(tmp_path / "fail_act_peft", vit_act_lora, vit_cfg)
+
+    # 5. Sub-byte asymmetric StaticQuantizer.zero_point widens on wire and bounds-checks on load
+    a4_asym = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=4, signed=False),
+            scales=(lignax.ScaleLevel(lignax.Tensor(), "float32", False),),
+        ),
+        range=lignax.fixed,
+    )
+    lin = eqx.nn.Linear(16, 8, key=jr.PRNGKey(34))
+    cal_a4, _ = mxq.calibrate_activations(
+        lin,
+        mxq.activation_plan(lin, a4_asym, asymmetry="from_spec"),
+        lambda m, x: m(x),
+        [jr.uniform(jr.PRNGKey(35), (16,))],
+        mode="static",
+    )
+    a4_dir = save_model(tmp_path / "a4_stat", cal_a4, {})
+    loaded_a4 = load_weights(lin, path=a4_dir)
+    assert loaded_a4.quantizer.zero_point.dtype == jnp.uint4
+    assert jnp.array_equal(loaded_a4.quantizer.zero_point, cal_a4.quantizer.zero_point)
+
+    bad_a4_dir = save_model(tmp_path / "a4_bad_zp", cal_a4, {})
+    _rebind_checkpoint_files(
+        bad_a4_dir,
+        tensor_mutator=lambda t: (
+            t | {"quantizer.zero_point": np.array(99, dtype=np.uint8)}
+        ),
+    )
+    with pytest.raises(ValueError, match="outside"):
+        load_weights(lin, path=bad_a4_dir)
+
+    # 6. Bias-free ActQuantized head -> Identity stays unwrapped under ignore_mismatched_head=True
+    class _NoBiasHeadNet(eqx.Module):
+        fc: eqx.nn.Linear
+        head: eqx.Module
+
+        def __init__(self, head: eqx.Module, *, key: jax.Array):
+            self.fc = eqx.nn.Linear(16, 16, key=key)
+            self.head = head
+
+        def __call__(self, x: jax.Array, *, inference: bool = True) -> jax.Array:
+            return self.head(jax.nn.relu(self.fc(x)))
+
+    nb_net = _NoBiasHeadNet(
+        eqx.nn.Linear(16, 5, use_bias=False, key=jr.PRNGKey(40)), key=jr.PRNGKey(41)
+    )
+    nb_cal, _ = mxq.calibrate_activations(
+        nb_net,
+        mxq.activation_plan(
+            nb_net, lignax.presets.a8_static_per_tensor, include_head=True
+        ),
+        lambda m, x: jax.vmap(m)(x),
+        [(jr.normal(jr.PRNGKey(42), (4, 16)),)],
+    )
+    nb_dir = save_model(tmp_path / "nb_head", nb_cal, {})
+    loaded_id = load_weights(
+        _NoBiasHeadNet(eqx.nn.Identity(), key=jr.PRNGKey(43)),
+        path=nb_dir,
+        ignore_mismatched_head=True,
+    )
+    assert isinstance(loaded_id.head, eqx.nn.Identity)
+
+    # 7. strict=False skips extra activation manifest entries in checkpoint and keeps extra
+    # pre-wrapped template modules absent from checkpoint
+    class _BiggerActNet(eqx.Module):
+        fc: eqx.nn.Linear
+        extra: eqx.nn.Linear
+
+        def __init__(self, *, key: jax.Array):
+            k1, k2 = jr.split(key)
+            self.fc = eqx.nn.Linear(16, 16, key=k1)
+            self.extra = eqx.nn.Linear(16, 16, key=k2)
+
+        def __call__(self, x: jax.Array, *, inference: bool = True) -> jax.Array:
+            return self.extra(jax.nn.relu(self.fc(x)))
+
+    class _SmallerActNet(eqx.Module):
+        fc: eqx.nn.Linear
+
+        def __init__(self, *, key: jax.Array):
+            self.fc = eqx.nn.Linear(16, 16, key=key)
+
+        def __call__(self, x: jax.Array, *, inference: bool = True) -> jax.Array:
+            return self.fc(x)
+
+    big_net = _BiggerActNet(key=jr.PRNGKey(44))
+    big_cal, _ = mxq.calibrate_activations(
+        big_net,
+        mxq.activation_plan(
+            big_net, lignax.presets.a8_static_per_tensor, include_head=True
+        ),
+        lambda m, x: jax.vmap(m)(x),
+        [(jr.normal(jr.PRNGKey(45), (4, 16)),)],
+    )
+    big_dir = save_model(tmp_path / "big_act", big_cal, {})
+    loaded_small = load_weights(
+        _SmallerActNet(key=jr.PRNGKey(46)), path=big_dir, strict=False
+    )
+    assert hasattr(loaded_small.fc, "_is_act_quant_wrapper")
+
+    small_net = _SmallerActNet(key=jr.PRNGKey(47))
+    small_cal, _ = mxq.calibrate_activations(
+        small_net,
+        mxq.activation_plan(
+            small_net, lignax.presets.a8_static_per_tensor, include_head=True
+        ),
+        lambda m, x: jax.vmap(m)(x),
+        [(jr.normal(jr.PRNGKey(48), (4, 16)),)],
+    )
+    small_dir = save_model(tmp_path / "small_act", small_cal, {})
+    loaded_big = load_weights(big_cal, path=small_dir, strict=False)
+    assert hasattr(loaded_big.extra, "_is_act_quant_wrapper")
+
+    # 8. Composite non-"head"-named readout with real parameter_tags(path, leaf) inspecting ndim == 2
+    from meristax.finetune.heads import MLPHead
+
+    tagger_calls: list[tuple[str | int, ...]] = []
+
+    class _CompositeTaggedHeadNet(eqx.Module):
+        fc: eqx.nn.Linear
+        out_block: eqx.Module
+
+        def __init__(self, out_dim: int, *, key: jax.Array):
+            k1, k2 = jr.split(key)
+            self.fc = eqx.nn.Linear(16, 16, key=k1)
+            self.out_block = MLPHead(16, out_dim, hidden_dim=16, key=k2)
+
+        def __call__(self, x: jax.Array, *, inference: bool = True) -> jax.Array:
+            return self.out_block(jax.nn.relu(self.fc(x)), inference=inference)
+
+        def parameter_tags(self, path, leaf):
+            tagger_calls.append(path)
+            if (
+                path == ("out_block", "layers", 1, "weight")
+                and leaf is not None
+                and getattr(leaf, "ndim", None) == 2
+            ):
+                return frozenset({"head"})
+            return frozenset()
+
+    cm5 = _CompositeTaggedHeadNet(5, key=jr.PRNGKey(49))
+    cm5_cal, _ = mxq.calibrate_activations(
+        cm5,
+        mxq.activation_plan(
+            cm5, lignax.presets.a8_static_per_tensor, include_head=True
+        ),
+        lambda m, x: jax.vmap(m)(x),
+        [(jr.normal(jr.PRNGKey(50), (4, 16)),)],
+    )
+    cm5_dir = save_model(tmp_path / "comp_head", cm5_cal, {})
+    tagger_calls.clear()
+    cm10_loaded = load_weights(
+        _CompositeTaggedHeadNet(10, key=jr.PRNGKey(51)),
+        path=cm5_dir,
+        ignore_mismatched_head=True,
+    )
+    assert ("out_block", "layers", 1, "weight") in tagger_calls
+    assert isinstance(cm10_loaded.out_block.layers[1], eqx.nn.Linear)
+    assert cm10_loaded.out_block.layers[1].weight.shape == (10, 16)
+    assert hasattr(cm10_loaded.fc, "_is_act_quant_wrapper")
+
+    # 8b. Same-shape pre-wrapped head with a different activation quantizer keeps template's
+    # quantizer under ignore_mismatched_head=True (both Dynamic vs Static and Static vs Static
+    # with matching scale shape but different QSpec), and fails closed without the flag.
+    from meristax.core.layers._quantize import ActQuantized
+
+    cm5_dyn_head = eqx.tree_at(
+        lambda m: m.out_block.layers[1],
+        cm5_cal,
+        ActQuantized(
+            cm5.out_block.layers[1],
+            lignax.DynamicQuantizer(spec=lignax.presets.a8_dynamic_per_token),
+        ),
+    )
+    cm5_dyn_loaded = load_weights(
+        cm5_dyn_head, path=cm5_dir, ignore_mismatched_head=True
+    )
+    assert isinstance(
+        cm5_dyn_loaded.out_block.layers[1].quantizer, lignax.DynamicQuantizer
+    )
+    with pytest.raises(ValueError, match="Pre-wrapped ActQuantized"):
+        load_weights(cm5_dyn_head, path=cm5_dir, ignore_mismatched_head=False)
+
+    narrow_spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=8, signed=True, narrow=True),
+            scales=(lignax.ScaleLevel(lignax.Tensor(), "float32", True),),
+        ),
+        range=lignax.fixed,
+    )
+    sentinel_scale = jnp.asarray(0.12345, dtype=jnp.float32)
+    cm5_narrow_head = eqx.tree_at(
+        lambda m: m.out_block.layers[1],
+        cm5_cal,
+        ActQuantized(
+            cm5.out_block.layers[1],
+            lignax.StaticQuantizer(
+                scale=sentinel_scale,
+                zero_point=None,
+                global_scale=None,
+                spec=narrow_spec,
+            ),
+        ),
+    )
+    cm5_narrow_loaded = load_weights(
+        cm5_narrow_head, path=cm5_dir, ignore_mismatched_head=True
+    )
+    assert cm5_narrow_loaded.out_block.layers[1].quantizer.spec == narrow_spec
+    assert jnp.array_equal(
+        cm5_narrow_loaded.out_block.layers[1].quantizer.scale, sentinel_scale
+    )
+
+    # 8c. Float checkpoint into template with pre-wrapped resized head and weight-only custom tagger
+    cm5_float_dir = save_model(tmp_path / "comp_head_float", cm5, {})
+    cm10_pre = mxq.prepare_activations(
+        _CompositeTaggedHeadNet(10, key=jr.PRNGKey(54)),
+        mxq.activation_plan(
+            _CompositeTaggedHeadNet(10, key=jr.PRNGKey(54)),
+            lignax.presets.a8_dynamic_per_token,
+            include_head=True,
+        ),
+    )
+    # Unwrap backbone so only head has an extra ActQuantized wrapper relative to float checkpoint
+    cm10_head_only_pre = eqx.tree_at(
+        lambda m: (m.fc, m.out_block.layers[0]),
+        cm10_pre,
+        (cm10_pre.fc.layer, cm10_pre.out_block.layers[0].layer),
+    )
+    cm10_from_float = load_weights(
+        cm10_head_only_pre, path=cm5_float_dir, ignore_mismatched_head=True
+    )
+    assert isinstance(cm10_from_float.out_block.layers[1], eqx.nn.Linear)
+    assert cm10_from_float.out_block.layers[1].weight.shape == (10, 16)
+
+    # 9. Per-channel static Channel((-2, -1)) activation checkpoint round-trip on Conv2d
+    conv2d = eqx.nn.Conv2d(8, 8, kernel_size=3, padding=1, key=jr.PRNGKey(52))
+    conv_ch_spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=8, signed=True),
+            scales=(lignax.ScaleLevel(lignax.Channel((-2, -1)), "float32", True),),
+        ),
+        range=lignax.fixed,
+    )
+    cx = jr.normal(jr.PRNGKey(53), (4, 8, 6, 6))
+    conv_cal, _ = mxq.calibrate_activations(
+        conv2d,
+        mxq.activation_plan(
+            conv2d, conv_ch_spec, allow_conv=True, asymmetry="from_spec"
+        ),
+        lambda m, b: jax.vmap(m)(b),
+        [(cx,)],
+    )
+    assert conv_cal.quantizer.scale.shape == (8, 1, 1)
+    conv_dir = save_model(tmp_path / "conv_per_ch_act", conv_cal, {})
+    conv_loaded = load_weights(conv2d, path=conv_dir)
+    assert conv_loaded.quantizer.scale.shape == (8, 1, 1)
+    assert jnp.allclose(jax.vmap(conv_cal)(cx), jax.vmap(conv_loaded)(cx), atol=0.0)

@@ -711,25 +711,35 @@ print(float(loss[0]))
 
 ## Quantized fine-tuning (QAT and QLoRA)
 
-Plans built on `lignax.FakeQuantized` (QAT) or `lignax.QArray` + PEFT (QLoRA / QDoRA) compile directly with Auxinax 3.0.
-Learned quantization scales and zero-points are labeled `quant_scale_no_decay` and `quant_zero_point_no_decay`
-(`weight_decay=False`) and automatically route to zero-decay FP32 AdamW even inside structured matrix optimizers
-(`muon_adam_from_plan`) or low-precision moment policies (`PrecisionConfig(moment_dtype=jnp.bfloat16)`).
+Plans built on `lignax.FakeQuantized` (weight QAT), calibrated `lignax.LearnedQuantizer` (activation QAT), or
+`lignax.QArray` + PEFT (QLoRA / QDoRA) compile directly with Auxinax 3.0. Learned weight scales and zero-points are
+labeled `quant_scale_no_decay` and `quant_zero_point_no_decay`, while learned activation scales and zero-points land in
+disjoint `quant_act_scale_no_decay` and `quant_act_zero_point_no_decay` groups (`weight_decay=False`) that preserve the
+`"quant.activation"` tag alongside `"quant.scale"` / `"quant.zero_point"`. All four groups automatically route to
+zero-decay FP32 AdamW even inside structured matrix optimizers (`muon_adam_from_plan`) or low-precision moment policies
+(`PrecisionConfig(moment_dtype=jnp.bfloat16)`).
 
-- **Zero-decay latents and scale cooldowns:** pass `axft.GroupRule(tag="quant.latent", weight_decay_value=0.0)` to
-  disable weight decay on quantized master weights, and `axft.GroupRule(tag="quant.scale", freeze_after_steps=...)` (or
-  `freeze_after_fraction=...`) to freeze quantizer scales after a cooldown horizon.
-- **Scale tuning.** `mxft.quant_scales_trainable_spec()` isolates learned scales and zero points. Fake quantization
-  recomputes integer codes. For [fixed-code tuning](../quantization.md#fixed-code-scale-tuning), first call
-  `mxq.prepare_fixed_codes` on a converted integer model.
-- **Feasibility projection and stochastic QAT:** pass `project_params_fn=` to `axft.compile_optimizer` to clamp or
-  project parameters after each applied update, and pass `pass_quantization_key=True` to
-  `axft.make_finetune_update_step` (or `make_finetune_sam_step`) to forward Auxinax's dedicated `"quantization"` RNG
-  stream to `loss_fn(..., quantization_key=...)` for `mxq.call_resolved(..., key=quantization_key, checkpoint=True)`.
+- **Zero-decay latents, scale cooldowns, and activation LR scaling:** pass
+  `axft.GroupRule(tag="quant.latent", weight_decay_value=0.0)` to disable weight decay on quantized master weights,
+  `axft.GroupRule(tag="quant.scale", freeze_after_steps=...)` (or `freeze_after_fraction=...`) to freeze quantizer
+  scales after a cooldown horizon, and
+  `axft.GroupRule(tag="quant.activation", lr_multiplier=1.0 / math.sqrt(batch_size))` to adjust activation LSQ step-size
+  learning rates independently under per-example `jax.vmap`.
+- **Scale tuning.** `mxft.quant_scales_trainable_spec()` isolates learned weight and activation scales and zero points.
+  Fake quantization recomputes integer codes. For [fixed-code tuning](../quantization.md#fixed-code-scale-tuning), first
+  call `mxq.prepare_fixed_codes` on a converted integer model.
+- **Feasibility projection and stochastic QAT:** pass
+  `project_params_fn=lambda p: lignax.clip_latent(p, frozen=qat_plan.frozen)` to `axft.compile_optimizer` to clip latent
+  QAT weights and clamp standalone `LearnedQuantizer` parameters across partitioned `(trainable, frozen)` trees after
+  each applied update, and pass `pass_quantization_key=True` to `axft.make_finetune_update_step` (or
+  `make_finetune_sam_step`) to forward Auxinax's dedicated `"quantization"` RNG stream to
+  `loss_fn(..., quantization_key=...)` for `mxq.call_resolved(..., key=quantization_key, checkpoint=True)`.
 - **QLoRA / QDoRA with LoRA+:** pass `lora_b_lr_ratio=16.0` on a `QArray` + LoRA plan and wrap the forward pass in
   `mxq.call_resolved(..., checkpoint=True)`.
 
 ```python docs-test:requires=auxinax,optax
+import math
+
 import lignax
 import meristax.quantize as mxq
 
@@ -747,28 +757,22 @@ asymmetric_w4_stoch = lignax.QSpec(
     range=lignax.Learned(init="minmax", grad_scale="lsq"),
     rounding="stochastic",
 )
-qat_model = lignax.prepare(model, mxq.weight_plan(model, asymmetric_w4_stoch, min_in_features=16))
+# Warm-start learned activation scales, then prepare stochastic 4-bit weights for joint W4A8 QAT:
+act_cal, _ = mxq.calibrate_activations(
+    model,
+    mxq.activation_plan(model, lignax.presets.a8_learned_per_tensor, asymmetry="auto"),
+    lambda m, batch_x: jax.vmap(lambda x: m(x, inference=True))(batch_x),
+    [(images[:8],), (images[8:],)],
+    mode="learned",
+)
+qat_model = lignax.prepare(act_cal, mxq.weight_plan(act_cal, asymmetric_w4_stoch, min_in_features=16))
 qat_plan = mxft.prepare_finetune(
     qat_model, trainable=mxft.TrainableSpec(mode="full"), labels=mxft.LLRDConfig(decay=0.8)
 )
 
-# Muon+AdamW with BF16 moments keeps quant_scale / quant_zero_point on zero-decay FP32 AdamW,
-# disables decay on quantized latents, freezes scales after step 2, and keeps
-# learned scales >= 1e-6 and normalized zero-points inside [0, 1]:
-def project_qat_params(params):
-    return jax.tree.map(
-        lambda x, lbl: (
-            jnp.maximum(x, 1e-6)
-            if lbl.startswith("quant_scale")
-            else jnp.clip(x, 0.0, 1.0)
-            if lbl.startswith("quant_zero_point")
-            else x
-        ),
-        params,
-        qat_plan.labels,
-    )
-
-
+# Muon+AdamW with BF16 moments keeps quant_scale / quant_zero_point / quant_act_* on zero-decay FP32 AdamW,
+# disables decay on quantized latents, scales activation-quantizer LR for vmap, freezes scales after step 2,
+# and clips latent weights and learned quantizer parameters via lignax.clip_latent(..., frozen=...):
 qat_optim = axft.compile_optimizer(
     qat_plan,
     recipe=axft.full_ft_adamw(total_steps=6, base_lr=1e-3, weight_decay=0.05),
@@ -777,8 +781,13 @@ qat_optim = axft.compile_optimizer(
     group_rules=(
         axft.GroupRule(tag="quant.latent", weight_decay_value=0.0, name="latent_no_decay"),
         axft.GroupRule(tag="quant.scale", freeze_after_steps=2, name="scale_cooldown"),
+        axft.GroupRule(
+            tag="quant.activation",
+            lr_multiplier=1.0 / math.sqrt(images.shape[0]),
+            name="act_vmap_lr",
+        ),
     ),
-    project_params_fn=project_qat_params,
+    project_params_fn=lambda p: lignax.clip_latent(p, frozen=qat_plan.frozen),
 )
 
 

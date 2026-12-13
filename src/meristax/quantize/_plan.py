@@ -17,7 +17,7 @@ import lignax.paths
 
 from meristax.core._quantize import (
     evaluate_tagger,
-    has_quantized_nodes,
+    has_quantized_weights,
     is_peft_wrapper,
 )
 from meristax.core.layers.ffn import WeightNormLinear
@@ -127,6 +127,24 @@ def _is_float_weight_leaf(leaf: Any) -> bool:
     return bool(jnp.issubdtype(leaf.dtype, jnp.floating))
 
 
+def _resolve_target_owners(
+    model: eqx.Module,
+    target: TargetSpec,
+    resolved_tagger: Tagger | None,
+) -> frozenset[tuple[str | int, ...]]:
+    from meristax.finetune.peft._common import resolve_module_targets
+
+    resolved_targets = resolve_module_targets(
+        model,
+        target,
+        tagger=resolved_tagger,
+        rewrites=("weight",),
+        owners=("weight",),
+        allow_empty=True,
+    )
+    return frozenset(resolved_targets.paths)
+
+
 def weight_plan(
     model: eqx.Module,
     spec: lignax.QSpec,
@@ -154,7 +172,7 @@ def weight_plan(
         raise ValueError(
             f"min_in_features must be an int >= 1, got {min_in_features!r}."
         )
-    if has_quantized_nodes(model):
+    if has_quantized_weights(model):
         raise ValueError(
             "weight_plan expects an unquantized float model, but the model already "
             "holds QArray or FakeQuantized leaves. For multi-rule mixed precision, "
@@ -164,19 +182,11 @@ def weight_plan(
 
     resolved_tagger = resolve_tagger(model, tagger)
     effective_tagger = resolved_tagger or canonical_tags_for_path
-    target_owners: frozenset[tuple[str | int, ...]] | None = None
-    if target is not None:
-        from meristax.finetune.peft._common import resolve_module_targets
-
-        resolved_targets = resolve_module_targets(
-            model,
-            target,
-            tagger=resolved_tagger,
-            rewrites=("weight",),
-            owners=("weight",),
-            allow_empty=True,
-        )
-        target_owners = frozenset(resolved_targets.paths)
+    target_owners: frozenset[tuple[str | int, ...]] | None = (
+        _resolve_target_owners(model, target, resolved_tagger)
+        if target is not None
+        else None
+    )
 
     reasons: Counter[str] = Counter()
     grouped: list[tuple[lignax.QSpec, list[str]]] = []

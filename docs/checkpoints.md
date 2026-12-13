@@ -279,16 +279,25 @@ source you trust, or a pinned `revision=`, when it comes from elsewhere.
 
 ## Quantized Checkpoints
 
-Models holding unpacked `lignax.QArray` leaves save through the same `save_model` / `load_weights` / `from_pretrained`
-API under `format_version = 1`. `config.json` gains a `"quantization"` object recording the compiled `PlanManifest` and
-its fingerprint (omitted on float checkpoints, which stay byte-identical), while sub-byte (`bits <= 4`) `QArray.values`
-pack into `uint8` lanes and sub-byte `zero_point` tensors widen to `int8`/`uint8` one leaf at a time on the host.
+Models holding unpacked `lignax.QArray` weights and/or standalone activation quantizers (`StaticQuantizer` and zero-leaf
+`DynamicQuantizer` inside `ActQuantized` or `AttentionActQuant`) save through the same `save_model` / `load_weights` /
+`from_pretrained` API under `format_version = 1`. `config.json` gains a `"quantization"` object with symmetric optional
+`"weights"` (`PlanManifest`) and `"activations"` sections plus a fingerprint (omitted on float checkpoints, which stay
+byte-identical; weight-only checkpoints keep byte-identical fingerprints). Sub-byte (`bits <= 4`) `QArray.values` pack
+into `uint8` lanes and sub-byte `zero_point` tensors (on both `QArray` and `StaticQuantizer`) widen to `int8`/`uint8`
+one leaf at a time on the host.
 
-- `inspect_checkpoint`, `load_weights`, and `from_pretrained` validate packed wire headers, trailing padding bits, code
-  bounds, and unpacked `CheckpointLimits` before reading tensor payloads.
-- Passing `dtype=` updates `QArray.compute_dtype` without casting quantized payloads or scales.
-- `save_model` refuses `FakeQuantized` wrappers (call `lignax.convert(model)` first), pre-packed `QArray(packed=True)`,
-  and quantized models holding PEFT wrappers (save adapter deltas with `meristax.finetune.save_delta`).
+- `inspect_checkpoint`, `load_weights`, and `from_pretrained` validate both manifests, packed wire headers, trailing
+  padding bits, code bounds, and unpacked `CheckpointLimits` before reading tensor payloads, and reconstruct
+  `ActQuantized` and `AttentionActQuant` containers automatically on load.
+- Passing `dtype=` updates `QArray.compute_dtype` and casts unquantized float leaves while keeping quantized weight
+  payloads/scales and `StaticQuantizer` scales/zero-points in their exact stored dtypes (`float32` / integer).
+- Passing `ignore_mismatched_head=True` unwraps or skips mismatched quantized head projections and keeps a fresh float
+  head while loading the quantized backbone.
+- `save_model` refuses `FakeQuantized` wrappers and unconverted `LearnedQuantizer` nodes (call `lignax.convert(model)`
+  first), `_FixedCodes` training weights (call `meristax.quantize.freeze_codes(model)` first), pre-packed
+  `QArray(packed=True)`, and any quantized model still holding PEFT wrappers (merge/strip or save adapter deltas with
+  `meristax.finetune.save_delta`).
 
 See the [quantization guide](quantization.md#packed-safetensors-checkpoints) for complete examples.
 

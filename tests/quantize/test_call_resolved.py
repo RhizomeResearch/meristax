@@ -874,3 +874,124 @@ def test_call_resolved_xla_temp_memory_depth_invariance_and_flops(method: str):
         )
         assert nested_mem == mem16_ckpt
         assert nested_mem < 0.35 * mem16_nockpt
+
+
+def test_call_resolved_activation_only_passthrough_and_qlora_act_quant_conservation():
+    # 1. Activation-only model (float weights + ActQuantized) passes straight through call_resolved
+    lin = eqx.nn.Linear(32, 32, key=jr.PRNGKey(90))
+    act_lin = mxq.prepare_activations(
+        lin, mxq.activation_plan(lin, lignax.presets.a8_dynamic_per_token)
+    )
+    seen = []
+
+    def probe(m):
+        seen.append(m)
+        return m(jnp.ones((32,), dtype=jnp.float32))
+
+    mxq.call_resolved(act_lin, probe, checkpoint=True)
+    assert seen[0] is act_lin
+
+    # 2. QLoRA + ActQuantized: ActQuantized -> LoRALinear -> _ResolvedLayer -> Linear
+    # and QDoRA + ActQuantized: ActQuantized -> _ResolvedLayer -> DoRALinear -> Linear
+    # preserve exact wrapper lattices and memory depth-invariance without LoRA recomputation.
+    from meristax.core._quantize import is_act_quant_wrapper, is_resolution_wrapper
+    from meristax.core.layers._apply import _apply_linear
+    from meristax.finetune.peft.dora import DoRAConfig, DoRALinear, apply_dora
+    from meristax.finetune.peft.lora import LoRALinear
+
+    class _BatchedStack(eqx.Module):
+        blocks: tuple[eqx.nn.Linear, ...]
+
+        def __init__(self, depth: int, width: int, *, key: jax.Array):
+            ks = jr.split(key, depth)
+            layers = []
+            for subk in ks:
+                layer = eqx.nn.Linear(width, width, use_bias=False, key=subk)
+                layer = eqx.tree_at(
+                    lambda m: m.weight, layer, layer.weight.astype(jnp.bfloat16)
+                )
+                layers.append(layer)
+            self.blocks = tuple(layers)
+
+        def __call__(
+            self, x: jax.Array, *, key: jax.Array | None = None, inference: bool = True
+        ) -> jax.Array:
+            for idx, block in enumerate(self.blocks):
+                x = _apply_linear(block, x, key=key, inference=inference, site=idx)
+                x = jax.nn.gelu(x)
+            return x
+
+    nf4 = lignax.presets.make_nf4(block_size=64)
+    width = 512
+    x_mem = jr.normal(jr.PRNGKey(91), (2, width), dtype=jnp.bfloat16)
+    x_flops = jr.normal(jr.PRNGKey(92), (32, width), dtype=jnp.bfloat16)
+
+    def build_qlora_act(depth: int):
+        base = _BatchedStack(depth, width, key=jr.PRNGKey(93))
+        q_base = lignax.with_compute_dtype(
+            _quantize_converted(base, nf4, min_in_features=64), jnp.bfloat16
+        )
+        qlora = apply_lora(
+            q_base,
+            LoRAConfig(rank=8, target=TargetSpec(include=("blocks.*.weight",))),
+            key=jr.PRNGKey(94),
+        )
+        a_plan = mxq.activation_plan(qlora, lignax.presets.a8_dynamic_per_token)
+        return mxq.prepare_activations(qlora, a_plan)
+
+    m4 = build_qlora_act(4)
+    m8 = build_qlora_act(8)
+
+    # Assert exact QLoRA & QDoRA wrapper lattices inside call_resolved(..., checkpoint=True)
+    qlora_seen: list[object] = []
+    mxq.call_resolved(
+        m4, lambda m: qlora_seen.append(m.blocks[0]) or m(x_mem), checkpoint=True
+    )
+    b0_lora = qlora_seen[0]
+    assert is_act_quant_wrapper(b0_lora)
+    assert isinstance(b0_lora.layer, LoRALinear)
+    assert is_resolution_wrapper(b0_lora.layer.base)
+    assert isinstance(b0_lora.layer.base.layer, eqx.nn.Linear)
+
+    base_dora = _BatchedStack(1, 64, key=jr.PRNGKey(95))
+    q_dora_base = _quantize_converted(
+        base_dora, lignax.presets.make_nf4(block_size=16), min_in_features=16
+    )
+    qdora_act = mxq.prepare_activations(
+        apply_dora(
+            q_dora_base,
+            DoRAConfig(rank=4, target=TargetSpec(include=("blocks.*.weight",))),
+            key=jr.PRNGKey(96),
+        ),
+        mxq.activation_plan(q_dora_base, lignax.presets.a8_dynamic_per_token),
+    )
+    qdora_seen: list[object] = []
+    mxq.call_resolved(
+        qdora_act,
+        lambda m: (
+            qdora_seen.append(m.blocks[0]) or m(jnp.ones((2, 64), dtype=jnp.float32))
+        ),
+        checkpoint=True,
+    )
+    b0_dora = qdora_seen[0]
+    assert is_act_quant_wrapper(b0_dora)
+    assert is_resolution_wrapper(b0_dora.layer)
+    assert isinstance(b0_dora.layer.layer, DoRALinear)
+    assert isinstance(b0_dora.layer.layer.base, eqx.nn.Linear)
+    mask4 = mxft.prepare_finetune(
+        m4, trainable=TrainableSpec(mode="peft", train_head=False)
+    ).trainable_mask
+    mask8 = mxft.prepare_finetune(
+        m8, trainable=TrainableSpec(mode="peft", train_head=False)
+    ).trainable_mask
+
+    mem4_ckpt, _ = _compile_step_analysis(m4, x_mem, mask4, checkpoint=True)
+    mem8_ckpt, _ = _compile_step_analysis(m8, x_mem, mask8, checkpoint=True)
+    mem8_nockpt, _ = _compile_step_analysis(m8, x_mem, mask8, checkpoint=False)
+
+    assert mem8_ckpt < 1.25 * mem4_ckpt
+    assert mem8_ckpt < 0.65 * mem8_nockpt
+
+    _, flops8_ckpt = _compile_step_analysis(m8, x_flops, mask8, checkpoint=True)
+    _, flops8_nockpt = _compile_step_analysis(m8, x_flops, mask8, checkpoint=False)
+    assert flops8_ckpt <= 1.05 * flops8_nockpt

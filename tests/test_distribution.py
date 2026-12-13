@@ -171,6 +171,7 @@ for name in (
     "meristax.tabular",
     "meristax.timeseries",
     "meristax.multimodal",
+    "meristax.onnx",
 ):
     module = importlib.import_module(name)
     assert Path(module.__file__).resolve().is_relative_to(environment)
@@ -180,6 +181,8 @@ from meristax import _hub
 assert set(_hub.load_manifest()) == {"schema_version", "models", "tokenizers"}
 assert "huggingface_hub" not in sys.modules
 assert "lignax" not in sys.modules
+for opt in ("jax2onnx", "onnx", "onnx_ir", "onnxruntime"):
+    assert opt not in sys.modules
 """
     subprocess.run(
         [str(python), "-I", "-c", smoke_test, project["version"]],

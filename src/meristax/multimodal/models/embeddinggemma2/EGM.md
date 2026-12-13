@@ -33,9 +33,11 @@ with `O(M)` masked soft-token compaction and prefix-sum splicing, and a single s
   `VisionAxialRotaryEmbedding` (`_has_computed_tables = True`, `@static_table`).
 - `EmbeddingGemma2AudioTower(...)` \[audio.py:EmbeddingGemma2AudioTower\]: registered as `"embeddinggemma2_audio_tower"`
   (`modality="multimodal"`); single-tensor `(A_out, out_dim)` forward, `default_feature_spec()` returning
-  `FeatureSpec("__call__", "BTC", "all", None)`, weight-free `soft_token_mask`, `ClippableLinear` (`buffer()` bounds +
-  `_call_vector_module` + `_needs_key`), `AudioSubsampleConvStem` (`tagged("embedding", "embedding.stem")`), and
-  `AudioRelPositionalEncoding` (`_has_computed_tables = True`, `@static_table`).
+  `FeatureSpec("__call__", "BTC", "all", None)`, weight-free `soft_token_mask`, `ClippableLinear` (`buffer()` bounds,
+  `_act_quant_target_attr = "linear"`, `_call_batched`, `_call_vector_module`, and `_needs_key`), `AudioFeedForward` /
+  `AudioLightConv1d` (implementing `_one_sided_input_children()` returning `("fc2",)` and `("linear_end",)`),
+  `AudioSubsampleConvStem` (`tagged("embedding", "embedding.stem")`), and `AudioRelPositionalEncoding`
+  (`_has_computed_tables = True`, `@static_table`).
 - `EmbeddingGemma2TextModel(...)` and `truncate_embeddings(embeddings, dim, *, allowed_dims=(128, 256, 512, 768))`
   [text.py:EmbeddingGemma2TextModel, text.py:truncate_embeddings].
 
@@ -50,8 +52,12 @@ with `O(M)` masked soft-token compaction and prefix-sum splicing, and a single s
   gradients on zero / all-masked inputs [text.py:\_l2_normalize_fp32].
 - Text sliding layers dispatch statically at trace time between direct banded attention
   (`L * L <= ceil(L / Bq) * Bq * (Bq + 2W)`) and `O(L * (Bq + 2W))` block-local sliding-window attention with
-  `inference is False` chunk rematerialization; full layers use `chunked_attention` \[text.py:TextAttention,
-  text.py:\_block_local_sliding_attention\].
+  `inference is False` chunk rematerialization; full layers use `chunked_attention`. Both `TextAttention` and
+  `VisionAttention` declare `act_quant: AttentionActQuant | None` (initialized to `None`), forward it to
+  `chunked_attention` / `_block_local_sliding_attention` (quantizing `q`/`k`/`v` before padding, masking padded tail
+  rows when `pad_right > 0`, passing concrete `n_group = (q_heads * seq_len * win_len) // raw_scale.size`, and
+  preserving string-identical StableHLO when `act_quant is None`), and reject `cudnn` with active `act_quant`
+  [text.py:TextAttention, text.py:\_block_local_sliding_attention, vision.py:VisionAttention].
 - Only `VisionAttention` carries an `implementation` field, so `with_attention_implementation(model, "cudnn")` switches
   the vision tower only (using `scale=1.0`, 4-byte `key_value_seq_lengths`, and per-block padded-token zeroing) while
   text and audio remain on `"xla"` [vision.py:VisionAttention].

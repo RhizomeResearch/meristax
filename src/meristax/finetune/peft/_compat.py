@@ -16,6 +16,7 @@ import numpy as np
 
 from meristax.core._quantize import (
     canonical_quantized_bytes,
+    is_activation_quantizer,
     is_quantized_weight,
     logical_weight_dtype,
     logical_weight_shape,
@@ -171,8 +172,11 @@ def hash_inexact_pytree(
     those values are not leaves.
     """
 
+    def _is_quant_leaf(node: Any) -> bool:
+        return is_quantized_weight(node) or is_activation_quantizer(node)
+
     digest = hashlib.sha256()
-    for key_path, leaf in jtu.tree_leaves_with_path(model, is_leaf=is_quantized_weight):
+    for key_path, leaf in jtu.tree_leaves_with_path(model, is_leaf=_is_quant_leaf):
         if is_quantized_weight(leaf):
             require_unpacked_qarray(leaf)
             path = key_path_to_path(key_path)
@@ -182,6 +186,18 @@ def hash_inexact_pytree(
                 )
                 if is_head_leaf(path, proxy, tagger):
                     continue
+            digest.update(path_to_str(path).encode())
+            if logical_ids_only:
+                digest.update(b"\0")
+                continue
+            digest.update(
+                canonical_quantized_bytes(leaf, include_values=include_values)
+            )
+            continue
+        if is_activation_quantizer(leaf):
+            path = key_path_to_path(key_path)
+            if not include_head and is_head_leaf(path, None, tagger):
+                continue
             digest.update(path_to_str(path).encode())
             if logical_ids_only:
                 digest.update(b"\0")

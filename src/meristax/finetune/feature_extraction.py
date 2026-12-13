@@ -13,7 +13,7 @@ import jax.numpy as jnp
 import jax.random as jr
 
 from meristax.core._prng import site_key, split_optional_key
-from meristax.core._quantize import has_unwrapped_quantized_nodes
+from meristax.core._quantize import has_unwrapped_quantized_weights
 from meristax.core.ops import softmax
 from meristax.vision.naflex import NaFlexImage
 
@@ -201,7 +201,7 @@ class AttentionPoolingProbe(eqx.Module):
         mask: jax.Array | None = None,
         **kwargs,
     ) -> jax.Array:
-        if has_unwrapped_quantized_nodes(self):
+        if has_unwrapped_quantized_weights(self):
             raise TypeError(
                 "AttentionPoolingProbe cannot run directly on a model with unwrapped "
                 "quantized weights; invoke it inside meristax.quantize.call_resolved(...)."
@@ -300,7 +300,7 @@ def extract_features(
     post-processing. Without one, the native/heuristic behavior is unchanged.
     """
 
-    if has_unwrapped_quantized_nodes(model):
+    if has_unwrapped_quantized_weights(model):
         raise TypeError(
             "extract_features cannot run directly on a model with unwrapped "
             "quantized weights; invoke it inside meristax.quantize.call_resolved(...)."

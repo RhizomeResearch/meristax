@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-from meristax.core._quantize import is_quantized_weight
+from meristax.core._quantize import is_quantized_weight, strip_act_quant_layer_path
 from meristax.core.parameters import buffer
 
 from .._typing import Path, PyTree
@@ -990,6 +990,7 @@ def apply_adalora(
                 f"AdaLoRA target {path_to_str(module_path)!r} is "
                 f"{type(module).__name__}, expected a linear-like module."
             )
+        logical_path = strip_act_quant_layer_path(updated, module_path)
         updated = eqx.tree_at(
             lambda tree, path=module_path: get_path(tree, path),
             updated,
@@ -1000,7 +1001,7 @@ def apply_adalora(
                 train_base=config.train_base,
                 mergeable=config.mergeable,
                 key=subkey,
-                metadata=AdaLoRAMetadata(logical_id=path_to_str(module_path)),
+                metadata=AdaLoRAMetadata(logical_id=path_to_str(logical_path)),
             ),
         )
     return updated
@@ -1127,13 +1128,16 @@ def apply_eva_lora(
         for path in _target_linear_module_paths(model, target, tagger=tagger)
         if not _common.inside_wrapper(model, path, LoRALinear)
     )
+    logical_paths = tuple(
+        strip_act_quant_layer_path(model, path) for path in module_paths
+    )
     activation_statistics = _eva_activation_statistics(
-        module_paths,
+        logical_paths,
         activation_artifacts,
         config,
     )
     rank_pattern = _eva_rank_allocation(
-        module_paths,
+        logical_paths,
         activation_statistics,
         rank_budget=config.rank_budget,
         per_layer_min_rank=config.per_layer_min_rank,
@@ -1142,17 +1146,19 @@ def apply_eva_lora(
     )
     keys = jr.split(key, len(module_paths))
     updated = model
-    for module_path, subkey in zip(module_paths, keys, strict=True):
+    for module_path, logical_path, subkey in zip(
+        module_paths, logical_paths, keys, strict=True
+    ):
         module = get_path(updated, module_path)
         if not _is_linear_like(module):
             raise TypeError(
                 f"EVA target {path_to_str(module_path)!r} is "
                 f"{type(module).__name__}, expected a linear-like module."
             )
-        rank = rank_pattern[path_to_str(module_path)]
+        path_name = path_to_str(logical_path)
+        rank = rank_pattern[path_name]
         if rank < 1:
             continue
-        path_name = path_to_str(module_path)
         weight_shape = _linear_weight_shape(module)
         weight_dtype = _linear_weight_dtype(module)
         lora_A = _eva_lora_A(

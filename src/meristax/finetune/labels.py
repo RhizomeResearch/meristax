@@ -158,9 +158,15 @@ def _label_for_info(
 
 def _label_base(info: ParamInfo, config: LLRDConfig) -> str:
     if "quant.scale" in info.tags:
-        scoped: str | None = "quant_scale"
+        scoped: str | None = (
+            "quant_act_scale" if "quant.activation" in info.tags else "quant_scale"
+        )
     elif "quant.zero_point" in info.tags:
-        scoped = "quant_zero_point"
+        scoped = (
+            "quant_act_zero_point"
+            if "quant.activation" in info.tags
+            else "quant_zero_point"
+        )
     else:
         method = _peft_label(info)
         scoped = (

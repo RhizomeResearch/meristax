@@ -69,6 +69,61 @@ def is_fixed_code_weight(node: Any) -> bool:
     return bool(getattr(type(node), "_is_fixed_code_weight", False))
 
 
+def is_act_quant_wrapper(node: Any) -> bool:
+    """Return whether *node* is an ``ActQuantized`` projection activation wrapper."""
+
+    return bool(getattr(node, "_is_act_quant_wrapper", False))
+
+
+def is_attention_act_quant(node: Any) -> bool:
+    """Return whether *node* is an ``AttentionActQuant`` container."""
+
+    return bool(getattr(node, "_is_attention_act_quant", False))
+
+
+def is_static_quantizer(node: Any) -> bool:
+    """Return whether *node* is a ``lignax.StaticQuantizer`` without importing ``lignax``."""
+
+    if not _is_lignax_instance(node):
+        return False
+    import lignax
+
+    return isinstance(node, lignax.StaticQuantizer)
+
+
+def is_learned_quantizer(node: Any) -> bool:
+    """Return whether *node* is a ``lignax.LearnedQuantizer`` without importing ``lignax``."""
+
+    if not _is_lignax_instance(node):
+        return False
+    import lignax
+
+    return isinstance(node, lignax.LearnedQuantizer)
+
+
+def is_dynamic_quantizer(node: Any) -> bool:
+    """Return whether *node* is a ``lignax.DynamicQuantizer`` without importing ``lignax``."""
+
+    if not _is_lignax_instance(node):
+        return False
+    import lignax
+
+    return isinstance(node, lignax.DynamicQuantizer)
+
+
+def is_activation_quantizer(node: Any) -> bool:
+    """Return whether *node* is a standalone ``lignax`` quantizer node."""
+
+    if not _is_lignax_instance(node):
+        return False
+    import lignax
+
+    return isinstance(
+        node,
+        (lignax.StaticQuantizer, lignax.LearnedQuantizer, lignax.DynamicQuantizer),
+    )
+
+
 def is_resolution_wrapper(node: Any) -> bool:
     """Return whether *node* is an ephemeral per-layer quantization resolution wrapper."""
 
@@ -89,15 +144,45 @@ def has_peft_wrappers(tree: Any) -> bool:
     )
 
 
-def has_quantized_nodes(tree: Any) -> bool:
-    """Return whether *tree* contains any ``QArray`` or ``FakeQuantized`` weight node."""
+def _is_weight_quant_leaf(node: Any) -> bool:
+    return is_quantized_weight(node) or is_fixed_code_weight(node)
+
+
+def has_quantized_weights(tree: Any) -> bool:
+    """Return whether *tree* contains any ``QArray``, ``FakeQuantized``, or fixed-code weight."""
 
     if "lignax" not in sys.modules:
         return False
     return any(
-        is_quantized_weight(leaf)
-        for leaf in jtu.tree_leaves(tree, is_leaf=is_quantized_weight)
+        _is_weight_quant_leaf(leaf)
+        for leaf in jtu.tree_leaves(tree, is_leaf=_is_weight_quant_leaf)
     )
+
+
+def _is_act_quant_stop(node: Any) -> bool:
+    return (
+        _is_weight_quant_leaf(node)
+        or is_act_quant_wrapper(node)
+        or is_attention_act_quant(node)
+        or is_activation_quantizer(node)
+    )
+
+
+def has_quantized_activations(tree: Any) -> bool:
+    """Return whether *tree* contains any activation quantization wrapper or standalone quantizer."""
+
+    return any(
+        is_act_quant_wrapper(leaf)
+        or is_attention_act_quant(leaf)
+        or is_activation_quantizer(leaf)
+        for leaf in jtu.tree_leaves(tree, is_leaf=_is_act_quant_stop)
+    )
+
+
+def has_quantized_nodes(tree: Any) -> bool:
+    """Return whether *tree* contains any quantized weight or activation quantization node."""
+
+    return has_quantized_weights(tree) or has_quantized_activations(tree)
 
 
 def iter_qarray_children(qarray: Any) -> Iterator[tuple[str, Any]]:
@@ -117,7 +202,7 @@ def _is_wrapper_or_quantized(node: Any) -> bool:
     )
 
 
-def has_unwrapped_quantized_nodes(tree: Any) -> bool:
+def has_unwrapped_quantized_weights(tree: Any) -> bool:
     """Return whether *tree* holds any quantized weight outside a resolution wrapper."""
 
     if "lignax" not in sys.modules:
@@ -252,27 +337,77 @@ def logical_weight_dtype(weight: Any) -> jnp.dtype:
     )
 
 
+def _step_path(node: Any, part: str | int) -> Any:
+    if isinstance(node, Mapping):
+        if part not in node:
+            return _MISSING
+        return node[part]
+    if isinstance(part, int):
+        getitem = getattr(node, "__getitem__", None)
+        if getitem is None:
+            return _MISSING
+        try:
+            return getitem(part)
+        except (IndexError, KeyError, TypeError):
+            return _MISSING
+    return getattr(node, part, _MISSING)
+
+
 def _try_get_path(root: Any, path: Path) -> Any:
     node: Any = root
     for part in path:
-        if isinstance(node, Mapping):
-            if part not in node:
-                return _MISSING
-            node = node[part]
-        elif isinstance(part, int):
-            getitem = getattr(node, "__getitem__", None)
-            if getitem is None:
-                return _MISSING
-            try:
-                node = getitem(part)
-            except (IndexError, KeyError, TypeError):
-                return _MISSING
-        else:
-            found = getattr(node, part, _MISSING)
-            if found is _MISSING:
-                return _MISSING
-            node = found
+        node = _step_path(node, part)
+        if node is _MISSING:
+            return _MISSING
     return node
+
+
+def strip_act_quant_layer_path(root: Any, path: Path) -> Path:
+    """Remove ``'layer'`` segments immediately beneath ``ActQuantized`` wrappers."""
+    if "layer" not in path:
+        return path
+    node: Any = root
+    stripped: list[str | int] = []
+    for part in path:
+        if part == "layer" and is_act_quant_wrapper(node):
+            node = _step_path(node, part)
+            continue
+        stripped.append(part)
+        if node is not _MISSING:
+            node = _step_path(node, part)
+    return tuple(stripped)
+
+
+def is_inside_activation_quantizer(root: Any, path: Path) -> bool:
+    """Return whether *path* refers to a leaf inside a standalone activation quantizer."""
+    if "lignax" not in sys.modules or not path:
+        return False
+    node: Any = root
+    for part in path[:-1]:
+        node = _step_path(node, part)
+        if node is _MISSING or is_fake_quantized(node) or is_qarray(node):
+            return False
+        if is_activation_quantizer(node):
+            return True
+    return False
+
+
+_ACT_QUANT_STRIPPED_EXACT_TAGS = frozenset({"weight", "bias"})
+_ACT_QUANT_STRIPPED_PREFIXES = (
+    "attention.",
+    "block.attention.",
+    "mlp.",
+    "block.mlp.",
+)
+
+
+def _filter_activation_quantizer_tags(tags: frozenset[str]) -> frozenset[str]:
+    return frozenset(
+        tag
+        for tag in tags
+        if tag not in _ACT_QUANT_STRIPPED_EXACT_TAGS
+        and not tag.startswith(_ACT_QUANT_STRIPPED_PREFIXES)
+    )
 
 
 def logical_owner_slot(
@@ -333,17 +468,24 @@ def evaluate_tagger(
 ) -> frozenset[str]:
     """Evaluate *tagger* on a logical owner slot when *path* lies inside a quantized node."""
 
+    stripped_path = strip_act_quant_layer_path(root, path)
     owner_slot = logical_owner_slot(root, path, fields=None)
     if owner_slot is None:
-        return frozenset(tagger(path, leaf))
+        tags = frozenset(tagger(stripped_path, leaf))
+        if is_inside_activation_quantizer(root, path):
+            return _filter_activation_quantizer_tags(tags)
+        return tags
     owner_path, field_name = owner_slot
-    logical_path = (*owner_path, field_name)
-    container = _try_get_path(root, logical_path)
+    physical_logical_path = (*owner_path, field_name)
+    container = _try_get_path(root, physical_logical_path)
     logical_proxy = _logical_proxy_for_container(container)
+    tagged_path = strip_act_quant_layer_path(root, physical_logical_path)
     if tagger is canonical_tags_for_path:
-        return frozenset(canonical_tags_for_path(logical_path, logical_proxy))
+        return frozenset(canonical_tags_for_path(tagged_path, logical_proxy))
     proxy = leaf if logical_proxy is None else logical_proxy
-    return frozenset(tagger(logical_path, proxy)) | frozenset(tagger(path, leaf))
+    return frozenset(tagger(tagged_path, proxy)) | frozenset(
+        tagger(stripped_path, leaf)
+    )
 
 
 def materialize_weight_deterministic(
@@ -379,8 +521,12 @@ def materialize_weight_deterministic(
     )
 
 
+def _is_quant_leaf_for_accounting(node: Any) -> bool:
+    return is_quantized_weight(node) or is_activation_quantizer(node)
+
+
 def logical_param_count(tree: Any, *, inexact_only: bool = False) -> int:
-    """Count logical parameters across float, ``QArray``, and ``FakeQuantized`` trees."""
+    """Count logical parameters across float, ``QArray``, ``FakeQuantized``, and quantizer trees."""
 
     leaf_pred = eqx.is_inexact_array if inexact_only else eqx.is_array
     if "lignax" not in sys.modules:
@@ -389,7 +535,7 @@ def logical_param_count(tree: Any, *, inexact_only: bool = False) -> int:
     import lignax
 
     total = 0
-    for leaf in jtu.tree_leaves(tree, is_leaf=is_quantized_weight):
+    for leaf in jtu.tree_leaves(tree, is_leaf=_is_quant_leaf_for_accounting):
         if is_qarray(leaf):
             require_unpacked_qarray(leaf)
             if leaf.values is not None:
@@ -405,6 +551,12 @@ def logical_param_count(tree: Any, *, inexact_only: bool = False) -> int:
                     quantizer.raw_zero_point
                 ):
                     total += int(quantizer.raw_zero_point.size)
+        elif is_activation_quantizer(leaf):
+            if isinstance(leaf, lignax.LearnedQuantizer):
+                if leaf.raw_scale is not None and leaf_pred(leaf.raw_scale):
+                    total += int(leaf.raw_scale.size)
+                if leaf.raw_zero_point is not None and leaf_pred(leaf.raw_zero_point):
+                    total += int(leaf.raw_zero_point.size)
         elif leaf_pred(leaf):
             total += int(leaf.size)
     return total
@@ -465,9 +617,29 @@ def canonical_quantized_bytes(node: Any, *, include_values: bool) -> bytes:
         }
         if include_values:
             arrays = [node.weight, *(leaf for _, leaf in quantizer_leaves)]
+    elif is_activation_quantizer(node):
+        if hasattr(node, "_check_integrity"):
+            node._check_integrity()
+        quantizer_leaves = jtu.tree_leaves_with_path(node)
+        header = {
+            "kind": "activation_quantizer",
+            "quantizer": type(node).__name__,
+            "spec": node.spec.to_dict(),
+            "leaves": [
+                [
+                    lignax.errors.format_key_path(kp),
+                    [int(dim) for dim in leaf.shape],
+                    str(jnp.dtype(leaf.dtype)),
+                ]
+                for kp, leaf in quantizer_leaves
+            ],
+        }
+        if include_values:
+            arrays = [leaf for _, leaf in quantizer_leaves]
     else:
         raise TypeError(
-            f"Expected a QArray or FakeQuantized node; got {type(node).__name__}."
+            "Expected a QArray, FakeQuantized, or standalone quantizer node; "
+            f"got {type(node).__name__}."
         )
 
     header_bytes = json.dumps(header, sort_keys=True, separators=(",", ":")).encode(
@@ -494,9 +666,9 @@ def extract_quantization_fingerprint(
     quantized_nodes = [
         (key_path, leaf)
         for key_path, leaf in jtu.tree_leaves_with_path(
-            model, is_leaf=is_quantized_weight
+            model, is_leaf=_is_quant_leaf_for_accounting
         )
-        if is_quantized_weight(leaf)
+        if _is_quant_leaf_for_accounting(leaf)
     ]
     if not quantized_nodes:
         return None
@@ -518,7 +690,7 @@ def extract_quantization_fingerprint(
             if include_compute_dtype:
                 entry["compute_dtype"] = str(leaf.compute_dtype)
             entries.append(entry)
-        else:
+        elif is_fake_quantized(leaf):
             leaf._check_integrity(path=path_str)
             entry = {
                 "path": path_str,
@@ -530,6 +702,25 @@ def extract_quantization_fingerprint(
             }
             if include_compute_dtype:
                 entry["compute_dtype"] = str(leaf.compute_dtype)
+            entries.append(entry)
+        else:
+            if hasattr(leaf, "_check_integrity"):
+                leaf._check_integrity(path=path_str)
+            quantizer_leaves = jtu.tree_leaves_with_path(leaf)
+            entry = {
+                "path": path_str,
+                "kind": "activation_quantizer",
+                "quantizer": type(leaf).__name__,
+                "spec": leaf.spec.to_dict(),
+                "leaves": [
+                    [
+                        lignax.errors.format_key_path(kp),
+                        [int(dim) for dim in arr.shape],
+                        str(jnp.dtype(arr.dtype)),
+                    ]
+                    for kp, arr in quantizer_leaves
+                ],
+            }
             entries.append(entry)
 
     entries.sort(key=lambda item: item["path"])
@@ -544,14 +735,23 @@ __all__ = (
     "evaluate_tagger",
     "extract_quantization_fingerprint",
     "has_peft_wrappers",
+    "has_quantized_activations",
     "has_quantized_nodes",
-    "has_unwrapped_quantized_nodes",
+    "has_quantized_weights",
+    "has_unwrapped_quantized_weights",
+    "is_act_quant_wrapper",
+    "is_activation_quantizer",
+    "is_attention_act_quant",
+    "is_dynamic_quantizer",
     "is_fake_quantized",
     "is_fixed_code_weight",
+    "is_inside_activation_quantizer",
+    "is_learned_quantizer",
     "is_peft_wrapper",
     "is_qarray",
     "is_quantized_weight",
     "is_resolution_wrapper",
+    "is_static_quantizer",
     "iter_qarray_children",
     "logical_owner_slot",
     "logical_param_count",
@@ -560,4 +760,5 @@ __all__ = (
     "materialize_weight_deterministic",
     "require_unpacked_qarray",
     "resolve_unwrapped",
+    "strip_act_quant_layer_path",
 )

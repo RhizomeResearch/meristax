@@ -9,7 +9,7 @@ from typing import Any
 import equinox as eqx
 import jax.tree_util as jtu
 
-from meristax.core._quantize import logical_owner_slot
+from meristax.core._quantize import logical_owner_slot, strip_act_quant_layer_path
 
 from ._typing import Path, PyTree
 from .config import ParamInfo, TargetSpec
@@ -186,14 +186,19 @@ def _resolve_predicate_paths(
 
 
 def _pattern_paths_for_info(model: PyTree, info: ParamInfo) -> tuple[Path, ...]:
+    stripped = strip_act_quant_layer_path(model, info.path)
     owner_slot = logical_owner_slot(model, info.path, fields=None)
     if owner_slot is None:
-        return (info.path,)
+        return (info.path,) if stripped == info.path else (info.path, stripped)
     owner_path, field_name = owner_slot
-    logical_path = (*owner_path, field_name)
+    logical_path = strip_act_quant_layer_path(model, (*owner_path, field_name))
     if "quant.frozen" in info.tags:
         return (logical_path,)
-    return (info.path, logical_path)
+    candidates: list[Path] = [info.path]
+    for candidate in (stripped, logical_path):
+        if candidate not in candidates:
+            candidates.append(candidate)
+    return tuple(candidates)
 
 
 def _matches_any_pattern(path: Path, patterns: Iterable[str]) -> bool:

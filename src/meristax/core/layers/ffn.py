@@ -9,7 +9,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 from meristax.core._prng import split_for_mode
 from meristax.core.layers._apply import _apply_linear, _apply_module_last_dim
 from meristax.core.layers._registry import make_get, make_register
-from meristax.core.layers.activation import get_act
+from meristax.core.layers.activation import get_act, is_one_sided_activation
 from meristax.core.layers.norm import get_norm
 from meristax.core.layers.weight_init import WeightInit, make_linear
 from meristax.core.ops._norm import l2_norm
@@ -240,6 +240,13 @@ class Mlp(eqx.Module):
 
         self.drop1 = eqx.nn.Dropout(dropout_rate)
         self.drop2 = eqx.nn.Dropout(dropout_rate)
+
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        if isinstance(self.norm, eqx.nn.Identity) and is_one_sided_activation(
+            self.act_layer
+        ):
+            return ("fc2",)
+        return ()
 
     def __call__(
         self,

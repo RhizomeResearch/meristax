@@ -1,32 +1,37 @@
 # Exporting to ONNX
 
-Meristax models are pure JAX functions of their inputs, so [jax2onnx](https://github.com/enpasos/jax2onnx) can convert
-an inference call to an ONNX graph that runs in [ONNX Runtime](https://onnxruntime.ai/) or any other ONNX backend. This
-page shows how to export a feature extractor with a dynamic batch dimension, check it against JAX, and which model
-families and options export. Use it when you deploy a backbone outside JAX.
+Meristax models are pure JAX functions of their inputs, and the lazy `meristax.onnx` (`mxonnx`) subpackage wraps
+[jax2onnx](https://github.com/enpasos/jax2onnx), `onnx`, and `onnx-ir` to validate deployment profiles, export float and
+quantized models (including >2 GiB external-data graphs), and verify outputs and `Q/DQ` fusion in
+[ONNX Runtime](https://onnxruntime.ai/). Use it when deploying a Meristax backbone outside JAX.
 
-jax2onnx and ONNX Runtime are not Meristax dependencies or extras; Meristax tests exports with them as development
-dependencies. Install them next to Meristax (jax2onnx 0.19.0 or newer):
+Install the optional `onnx` extra alongside your preferred ONNX Runtime build (`meristax[onnx]` intentionally omits CPU
+`onnxruntime` so GPU environments with `onnxruntime-gpu` do not conflict):
 
 ```bash
-pip install jax2onnx onnxruntime
+pip install "meristax[onnx]" onnxruntime       # CPU verification / inference
+# or: pip install "meristax[onnx]" onnxruntime-gpu
 ```
 
-## Export a feature extractor
+Importing `meristax.onnx` leaves `jax2onnx`, `onnx`, `onnx_ir`, `onnxruntime`, and `lignax` unloaded until you call
+`validate_onnx_profile`, `export_onnx`, or `verify_onnx`; pure-float exports never import `lignax`.
 
-Export a function of arrays only: close over the model, call one endpoint with the Python value `inference=True`, and
+## Export and verify a feature extractor
+
+Export a function `fn(model, *inputs)` of arrays only: call one endpoint with the Python value `inference=True` and
 batch with `jax.vmap`. A static `inference=True` keeps the graph free of PRNG operations, which ONNX cannot express, so
 the call needs no key. A string in an input shape, such as `"B"`, makes that dimension dynamic in the ONNX graph.
 
-```python docs-test:requires=jax2onnx,onnxruntime
+```python docs-test:requires=jax2onnx,onnx,onnx_ir,onnxruntime
+from pathlib import Path
+
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
-import onnxruntime as ort
-from jax2onnx import to_onnx
 
 import meristax.finetune as mxft
+import meristax.onnx as mxonnx
 import meristax.vision.models as mxvm
 from meristax.core.layers import with_attention_implementation
 
@@ -42,38 +47,38 @@ model = mxvm.VisionTransformer(
 )
 
 
-def extract(images):  # (B, 3, 32, 32) -> (B, tokens, dim)
-    return jax.vmap(lambda image: model.features(image, inference=True))(images)
+def extract(m, images):  # (B, 3, 32, 32) -> (B, tokens, dim)
+    return jax.vmap(lambda image: m.features(image, inference=True))(images)
 
 
-onnx_model = to_onnx(
+out_path = mxonnx.export_onnx(
+    model,
     extract,
     inputs=[("B", 3, 32, 32)],
+    output_path=Path("vit_features.onnx"),
     opset=18,
     input_names=["images"],
     output_names=["features"],
 )
-with open("vit_features.onnx", "wb") as file:
-    file.write(onnx_model.SerializeToString())
 ```
 
-`to_onnx` returns an `onnx.ModelProto`; `return_mode="file", output_path=...` writes the file directly instead.
+Pass `output_path=None` (the default) to receive an in-memory `onnx.ModelProto` below `external_data_threshold` (~1.8
+GiB), or pass `output_path=Path(...)` to write atomically (automatically spilling weights into `<name>.onnx.data` when
+constant tensor bytes reach `external_data_threshold`).
 
-## Check the export against JAX
+`mxonnx.verify_onnx` checks ONNX graph structure, asserts zero leaked PRNG/remat ops, and runs a dual-pass ONNX Runtime
+comparison—Pass A (`ORT_DISABLE_ALL` vs. JAX) and Pass B (`ORT_ENABLE_ALL` vs. Pass A). Supply at least two distinct
+batch sizes when exporting a symbolic `"B"` dimension:
 
-Run the graph in ONNX Runtime on the CPU and compare it with the JAX function on the same inputs, at more than one batch
-size to exercise the dynamic dimension. Float32 outputs agree to about `1e-6`; compare with a tolerance rather than
-exactly.
-
-```python docs-test:requires=jax2onnx,onnxruntime
-session = ort.InferenceSession("vit_features.onnx", providers=["CPUExecutionProvider"])
-
-for batch_size in (1, 4):
-    images = np.asarray(jr.normal(jr.PRNGKey(batch_size), (batch_size, 3, 32, 32)))
-    (actual,) = session.run(["features"], {"images": images})
-    expected = np.asarray(extract(jnp.asarray(images)))
-    assert actual.shape == (batch_size, 1 + 4 + 16, 32)
-    np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-5)
+```python docs-test:requires=jax2onnx,onnx,onnx_ir,onnxruntime
+sample_batches = [
+    (np.asarray(jr.normal(jr.PRNGKey(1), (1, 3, 32, 32))),),
+    (np.asarray(jr.normal(jr.PRNGKey(4), (4, 3, 32, 32))),),
+]
+report = mxonnx.verify_onnx(out_path, model, extract, sample_batches)
+assert report.batches_tested == 2
+assert report.opt_off_vs_jax[0].max_abs_diff < 1e-4
+assert report.opt_on_vs_opt_off[0].max_abs_diff < 1e-4
 ```
 
 ## Export an embedding with a feature specification
@@ -82,7 +87,7 @@ To export a pooled embedding rather than raw tokens, wrap `mxft.extract_features
 the endpoint, token selection and pooling, so the exported graph matches what your training code extracted (see
 [Feature specifications](finetuning/feature_specs.md)):
 
-```python docs-test:requires=jax2onnx,onnxruntime
+```python docs-test:requires=jax2onnx,onnx,onnx_ir,onnxruntime
 spec = mxft.FeatureSpec(
     endpoint="forward_features",
     output_layout="BNC",
@@ -91,26 +96,89 @@ spec = mxft.FeatureSpec(
 )
 
 
-def embed(images):  # (B, 3, 32, 32) -> (B, dim)
-    return jax.vmap(lambda image: mxft.extract_features(model, image, feature_spec=spec, inference=True))(images)
+def embed(m, images):  # (B, 3, 32, 32) -> (B, dim)
+    return jax.vmap(lambda image: mxft.extract_features(m, image, feature_spec=spec, inference=True))(images)
 
 
-onnx_model = to_onnx(embed, inputs=[("B", 3, 32, 32)], opset=18, input_names=["images"], output_names=["embedding"])
-session = ort.InferenceSession(onnx_model.SerializeToString(), providers=["CPUExecutionProvider"])
-images = np.asarray(jr.normal(jr.PRNGKey(5), (3, 3, 32, 32)))
-(embedding,) = session.run(["embedding"], {"images": images})
-np.testing.assert_allclose(embedding, np.asarray(embed(jnp.asarray(images))), rtol=1e-4, atol=1e-5)
+embed_proto = mxonnx.export_onnx(
+    model,
+    embed,
+    inputs=[("B", 3, 32, 32)],
+    opset=18,
+    input_names=["images"],
+    output_names=["embedding"],
+)
+embed_report = mxonnx.verify_onnx(embed_proto, model, embed, sample_batches)
+assert embed_report.opt_off_vs_jax[0].max_abs_diff < 1e-4
+```
+
+## Export and verify quantized models
+
+`meristax.onnx` supports three deployment profiles (plus `profile="auto"`):
+
+| Profile        | Lowering mode | Purpose                                                                                                                               |
+| -------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `"plain_onnx"` | `plain_onnx`  | Portable float and fake-quant arithmetic (supports float models, `DynamicQuantizer`, `NF4`, `NVFP4`, and all `QArray` formats).       |
+| `"onnx_qdq"`   | `qdq`         | Official ONNX `QuantizeLinear` / `DequantizeLinear` lowering (`opset >= 18`, up to opset 25; requires `jax2onnx` `lignax.*` plugins). |
+| `"ort_cpu"`    | `qdq`         | ONNX Runtime CPU fusable subset (`int8`/`uint8`/`int8_narrow` weights, `int4`/`uint4` `Linear` weights at opset 21+, per-tensor A8).  |
+
+Use `mxonnx.validate_onnx_profile(..., allow_unconverted=True)` *before* running QAT to verify that your target weight
+and activation `QSpec`s will lower cleanly after `lignax.convert()`. During export, `profile="auto"` selects
+`"onnx_qdq"` when quantized nodes pass validation and `jax2onnx` registers the `lignax.*` `Q/DQ` plugins, falling back
+to `"plain_onnx"` otherwise. Explicit `profile="onnx_qdq"` or `"ort_cpu"` fails closed. On `Q/DQ` graphs,
+`verify_onnx(..., require_qdq_fusion=True)` parses ORT's execution profile JSON to confirm fused quantized operators
+(`MatMulIntegerToFloat`, `QLinearMatMul`, `QLinearConv`, `MatMulNBits`) while pinning
+`session.qdq_matmulnbits_accuracy_level="0"`:
+
+```python docs-test:requires=jax2onnx,onnx,onnx_ir,onnxruntime
+import lignax
+
+import meristax.quantize as mxq
+
+# 1. Pre-QAT offline profile validation (allow_unconverted=True projects FakeQuantized + LearnedQuantizer):
+w_plan = mxq.weight_plan(model, lignax.presets.w8_per_channel, min_in_features=16)
+qat_w = lignax.prepare(model, w_plan)
+a_plan = mxq.activation_plan(qat_w, lignax.presets.a8_learned_per_tensor, asymmetry="auto")
+qat_wa, _ = mxq.calibrate_activations(
+    qat_w,
+    a_plan,
+    lambda m, imgs: jax.vmap(lambda x: m.features(x, inference=True))(imgs),
+    [(jnp.asarray(sample_batches[0][0]),)],
+    mode="learned",
+)
+pre_qat_report = mxonnx.validate_onnx_profile(
+    qat_wa, profile="ort_cpu", opset=21, allow_unconverted=True
+)
+assert pre_qat_report.ok
+
+# 2. Convert QAT weights & activations, export with profile="auto", and verify in ORT:
+converted_wa = lignax.convert(qat_wa)
+wa_onnx_path = mxonnx.export_onnx(
+    converted_wa,
+    extract,
+    inputs=[("B", 3, 32, 32)],
+    output_path=Path("vit_w8a8.onnx"),
+    profile="auto",
+    opset=21,
+    input_names=["images"],
+    output_names=["features"],
+)
+wa_report = mxonnx.verify_onnx(wa_onnx_path, converted_wa, extract, sample_batches)
+assert wa_report.opt_off_vs_jax[0].max_abs_diff < 1e-4
 ```
 
 ## Attention implementation
 
-`with_attention_implementation(model, "cudnn")` switches attention to NVIDIA cuDNN's fused kernel, which jax2onnx cannot
-export. Switch a model back to the default XLA implementation before exporting it; parameters do not change:
+`with_attention_implementation(model, "cudnn")` switches attention to NVIDIA cuDNN's fused kernel, which ONNX export
+cannot lower (`validate_onnx_profile` flags it offline). Switch a model back to `"xla"` before exporting; parameters do
+not change:
 
-```python docs-test:requires=jax2onnx,onnxruntime
+```python docs-test:requires=jax2onnx,onnx,onnx_ir,onnxruntime
 exportable = with_attention_implementation(model, "xla")
-onnx_model = to_onnx(
-    lambda images: jax.vmap(lambda image: exportable.features(image, inference=True))(images),
+assert mxonnx.validate_onnx_profile(exportable, profile="plain_onnx", opset=18).ok
+onnx_proto = mxonnx.export_onnx(
+    exportable,
+    extract,
     inputs=[("B", 3, 32, 32)],
     opset=18,
 )
@@ -120,9 +188,9 @@ See [Performance](performance.md) for when the cuDNN kernel helps.
 
 ## Model coverage
 
-The test suite (`tests/interop/test_onnx_export.py`) exports a tiny instance of every registered model family through
-`mxft.extract_features`, batched with `jax.vmap`, and checks ONNX Runtime outputs against JAX with `rtol=1e-4` and
-`atol=1e-5`:
+The test suite (`tests/interop/test_onnx_export.py` and `tests/interop/test_onnx_quantized.py`) exports a tiny instance
+of every registered model family through `mxft.extract_features`, batched with `jax.vmap`, and checks ONNX Runtime
+outputs against JAX:
 
 | Modality    | Families                                                                                                                                                                |
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -163,11 +231,12 @@ Limits to keep in mind:
 ## Export EmbeddingGemma 2 modularly
 
 A full `float32` `EmbeddingGemma2` graph (~2.77 GiB) exceeds protobuf's 2 GiB single-file limit, and opset-18 `Conv`
-does not support `bfloat16`. Export `EmbeddingGemma2` in `float32` with `implementation="xla"` as three modular seams—
-`encode_vision`, `encode_audio`, and `encode_with_embeds` (or `encode_text` alone for text-only deployments)—so each
-`.onnx` graph stays under 2 GiB and runs in ONNX Runtime without host-side splicing code:
+does not support `bfloat16`. Export `EmbeddingGemma2` in `float32` (or as a converted quantized checkpoint) with
+`implementation="xla"` as three modular seams—`encode_vision`, `encode_audio`, and `encode_with_embeds` (or
+`encode_text` alone for text-only deployments)—so each `.onnx` graph stays modular and runs in ONNX Runtime without
+host-side splicing code:
 
-```python docs-test:requires=jax2onnx,onnxruntime
+```python docs-test:requires=jax2onnx,onnx,onnx_ir,onnxruntime
 import meristax.multimodal.models as mxmm
 
 eg2 = mxmm.EmbeddingGemma2(
@@ -194,29 +263,29 @@ eg2 = mxmm.EmbeddingGemma2(
 )
 
 
-def encode_text_batch(input_ids, attention_mask):
-    return jax.vmap(lambda ids, m: eg2.encode_text(ids, m, truncate_dim=8, inference=True))(input_ids, attention_mask)
+def encode_text_batch(m, input_ids, attention_mask):
+    return jax.vmap(lambda ids, msk: m.encode_text(ids, msk, truncate_dim=8, inference=True))(
+        input_ids, attention_mask
+    )
 
 
-eg2_onnx = to_onnx(
+eg2_onnx = mxonnx.export_onnx(
+    eg2,
     encode_text_batch,
     inputs=[jax.ShapeDtypeStruct((1, 8), jnp.int32), jax.ShapeDtypeStruct((1, 8), jnp.bool_)],
     opset=18,
     input_names=["input_ids", "attention_mask"],
     output_names=["embeddings"],
 )
-eg2_session = ort.InferenceSession(eg2_onnx.SerializeToString(), providers=["CPUExecutionProvider"])
 sample_ids = np.array([[2, 4, 5, 6, 1, 0, 0, 0]], dtype=np.int32)
 sample_mask = np.array([[True, True, True, True, True, False, False, False]], dtype=bool)
-(eg2_actual,) = eg2_session.run(["embeddings"], {"input_ids": sample_ids, "attention_mask": sample_mask})
-np.testing.assert_allclose(
-    eg2_actual, np.asarray(encode_text_batch(jnp.asarray(sample_ids), jnp.asarray(sample_mask))), atol=1e-4, rtol=0.0
-)
+eg2_report = mxonnx.verify_onnx(eg2_onnx, eg2, encode_text_batch, [(sample_ids, sample_mask)])
+assert eg2_report.opt_off_vs_jax[0].max_abs_diff < 1e-4
 ```
 
-For full pretrained checkpoints, use the maintainer CLI
-(`models/export_embeddinggemma2_onnx.py --output-dir ... --verify-ort`), which validates against `"cudnn"` or quantized
-leaves, writes external data automatically if a custom graph exceeds 2 GiB, and checks ORT CPU parity within
-`atol = 1e-4`.
+For full pretrained float or quantized checkpoints, use the maintainer CLI
+(`models/export_embeddinggemma2_onnx.py --output-dir ... --profile auto --opset 18 --verify-ort`), which builds atop
+`meristax.onnx`, validates profiles and opsets, spills >2 GiB weights automatically to `.onnx.data`, and runs dual-pass
+ORT CPU verification.
 
 For how the test inventory is organized, see [Testing](testing.md).

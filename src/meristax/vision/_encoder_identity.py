@@ -10,7 +10,11 @@ import jax
 import jax.tree_util as jtu
 import numpy as np
 
-from meristax.core._quantize import canonical_quantized_bytes, is_quantized_weight
+from meristax.core._quantize import (
+    canonical_quantized_bytes,
+    is_activation_quantizer,
+    is_quantized_weight,
+)
 from meristax.core.paths import computed_value_settings
 
 
@@ -29,8 +33,11 @@ def encoder_array_digest(encoder: eqx.Module) -> str:
         digest.update(len(encoded).to_bytes(8, "big"))
         digest.update(encoded)
 
-    for path, leaf in jtu.tree_leaves_with_path(encoder, is_leaf=is_quantized_weight):
-        if is_quantized_weight(leaf):
+    def is_quant_leaf(node: object) -> bool:
+        return is_quantized_weight(node) or is_activation_quantizer(node)
+
+    for path, leaf in jtu.tree_leaves_with_path(encoder, is_leaf=is_quant_leaf):
+        if is_quant_leaf(leaf):
             update([jtu.keystr(path), "quantized"])
             digest.update(canonical_quantized_bytes(leaf, include_values=True))
             continue

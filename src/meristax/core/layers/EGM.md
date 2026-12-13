@@ -32,8 +32,12 @@ names that are not re-exported there.
 - `[_registry.py:_resolve_from_registries]`: an internal helper used across modalities. It looks a name up in several
   `[_registry.py:NamedLayerRegistry]` pairs, optionally with `collision_policy="first"`.
 - The per-family registry pairs, listed with the names registered at import:
-  - `[activation.py:register_act]` / `[activation.py:get_act]`: any callable. Built-ins: `relu`, `gelu`, `exactgelu`,
-    `silu`, `elu`, `sigmoid`, `hard_sigmoid`, `hard_swish`, `softmax` (which is `meristax.core.ops.softmax`), `relu6`.
+  - `[activation.py:register_act]` / `[activation.py:get_act]` / `[activation.py:is_one_sided_activation]`: any
+    callable. Built-ins: `relu`, `gelu`, `exactgelu`, `silu`, `elu`, `sigmoid`, `hard_sigmoid`, `hard_swish`, `softmax`
+    (which is `meristax.core.ops.softmax`), `relu6`. `register_act(..., one_sided=False)` records one-sided callables in
+    `_ONE_SIDED_ACTS`; `is_one_sided_activation(fn)` unwraps `eqx.nn.Lambda` and `functools.partial`, matching
+    registered and built-in one-sided activations (returning `False` for `elu`/`celu` with `alpha > 1.0`).
+    `is_one_sided_activation` is not re-exported from `meristax.core.layers.__all__`.
   - `[attention.py:register_attn]` / `[attention.py:get_attn]`: `attention`.
   - `[attention.py:register_attn_block]` / `[attention.py:get_attn_block]`: `attentionblock`.
   - `[ffn.py:register_ffn]` / `[ffn.py:get_ffn]`: `weightnormlinear`, `dinohead`, `mlp`, `swiglu`, `swiglufused`.
@@ -44,24 +48,45 @@ names that are not re-exported there.
 - `[generic.py:get_layer]`: resolves a name across the core registries in this order: attention block, mixer, attention,
   normalization, feed-forward, dropout (`[generic.py:_core_layer_registries]`).
 
+### Activation quantization containers (`_quantize.py`)
+
+- `[_quantize.py:ActQuantized]` (re-exported in `meristax.core.layers.__all__`): `lignax`-free 2-field `eqx.Module`
+  (`_is_act_quant_wrapper = True`, `layer`, `quantizer = tagged("quant.activation", "quant.activation.input")`). Rejects
+  `quantizer=None`, nested `ActQuantized`, and forward `rounding == "stochastic"` (`ValueError`). Delegates `_needs_key`
+  to `self.layer` and delegates static Equinox dataclass fields via `_apply._unwrap_layer(self)` (never forwarding
+  dynamic array leaves such as `.weight`/`.bias`). Implements
+  `_call_batched(x, *, key=None, inference=None, site=0, flatten_leading=False)` to quantize the full multi-dimensional
+  activation tensor once before dispatching `self.layer` via `_apply_module_last_dim` (`flatten_leading=True`) or
+  `_apply_linear` (`flatten_leading=False`), and `__call__` for direct unmapped callers (`eqx.nn.Conv` or 1D vectors).
+- `[_quantize.py:AttentionActQuant]` (re-exported in `meristax.core.layers.__all__`): `lignax`-free 4-field `eqx.Module`
+  (`_is_attention_act_quant = True`, `q`/`k`/`v`/`probs` tagged `"quant.activation"` + `"quant.activation.<site>"`,
+  defaulting to `None`). Rejects all-`None` `(q, k, v, probs)` and forward `rounding == "stochastic"` (`ValueError`).
+- `[_quantize.py:_apply_act_quant]` (not re-exported): dispatches calibration probes (`_is_calibration_probe`, passing
+  `valid_mask`), `LearnedQuantizer` (passing `n_group` when given without importing `lignax`), and standard quantizers.
+
 ### Attention and rotary
 
 - `[attention.py:Attention]`: multi-head self-attention.
   - Constructor:
     `Attention(dim, num_heads, *, key, qkv_bias, proj_bias, qk_norm, attn_drop, proj_drop, norm_layer, eps, implementation="xla", weight_init="default")`.
+    Declares `act_quant: AttentionActQuant | None` (initialized to `None`, zero PyTree leaves on float models).
   - Call: `__call__(x (..., seq, dim), key=None, inference=None, mask=None, rotary=None)`. `key=None` is valid only
     under `inference=True`.
   - Rotary factors are applied after the optional q/k norms.
 - `[attention.py:CrossAttention]`: multi-head attention from query tokens to separate context tokens. Not registered.
   - Constructor: `CrossAttention(dim, num_heads, *, key, kv_dim=dim, internal_dim=dim, implementation="xla")`. Linear
     fields `q` (`dim -> internal_dim`), `k` and `v` (`kv_dim -> internal_dim`) and `proj` (`internal_dim -> dim`), all
-    with biases. `head_dim` is a property, `internal_dim // num_heads`.
+    with biases, plus `act_quant: AttentionActQuant | None` (initialized to `None`). `head_dim` is a property,
+    `internal_dim // num_heads`.
   - Call:
     `__call__(x (query, dim), context (key, kv_dim), *, values=None, rotary=None, key_rotary=None, key_mask=None, bias=None, key=None, inference=True) -> (query, dim)`.
     Unbatched; batch with `vmap`. `context` holds the keys and `values` defaults to it. `rotary` rotates the projected
     queries and `key_rotary` the projected keys, each unscaled. `key_mask` uses `True` for keys to attend to and `bias`
     is an additive logit bias; both broadcast to `(heads, query, key)`. It has no dropout; `key` and `inference` go to
     the four projections and reach only those replaced by layers that need them.
+- `[attention.py:_unfused_dot_product_attention]`: internal unfused XLA SDPA helper shared strictly by `Attention`,
+  `CrossAttention`, and `finetune.peft.prefix.PrefixAttention`, applying optional `act_quant.{q,k,v,probs}` while
+  preserving string-identical StableHLO when `act_quant is None`.
 - `[attention.py:AttentionBlock]`: pre-norm transformer block that computes
   `x + drop_path(ls1(postnorm(attn(prenorm(x)))))`, then `x + drop_path(ls2(mlp(norm(x))))`. `postnorm` is a norm only
   when `post_attention_norm=True`, and `Identity` otherwise.
@@ -71,11 +96,15 @@ names that are not re-exported there.
     `key=None` is valid only under `inference=True`. `rotary` is read from `**kwargs`.
   - Its sublayers are resolved by name through `get_attn`, `get_ffn`, `get_norm` and `get_act`.
 - `[attention.py:with_attention_implementation]`: returns the model with every module that has an `implementation` field
-  switched to `"xla"` or `"cudnn"`. Parameters are unchanged.
+  switched to `"xla"` or `"cudnn"`. Parameters are unchanged; switching to `"cudnn"` raises `ValueError` if any module
+  has an active `act_quant`.
 - `[attention.py:AttentionImplementation]`: `Literal["xla", "cudnn"]`. Not re-exported.
 - `[attention.py:chunked_attention]`: memory-bounded XLA attention over `(*leading, heads, seq, head_dim)` supporting
   native GQA/MQA (`q_heads % kv_heads == 0`), key-only and query-indexed masks, float32 logit/softmax accumulation cast
-  to `v.dtype`, `query_len <= chunk_size` fast-path bypass, zero-pad skip on divisible buckets, and `jax.checkpoint`
+  to `v.dtype`, `query_len <= chunk_size` fast-path bypass, zero-pad skip on divisible buckets, optional
+  `act_quant: AttentionActQuant | None = None` (quantizing `q`/`k`/`v` once outside `jax.lax.map`, reshaping 5D GQA
+  `weights` to 4D around `act_quant.probs`, masking padded tail rows when `pad_q > 0`, passing concrete full logical
+  `n_group`, and rejecting `DynamicQuantizer(Tensor())` or query-axis-varying `probs` scales), and `jax.checkpoint`
   rematerialization strictly when `inference is False`. Not re-exported.
 - `[attention.py:_fused_attention]`: internal cuDNN path, a wrapper around `jax.nn.dot_product_attention` accepting
   optional `scale: float | None = None`. Instead of a mask, `key_value_seq_lengths` (broadcast to the leading shape
@@ -96,7 +125,8 @@ names that are not re-exported there.
 - `[ffn.py:Mlp]`:
   `Mlp(in_dim, *, key, out_dim, hidden_dim, act_layer="gelu", norm_layer=None, dropout_rate, bias, eps, weight_init="default")`.
   It computes `fc1 -> act -> optional norm -> dropout -> fc2 -> dropout`, with an optional `mask` of shape
-  `(seqlen, 1)`.
+  `(seqlen, 1)`. Implements `_one_sided_input_children()` returning `("fc2",)` iff
+  `isinstance(self.norm, eqx.nn.Identity)` and `is_one_sided_activation(self.act_layer)`, else `()`.
 - `[ffn.py:LinearStack]`:
   `LinearStack(in_features, hidden_features, out_features, num_layers, *, key, act_layer="relu")`. Linear layers in
   `layers`, with the activation between them, applied over the last axis of an input of any rank. It has no dropout or
@@ -245,7 +275,9 @@ Not re-exported from `meristax.core.layers.__all__`; import from `meristax.core.
   - Inputs must be bfloat16 or float16, or `ValueError` is raised.
   - Head widths must be multiples of 8 and at most 128 under `implementation="cudnn"`, validated immediately after the
     dtype check (`ValueError` otherwise).
-  - `[attention.py:_check_cudnn_dropout]` rejects attention dropout that is active.
+  - `[attention.py:_check_cudnn_dropout]` rejects attention dropout that is active, and
+    `[attention.py:_check_cudnn_act_quant]` rejects `implementation="cudnn"` when `act_quant is not None` (`ValueError`
+    naming `with_attention_implementation(model, "xla")`).
   - The cuDNN path cannot be exported with jax2onnx (per the `with_attention_implementation` docstring).
 - `[attention.py:AttentionBlock.__init__]`: does not pass `implementation` to `attn_layer`, so a newly built block uses
   the XLA path. Use `with_attention_implementation` to switch it afterwards.
@@ -267,21 +299,24 @@ Not re-exported from `meristax.core.layers.__all__`; import from `meristax.core.
 ### PRNG keys and drop-path
 
 - Layers called on vectors go through `[_apply.py:_apply_linear]` (nested `vmap`) or
-  `[_apply.py:_apply_module_last_dim]` (leading axes flattened), which keep the program each call site traced before. A
-  layer with a truthy `_needs_key` attribute is instead called as `module(v, key=k, inference=inference)` with one key
-  per vector, split from `site_key(key, site, inference=inference)` where `key` is the calling method's own key; without
-  a key, or under `inference=True`, it gets only `inference`. Threaded hosts: `Attention` (`qkv` site 0 through
-  `_project_qkv(x, *, key=None, inference=None)`, `proj` site 1), `CrossAttention` (`q`, `k`, `v`, `proj`: 0 to 3),
-  `Mlp`, `SwiGlu`, `SwiGluFused`, `DINOHead`, `Mamba2Mixer` and `LinearStack` (layer `i` at site `i`).
-  `[_apply.py:_apply_layers]` applies a layer, or each layer of an `eqx.nn.Sequential`, through `_apply_linear` with
-  layer `i` at site `i`, for hosts holding small position MLPs or projection stacks. `[_apply.py:_call_vector_module]`
-  invokes a 1D vector module with `key`/`inference` only when `_needs_key` is truthy (shared by `ClippableLinear` and
-  `finetune/peft/_common.py:call_base`). `[_apply.py:_unwrap_layer]` follows `.base`/`.layer` for both NaFlex patch
-  projection and `[_apply.py:_layer_compute_dtype]`, which delegates to
-  `meristax.core._quantize.logical_weight_dtype(module.weight)` so tower entry casts work across float, PEFT, and
-  quantized layers without importing `lignax` or `finetune`. The `meristax.finetune` heads, adapter modules and PEFT
-  wrappers set `_needs_key` when they or a layer they wrap use dropout, so these hosts hand them the key and mode to
-  pass on.
+  `[_apply.py:_apply_module_last_dim]` (leading axes flattened), which keep the program each call site traced before.
+  Both check `batched = getattr(module, "_call_batched", None)` gated on `getattr(module, "_is_batched_dispatch", True)`
+  ahead of `_needs_key` and 1D `jax.vmap`, passing `flatten_leading=False` from `_apply_linear` and
+  `flatten_leading=True` from `_apply_module_last_dim` (used by `ActQuantized`, `_ResolvedLayer`, `ClippableLinear`, and
+  vector heads with quantized activations). A layer with a truthy `_needs_key` attribute is instead called as
+  `module(v, key=k, inference=inference)` with one key per vector, split from `site_key(key, site, inference=inference)`
+  where `key` is the calling method's own key; without a key, or under `inference=True`, it gets only `inference`.
+  Threaded hosts: `Attention` (`qkv` site 0 through `_project_qkv(x, *, key=None, inference=None)`, `proj` site 1),
+  `CrossAttention` (`q`, `k`, `v`, `proj`: 0 to 3), `Mlp`, `SwiGlu`, `SwiGluFused`, `DINOHead`, `Mamba2Mixer` and
+  `LinearStack` (layer `i` at site `i`). `[_apply.py:_apply_layers]` applies a layer, or each layer of an
+  `eqx.nn.Sequential`, through `_apply_linear` with layer `i` at site `i`, for hosts holding small position MLPs or
+  projection stacks. `[_apply.py:_call_vector_module]` invokes a 1D vector module with `key`/`inference` only when
+  `_needs_key` is truthy (shared by `ClippableLinear` and `finetune/peft/_common.py:call_base`).
+  `[_apply.py:_unwrap_layer]` follows `.base`/`.layer` for both NaFlex patch projection and
+  `[_apply.py:_layer_compute_dtype]`, which delegates to `meristax.core._quantize.logical_weight_dtype(module.weight)`
+  so tower entry casts work across float, PEFT, and quantized layers without importing `lignax` or `finetune`. The
+  `meristax.finetune` heads, adapter modules and PEFT wrappers set `_needs_key` when they or a layer they wrap use
+  dropout, so these hosts hand them the key and mode to pass on.
 - `[attention.py:CrossAttention.__call__]` takes `key=None` and uses it only for projections that need it.
 - `[attention.py:Attention.__call__]`, `[attention.py:AttentionBlock.__call__]`, `[ffn.py:Mlp.__call__]`,
   `[ffn.py:SwiGlu.__call__]`, `[ffn.py:SwiGluFused.__call__]`, `[generic.py:Residual.__call__]`,

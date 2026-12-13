@@ -14,13 +14,19 @@ from jaxtyping import PRNGKeyArray
 from meristax.core._quantize import (
     REMAT_SAVE_NAME,
     has_quantized_nodes,
-    has_unwrapped_quantized_nodes,
+    has_unwrapped_quantized_weights,
+    is_activation_quantizer,
     is_quantized_weight,
     is_resolution_wrapper,
     require_unpacked_qarray,
     resolve_unwrapped,
 )
 from meristax.core.implicit import DEQBlock, DEQCell
+from meristax.core.layers._apply import (
+    _apply_linear,
+    _apply_module_last_dim,
+    _unwrap_layer,
+)
 
 _LEAF_TREEDEF = jtu.tree_structure(0)
 
@@ -50,14 +56,47 @@ class _ResolvedLayer(eqx.Module):
     def __getattr__(self, name: str) -> Any:
         if name.startswith("__") and name.endswith("__"):
             raise AttributeError(name)
-        layer = object.__getattribute__(self, "layer")
-        if dataclasses.is_dataclass(layer):
-            for field in dataclasses.fields(layer):
+        inner = _unwrap_layer(object.__getattribute__(self, "layer"))
+        if dataclasses.is_dataclass(inner):
+            for field in dataclasses.fields(inner):
                 if field.name == name and field.metadata.get("static", False):
-                    return getattr(layer, name)
+                    return getattr(inner, name)
         raise AttributeError(
             f"{type(self).__name__!r} object has no attribute {name!r}"
         )
+
+    def _call_batched(
+        self,
+        x: jax.Array,
+        *,
+        key: Any = None,
+        inference: bool | None = None,
+        site: int = 0,
+        flatten_leading: bool = False,
+    ) -> jax.Array:
+        dyn, stat = eqx.partition((self.layer, self.quant_key, x, key), eqx.is_array)
+
+        def _run(d: Any) -> jax.Array:
+            d = jax.lax.optimization_barrier(d)
+            lyr, qk, cx, ckey = eqx.combine(d, stat)
+            resolved_lyr = resolve_unwrapped(
+                lyr,
+                key=qk,
+                partition_axes=self.partition_axes,
+                prefix=self.prefix,
+            )
+            if flatten_leading:
+                return _apply_module_last_dim(
+                    resolved_lyr, cx, key=ckey, inference=inference, site=site
+                )
+            return _apply_linear(
+                resolved_lyr, cx, key=ckey, inference=inference, site=site
+            )
+
+        return jax.checkpoint(
+            _run,
+            policy=jax.checkpoint_policies.save_only_these_names(REMAT_SAVE_NAME),
+        )(dyn)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         dyn, stat = eqx.partition(
@@ -85,7 +124,7 @@ def _should_select_node(node: Any) -> bool:
     return (
         bool(getattr(node, "_reads_base_weight", False))
         or isinstance(node, (eqx.nn.Linear, eqx.nn.Conv))
-    ) and has_unwrapped_quantized_nodes(node)
+    ) and has_unwrapped_quantized_weights(node)
 
 
 def _stash_selected_projections(
@@ -100,7 +139,12 @@ def _stash_selected_projections(
             idx = len(selected)
             selected.append((None, node))
             return _SelectedSlot(idx)
-        if node is None or is_quantized_weight(node) or eqx.is_array(node):
+        if (
+            node is None
+            or is_quantized_weight(node)
+            or is_activation_quantizer(node)
+            or eqx.is_array(node)
+        ):
             return node
         if isinstance(node, (DEQBlock, DEQCell)):
             allow_select = False
@@ -153,14 +197,14 @@ def call_resolved[M: eqx.Module, R](
         return fn(model)
 
     require_unpacked_qarray(model)
-    if not has_unwrapped_quantized_nodes(model):
+    if not has_unwrapped_quantized_weights(model):
         return fn(model)
 
     if not checkpoint:
         return fn(resolve_unwrapped(model, key=key, partition_axes=partition_axes))
 
     stashed, selected = _stash_selected_projections(model)
-    if has_quantized_nodes(stashed):
+    if has_unwrapped_quantized_weights(stashed):
         stashed = resolve_unwrapped(stashed, key=key, partition_axes=partition_axes)
 
     if not selected:

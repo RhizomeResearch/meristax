@@ -14,7 +14,11 @@ from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
 from meristax.core._prng import split_optional_key
 from meristax.core.layers._apply import _apply_linear, _layer_compute_dtype
-from meristax.core.layers.attention import chunked_attention
+from meristax.core.layers._quantize import AttentionActQuant, _apply_act_quant
+from meristax.core.layers.attention import (
+    _validate_chunked_probs_quantizer,
+    chunked_attention,
+)
 from meristax.core.layers.norm import rms_norm
 from meristax.core.layers.rotary import (
     RotaryFactors,
@@ -206,6 +210,7 @@ def _block_local_sliding_attention(
     sliding_window: int,
     block_size: int,
     inference: bool | None,
+    act_quant: AttentionActQuant | None = None,
 ) -> jax.Array:
     """Bidirectional inclusive sliding-window attention in ``O(L * (Bq + 2W))`` memory."""
     _check_inference_flag(inference)
@@ -216,6 +221,17 @@ def _block_local_sliding_attention(
     num_blocks = (seq_len + block_size - 1) // block_size
     padded_len = num_blocks * block_size
     pad_right = padded_len - seq_len
+
+    probs_n_group: int | None = None
+    if act_quant is not None:
+        concrete_dims = all(type(d) is int for d in (q_heads, seq_len, win_len))
+        total_elements = q_heads * seq_len * win_len if concrete_dims else None
+        probs_n_group = _validate_chunked_probs_quantizer(
+            act_quant.probs, total_elements=total_elements
+        )
+        q = _apply_act_quant(act_quant.q, q)
+        k = _apply_act_quant(act_quant.k, k)
+        v = _apply_act_quant(act_quant.v, v)
 
     if pad_right > 0:
         q_pad = jnp.pad(q, ((0, 0), (0, pad_right), (0, 0)))
@@ -250,6 +266,19 @@ def _block_local_sliding_attention(
             "hgqd,hkd->hgqk", q_block, k_win, preferred_element_type=jnp.float32
         )
         weights = jax.nn.softmax(logits, axis=-1, where=allowed).astype(v_win.dtype)
+        if act_quant is not None and act_quant.probs is not None:
+            weights_3d = weights.reshape(q_heads, block_size, win_len)
+            valid_mask = allowed.reshape(1, block_size, win_len)
+            if pad_right > 0:
+                q_valid = (start + q_offsets[:, 0]) < seq_len
+                valid_mask = valid_mask & q_valid[None, :, None]
+            weights_3d = _apply_act_quant(
+                act_quant.probs,
+                weights_3d,
+                n_group=probs_n_group,
+                valid_mask=valid_mask,
+            )
+            weights = weights_3d.reshape(kv_heads, groups, block_size, win_len)
         return jnp.einsum("hgqk,hkd->hgqd", weights, v_win)
 
     body = jax.checkpoint(attend_block) if inference is False else attend_block
@@ -268,6 +297,7 @@ class TextAttention(eqx.Module):
     q_norm: eqx.nn.RMSNorm
     k_norm: eqx.nn.RMSNorm
     v_norm: eqx.nn.RMSNorm
+    act_quant: AttentionActQuant | None
     num_heads: int = eqx.field(static=True)
     num_kv_heads: int = eqx.field(static=True)
     head_dim: int = eqx.field(static=True)
@@ -317,6 +347,7 @@ class TextAttention(eqx.Module):
         self.v_norm = eqx.nn.RMSNorm(
             head_dim, eps=rms_norm_eps, use_weight=False, use_bias=False
         )
+        self.act_quant = None
 
     def __call__(
         self,
@@ -356,6 +387,7 @@ class TextAttention(eqx.Module):
                     chunk_size=seq_len,
                     scale=1.0,
                     inference=inference,
+                    act_quant=self.act_quant,
                 )
             else:
                 attn_out = _block_local_sliding_attention(
@@ -366,6 +398,7 @@ class TextAttention(eqx.Module):
                     sliding_window=w,
                     block_size=bq,
                     inference=inference,
+                    act_quant=self.act_quant,
                 )
         else:
             attn_out = chunked_attention(
@@ -376,6 +409,7 @@ class TextAttention(eqx.Module):
                 chunk_size=self.full_attention_chunk_size,
                 scale=1.0,
                 inference=inference,
+                act_quant=self.act_quant,
             )
 
         merged = jnp.swapaxes(attn_out, 0, 1).reshape(seq_len, -1)

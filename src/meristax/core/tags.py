@@ -112,6 +112,12 @@ CANONICAL_TAGS: tuple[str, ...] = (
     "quant.scale",
     "quant.zero_point",
     "quant.frozen",
+    "quant.activation",
+    "quant.activation.input",
+    "quant.activation.q",
+    "quant.activation.k",
+    "quant.activation.v",
+    "quant.activation.probs",
 )
 
 

@@ -1,4 +1,4 @@
-"""Export EmbeddingGemma 2 into modular opset-18 float32 ONNX graphs via jax2onnx."""
+"""Export EmbeddingGemma 2 into modular float or quantized ONNX graphs via meristax.onnx."""
 
 from __future__ import annotations
 
@@ -14,18 +14,15 @@ if __name__ == "__main__":
 import argparse
 import math
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from meristax.core._quantize import (
-    has_quantized_nodes,
-    has_unwrapped_quantized_nodes,
-    is_resolution_wrapper,
-)
+import meristax.onnx as mxonnx
+from meristax.core._quantize import has_quantized_nodes
 from meristax.multimodal.models.embeddinggemma2.audio import EmbeddingGemma2AudioTower
 from meristax.multimodal.models.embeddinggemma2.model import (
     EmbeddingGemma2,
@@ -34,72 +31,54 @@ from meristax.multimodal.models.embeddinggemma2.model import (
 )
 from meristax.multimodal.models.embeddinggemma2.vision import EmbeddingGemma2VisionTower
 from meristax.multimodal.preprocessing import EmbeddingGemma2PreprocessingSpec
-from meristax.serialization import from_pretrained
+from meristax.serialization import from_pretrained, inspect_checkpoint
 
-_PROTOBUF_EXTERNAL_DATA_THRESHOLD = (2 * 1024**3) - (64 * 1024**2)
 _DEFAULT_SPEC = EmbeddingGemma2PreprocessingSpec()
 _ONNX_OPSET = 18
 
 
-def _has_resolution_wrapper(tree: Any) -> bool:
-    found = False
-
-    def inspect(node: Any) -> Any:
-        nonlocal found
-        if is_resolution_wrapper(node):
-            found = True
-        return node
-
-    jax.tree.map(inspect, tree, is_leaf=is_resolution_wrapper)
-    return found
-
-
-def _has_cudnn_attention(model: eqx.Module) -> bool:
-    found = False
-
-    def is_attn_node(node: Any) -> bool:
-        return isinstance(node, eqx.Module) and hasattr(node, "implementation")
-
-    def inspect(node: Any) -> Any:
-        nonlocal found
-        if is_attn_node(node) and getattr(node, "implementation", None) == "cudnn":
-            found = True
-        return node
-
-    jax.tree.map(inspect, model, is_leaf=is_attn_node)
-    return found
-
-
-def validate_exportable_model(model: EmbeddingGemma2) -> None:
-    """Reject cuDNN attention, quantized leaves, and non-float32 weights before tracing."""
-    if _has_cudnn_attention(model):
-        raise ValueError(
-            "EmbeddingGemma 2 ONNX export requires implementation='xla'; "
-            "switch cuDNN attention modules back via "
-            "`with_attention_implementation(model, 'xla')` before exporting."
-        )
-    if (
-        has_quantized_nodes(model)
-        or has_unwrapped_quantized_nodes(model)
-        or _has_resolution_wrapper(model)
-    ):
-        raise ValueError(
-            "Quantized or quantization-wrapped leaves cannot be exported to "
-            "float32 opset-18 ONNX graphs; export a float32 model instead."
-        )
-    bad_dtypes = sorted(
-        {
-            str(leaf.dtype)
-            for leaf in jax.tree.leaves(model)
-            if eqx.is_inexact_array(leaf) and leaf.dtype != jnp.float32
-        }
+def validate_exportable_model(
+    model: EmbeddingGemma2,
+    *,
+    profile: Literal["auto", "plain_onnx", "onnx_qdq", "ort_cpu"] = "plain_onnx",
+    opset: int = _ONNX_OPSET,
+) -> None:
+    """Validate EmbeddingGemma 2 against ``meristax.onnx`` profile and opset guards."""
+    check_profile: mxonnx.OnnxProfileName = (
+        "plain_onnx" if profile == "auto" else profile
     )
-    if bad_dtypes:
-        raise ValueError(
-            "EmbeddingGemma 2 opset-18 ONNX export requires float32 parameters "
-            f"(found {', '.join(bad_dtypes)}); load or cast the model with "
-            "dtype=jnp.float32 before exporting."
+    report = mxonnx.validate_onnx_profile(
+        model,
+        check_profile,
+        opset=opset,
+        allow_unconverted=False,
+    )
+    non_bf16_conv_issues = [
+        issue for issue in report.issues if issue.code != "bf16_conv_opset"
+    ]
+    if non_bf16_conv_issues:
+        report.raise_for_issues()
+    if not has_quantized_nodes(model) and opset < 22:
+        bad_dtypes = sorted(
+            {
+                str(leaf.dtype)
+                for leaf in jax.tree.leaves(model)
+                if eqx.is_inexact_array(leaf) and leaf.dtype != jnp.float32
+            }
         )
+        if bad_dtypes:
+            raise ValueError(
+                f"EmbeddingGemma 2 opset-{opset} ONNX export requires float32 parameters "
+                f"(found {', '.join(bad_dtypes)}); load or cast the model with "
+                "dtype=jnp.float32 before exporting."
+            )
+    report.raise_for_issues()
+
+
+def _load_local_checkpoint(ckpt_dir: Path) -> Any:
+    info = inspect_checkpoint(ckpt_dir)
+    load_dtype = None if info.quantization is not None else jnp.float32
+    return from_pretrained(ckpt_dir, dtype=load_dtype, inference_mode=True)
 
 
 def _load_model_for_export(
@@ -111,7 +90,7 @@ def _load_model_for_export(
     local = Path(source).expanduser()
     if local.is_dir():
         if (local / "config.json").is_file():
-            loaded = from_pretrained(local, dtype=jnp.float32, inference_mode=True)
+            loaded = _load_local_checkpoint(local)
             if not isinstance(loaded, EmbeddingGemma2):
                 raise TypeError(
                     f"Expected an EmbeddingGemma2 checkpoint at {local}, got {type(loaded).__name__}."
@@ -143,9 +122,7 @@ def _load_model_for_export(
             )
 
         def load_component(mod: str) -> Any:
-            return from_pretrained(
-                resolve_sub(mod), dtype=jnp.float32, inference_mode=True
-            )
+            return _load_local_checkpoint(resolve_sub(mod))
     elif source == "RhizomeResearch/embeddinggemma-2":
         return embeddinggemma2(
             pretrained=True,
@@ -208,46 +185,32 @@ def _assemble_component_model(
     return model
 
 
-def _save_onnx_proto(model_proto: Any, output_path: Path) -> None:
-    import onnx
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    if model_proto.ByteSize() >= _PROTOBUF_EXTERNAL_DATA_THRESHOLD:
-        data_name = f"{output_path.name}.data"
-        onnx.save_model(
-            model_proto,
-            str(output_path),
-            save_as_external_data=True,
-            all_tensors_to_one_file=True,
-            location=data_name,
-        )
-    else:
-        onnx.save_model(model_proto, str(output_path))
-    onnx.checker.check_model(str(output_path))
-
-
 def _export_graph(
-    fn: Any,
+    model: EmbeddingGemma2,
+    fn: Callable[..., Any],
     *,
     specs: list[Any],
     input_names: list[str],
     output_names: list[str],
     model_name: str,
     output_path: Path,
+    profile: Literal["auto", "plain_onnx", "onnx_qdq", "ort_cpu"],
+    opset: int,
     dynamic_batch: bool,
     verify_ort: bool,
     sample_inputs: tuple[np.ndarray, ...],
 ) -> None:
-    import jax2onnx
-
     try:
-        proto = jax2onnx.to_onnx(
+        mxonnx.export_onnx(
+            model,
             fn,
             inputs=specs,
-            opset=_ONNX_OPSET,
-            model_name=model_name,
+            output_path=output_path,
+            profile=profile,
+            opset=opset,
             input_names=input_names,
             output_names=output_names,
+            model_name=model_name,
         )
     except Exception as exc:
         if dynamic_batch:
@@ -259,29 +222,26 @@ def _export_graph(
             ) from exc
         raise
 
-    _save_onnx_proto(proto, output_path)
     print(f"Exported {output_path} ({output_path.stat().st_size} bytes)", flush=True)
 
     if verify_ort:
-        import onnxruntime as ort
-
-        sess = ort.InferenceSession(
-            str(output_path), providers=["CPUExecutionProvider"]
+        batches = [sample_inputs]
+        if dynamic_batch:
+            batches.append(tuple(arr[:1] for arr in sample_inputs))
+        report = mxonnx.verify_onnx(
+            output_path,
+            model,
+            fn,
+            batches,
         )
-        jax_out = np.asarray(jax.jit(fn)(*tuple(jnp.asarray(a) for a in sample_inputs)))
-        ort_inputs = {
-            name: arr for name, arr in zip(input_names, sample_inputs, strict=True)
-        }
-        (ort_out,) = sess.run(output_names, ort_inputs)
-        max_diff = float(np.max(np.abs(jax_out - ort_out)))
+        max_diff = max(
+            (stat.max_abs_diff for stat in report.opt_off_vs_jax), default=0.0
+        )
         print(
-            f"Verified {output_path.name} on ORT CPU: max_abs_diff={max_diff:.3e}",
+            f"Verified {output_path.name} on ORT CPU (profile={report.profile}): "
+            f"max_abs_diff={max_diff:.3e}",
             flush=True,
         )
-        if not np.allclose(ort_out, jax_out, atol=1e-4, rtol=0.0):
-            raise AssertionError(
-                f"ORT parity failed for {output_path.name}: max_abs_diff={max_diff:.3e} > 1e-4."
-            )
 
 
 def export_embeddinggemma2_onnx(
@@ -294,11 +254,13 @@ def export_embeddinggemma2_onnx(
     vision_budget: int = 280,
     audio_frames: int = 512,
     truncate_dim: int | None = None,
+    profile: Literal["auto", "plain_onnx", "onnx_qdq", "ort_cpu"] = "auto",
+    opset: int = _ONNX_OPSET,
     verify_ort: bool = False,
 ) -> list[Path]:
-    """Export requested EmbeddingGemma 2 modules to opset-18 float32 ONNX files."""
+    """Export requested EmbeddingGemma 2 modules to ONNX files via ``meristax.onnx``."""
     modalities = _normalize_modalities(modalities)
-    validate_exportable_model(model)
+    validate_exportable_model(model, profile=profile, opset=opset)
     model = eqx.nn.inference_mode(model)
 
     if batch_size == "dynamic":
@@ -357,11 +319,13 @@ def export_embeddinggemma2_onnx(
         patch_dim = 3 * model.vision_tower.patch_size * model.vision_tower.patch_size
 
         def vision_fn(
-            pixel_values: jax.Array, pixel_position_ids: jax.Array
+            m: EmbeddingGemma2,
+            pixel_values: jax.Array,
+            pixel_position_ids: jax.Array,
         ) -> jax.Array:
-            return jax.vmap(
-                lambda pv, pos: model.encode_vision(pv, pos, inference=True)
-            )(pixel_values, pixel_position_ids)
+            return jax.vmap(lambda pv, pos: m.encode_vision(pv, pos, inference=True))(
+                pixel_values, pixel_position_ids
+            )
 
         pv_sample = rng.random((concrete_batch, n_patches, patch_dim), dtype=np.float32)
         max_soft_side = model.vision_tower.position_embedding_size // k
@@ -397,6 +361,7 @@ def export_embeddinggemma2_onnx(
         ).copy()
         vision_path = output_dir / "vision_encoder.onnx"
         _export_graph(
+            model,
             vision_fn,
             specs=[
                 jax.ShapeDtypeStruct((batch_axis, n_patches, patch_dim), jnp.float32),
@@ -406,6 +371,8 @@ def export_embeddinggemma2_onnx(
             output_names=["vision_embeds"],
             model_name="embeddinggemma2_vision_encoder",
             output_path=vision_path,
+            profile=profile,
+            opset=opset,
             dynamic_batch=dynamic_batch,
             verify_ort=verify_ort,
             sample_inputs=(pv_sample, pos_sample),
@@ -419,9 +386,11 @@ def export_embeddinggemma2_onnx(
             )
         mel_bins = model.audio_tower.num_mel_bins
 
-        def audio_fn(audio_features: jax.Array, audio_mask: jax.Array) -> jax.Array:
+        def audio_fn(
+            m: EmbeddingGemma2, audio_features: jax.Array, audio_mask: jax.Array
+        ) -> jax.Array:
             return jax.vmap(
-                lambda feat, m: model.encode_audio(feat, m, inference=True)
+                lambda feat, mask: m.encode_audio(feat, mask, inference=True)
             )(audio_features, audio_mask)
 
         feat_sample = rng.standard_normal(
@@ -433,6 +402,7 @@ def export_embeddinggemma2_onnx(
             mask_sample[:, -4:] = False
         audio_path = output_dir / "audio_encoder.onnx"
         _export_graph(
+            model,
             audio_fn,
             specs=[
                 jax.ShapeDtypeStruct((batch_axis, audio_frames, mel_bins), jnp.float32),
@@ -442,6 +412,8 @@ def export_embeddinggemma2_onnx(
             output_names=["audio_embeds"],
             model_name="embeddinggemma2_audio_encoder",
             output_path=audio_path,
+            profile=profile,
+            opset=opset,
             dynamic_batch=dynamic_batch,
             verify_ort=verify_ort,
             sample_inputs=(feat_sample, mask_sample),
@@ -490,15 +462,18 @@ def export_embeddinggemma2_onnx(
 
     if modalities == ("text",):
 
-        def text_fn(input_ids: jax.Array, attention_mask: jax.Array) -> jax.Array:
+        def text_fn(
+            m: EmbeddingGemma2, input_ids: jax.Array, attention_mask: jax.Array
+        ) -> jax.Array:
             return jax.vmap(
-                lambda ids, m: model.encode_text(
-                    ids, m, truncate_dim=truncate_dim, inference=True
+                lambda ids, mask: m.encode_text(
+                    ids, mask, truncate_dim=truncate_dim, inference=True
                 )
             )(input_ids, attention_mask)
 
         text_path = output_dir / "text_model.onnx"
         _export_graph(
+            model,
             text_fn,
             specs=[
                 jax.ShapeDtypeStruct((batch_axis, text_len), jnp.int32),
@@ -508,6 +483,8 @@ def export_embeddinggemma2_onnx(
             output_names=["embeddings"],
             model_name="embeddinggemma2_text_model",
             output_path=text_path,
+            profile=profile,
+            opset=opset,
             dynamic_batch=dynamic_batch,
             verify_ort=verify_ort,
             sample_inputs=(ids_sample, attn_sample),
@@ -604,7 +581,7 @@ def export_embeddinggemma2_onnx(
                 ]
             )
 
-        def fusion_fn(*args: jax.Array) -> jax.Array:
+        def fusion_fn(m: EmbeddingGemma2, *args: jax.Array) -> jax.Array:
             input_ids, attention_mask = args[0], args[1]
             cursor = 2
             v_emb = v_mask = vid_emb = vid_mask = a_emb = a_mask = None
@@ -624,7 +601,7 @@ def export_embeddinggemma2_onnx(
                 ae: jax.Array | None,
                 am: jax.Array | None,
             ) -> jax.Array:
-                return model.encode_with_embeds(
+                return m.encode_with_embeds(
                     ids,
                     mask,
                     vision_embeds=ve,
@@ -650,12 +627,15 @@ def export_embeddinggemma2_onnx(
 
         fusion_path = output_dir / "text_fusion.onnx"
         _export_graph(
+            model,
             fusion_fn,
             specs=specs,
             input_names=input_names,
             output_names=["embeddings"],
             model_name="embeddinggemma2_text_fusion",
             output_path=fusion_path,
+            profile=profile,
+            opset=opset,
             dynamic_batch=dynamic_batch,
             verify_ort=verify_ort,
             sample_inputs=tuple(samples),
@@ -744,9 +724,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional Matryoshka output width applied inside the graph.",
     )
     parser.add_argument(
+        "--profile",
+        default="auto",
+        choices=("auto", "plain_onnx", "onnx_qdq", "ort_cpu"),
+        help="ONNX export profile (default: auto).",
+    )
+    parser.add_argument(
+        "--opset",
+        type=_parse_positive_int,
+        default=_ONNX_OPSET,
+        help=f"Target ONNX opset version (default: {_ONNX_OPSET}).",
+    )
+    parser.add_argument(
         "--verify-ort",
         action="store_true",
-        help="Run ONNX Runtime CPU parity verification (atol=1e-4, rtol=0).",
+        help="Run dual-pass ONNX Runtime CPU verification.",
     )
     return parser.parse_args(argv)
 
@@ -768,6 +760,8 @@ def main(argv: list[str] | None = None) -> None:
         vision_budget=args.vision_budget,
         audio_frames=args.audio_frames,
         truncate_dim=args.truncate_dim,
+        profile=args.profile,
+        opset=args.opset,
         verify_ort=args.verify_ort,
     )
 

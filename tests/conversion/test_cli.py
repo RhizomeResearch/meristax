@@ -1031,3 +1031,44 @@ def test_embeddinggemma2_verify_parity_and_onnx_export_helpers(tmp_path, monkeyp
             text_len=8,
             vision_budget=70,
         )
+
+    # CLI --profile and --opset parsing + quantized checkpoint loading (dtype=None) and export
+    parsed_onnx = onnx_script.parse_args(
+        ["--output-dir", str(tmp_path), "--profile", "plain_onnx", "--opset", "21"]
+    )
+    assert parsed_onnx.profile == "plain_onnx"
+    assert parsed_onnx.opset == 21
+
+    import lignax
+
+    import meristax.quantize as mxq
+
+    w8_spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=8, signed=True),
+            scales=(lignax.ScaleLevel(lignax.Channel((-1,)), "float32", True),),
+        ),
+        range=lignax.absmax,
+    )
+    q_text_only = lignax.convert(
+        lignax.prepare(
+            text_only_f32, mxq.weight_plan(text_only_f32, w8_spec, min_in_features=8)
+        )
+    )
+    q_ckpt = tmp_path / "quant_eg2_text"
+    save_model(q_ckpt, q_text_only, q_text_only.model_config)
+    loaded_q = onnx_script._load_model_for_export(
+        str(q_ckpt), revision=None, modalities=("text",)
+    )
+    onnx_script.validate_exportable_model(loaded_q, profile="plain_onnx", opset=18)
+    q_written = onnx_script.export_embeddinggemma2_onnx(
+        loaded_q,
+        output_dir=tmp_path / "onnx_quant_text",
+        modalities=("text",),
+        batch_size=1,
+        text_len=8,
+        profile="auto",
+        opset=18,
+        verify_ort=True,
+    )
+    assert [p.name for p in q_written] == ["text_model.onnx"]
