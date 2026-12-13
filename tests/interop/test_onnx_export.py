@@ -7,6 +7,7 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 import pytest
+from jax.errors import InconclusiveDimensionOperation
 from jax2onnx import to_onnx
 from onnxruntime.capi.onnxruntime_pybind11_state import Fail as OrtFail
 
@@ -309,15 +310,12 @@ def test_image_resize_exports_with_runtime_parity(
     np.testing.assert_allclose(actual, resize(image), rtol=1e-5, atol=1e-5)
 
 
-def test_embeddinggemma2_modular_onnx_seams_and_guards(tmp_path):
-    from models.export_embeddinggemma2_onnx import validate_exportable_model
-
-    from meristax.core.layers import with_attention_implementation
+def _tiny_embeddinggemma2():
     from meristax.multimodal.models import EmbeddingGemma2
 
     # Scale sliding window & chunk sizes down so BOTH dense and multi-chunk
     # block-local jax.lax.map paths run cleanly inside offline CI.
-    model = EmbeddingGemma2(
+    return EmbeddingGemma2(
         text_config={
             "vocab_size": 64,
             "dim": 16,
@@ -368,6 +366,14 @@ def test_embeddinggemma2_modular_onnx_seams_and_guards(tmp_path):
         pad_token_id=0,
         key=jr.PRNGKey(0),
     )
+
+
+def test_embeddinggemma2_modular_onnx_seams_and_guards(tmp_path):
+    from models.export_embeddinggemma2_onnx import validate_exportable_model
+
+    from meristax.core.layers import with_attention_implementation
+
+    model = _tiny_embeddinggemma2()
 
     cudnn_model = with_attention_implementation(model, "cudnn")
     with pytest.raises(ValueError, match="cudnn|xla"):
@@ -467,3 +473,234 @@ def test_embeddinggemma2_modular_onnx_seams_and_guards(tmp_path):
             "audio_mask",
         ],
     )
+
+
+def _jax2onnx_symbolic_batch_bug(reason, raises):
+    # Strict, so the case fails loudly once upstream jax2onnx fixes symbolic
+    # batch ("B") lowering and EmbeddingGemma 2 dynamic-batch export can ship.
+    return pytest.mark.xfail(
+        strict=True,
+        raises=raises,
+        reason=f"jax2onnx 0.19.0 symbolic batch ('B'): {reason}",
+    )
+
+
+@pytest.mark.parametrize(
+    "seam",
+    [
+        "encode_vision",
+        pytest.param(
+            "encode_text_padded_chunk",
+            marks=_jax2onnx_symbolic_batch_bug(
+                "lax.pad passes raw _DimExpr to onnx_ir.Shape in chunked attention",
+                InconclusiveDimensionOperation,
+            ),
+        ),
+        pytest.param(
+            "encode_text_block_local_sliding",
+            marks=_jax2onnx_symbolic_batch_bug(
+                "lax.pad passes raw _DimExpr to onnx_ir.Shape in sliding attention",
+                InconclusiveDimensionOperation,
+            ),
+        ),
+        pytest.param(
+            "encode_audio",
+            marks=_jax2onnx_symbolic_batch_bug(
+                "lax.pad passes raw _DimExpr to onnx_ir.Shape in Conformer context pad",
+                InconclusiveDimensionOperation,
+            ),
+        ),
+        pytest.param(
+            "encode_with_embeds",
+            marks=_jax2onnx_symbolic_batch_bug(
+                "lax.pad passes raw _DimExpr to onnx_ir.Shape in text fusion",
+                InconclusiveDimensionOperation,
+            ),
+        ),
+        pytest.param(
+            "encode_vision_frames",
+            marks=_jax2onnx_symbolic_batch_bug(
+                "lax.scan with scatter_add overrides symbolic axis 0 with scan length F",
+                OrtFail,
+            ),
+        ),
+    ],
+)
+def test_embeddinggemma2_dynamic_batch_onnx_export(seam):
+    model = _tiny_embeddinggemma2()
+    rng = np.random.default_rng(0)
+    gx, gy = np.meshgrid(
+        np.arange(6, dtype=np.int32), np.arange(3, dtype=np.int32), indexing="xy"
+    )
+    grid_18 = np.stack((gx, gy), axis=-1).reshape(18, 2)
+
+    if seam == "encode_vision":
+
+        def fn(pv, pos):
+            return jax.vmap(lambda a, b: model.encode_vision(a, b, inference=True))(
+                pv, pos
+            )
+
+        specs = [
+            jax.ShapeDtypeStruct(("B", 18, 12), jnp.float32),
+            jax.ShapeDtypeStruct(("B", 18, 2), jnp.int32),
+        ]
+        names = ["pixel_values", "pixel_position_ids"]
+
+        def make_samples(b):
+            return (
+                rng.random((b, 18, 12), dtype=np.float32),
+                np.broadcast_to(grid_18[None], (b, 18, 2)).copy(),
+            )
+
+    elif seam == "encode_text_padded_chunk":
+
+        def fn(ids, mask):
+            return jax.vmap(
+                lambda a, b: model.encode_text(a, b, truncate_dim=8, inference=True)
+            )(ids, mask)
+
+        specs = [
+            jax.ShapeDtypeStruct(("B", 6), jnp.int32),
+            jax.ShapeDtypeStruct(("B", 6), jnp.bool_),
+        ]
+        names = ["input_ids", "attention_mask"]
+
+        def make_samples(b):
+            return (
+                rng.integers(3, 50, size=(b, 6), dtype=np.int32),
+                np.ones((b, 6), dtype=bool),
+            )
+
+    elif seam == "encode_text_block_local_sliding":
+
+        def fn(ids, mask):
+            return jax.vmap(
+                lambda a, b: model.encode_text(a, b, truncate_dim=8, inference=True)
+            )(ids, mask)
+
+        specs = [
+            jax.ShapeDtypeStruct(("B", 12), jnp.int32),
+            jax.ShapeDtypeStruct(("B", 12), jnp.bool_),
+        ]
+        names = ["input_ids", "attention_mask"]
+
+        def make_samples(b):
+            return (
+                rng.integers(3, 50, size=(b, 12), dtype=np.int32),
+                np.ones((b, 12), dtype=bool),
+            )
+
+    elif seam == "encode_audio":
+
+        def fn(features, mask):
+            return jax.vmap(lambda a, b: model.encode_audio(a, b, inference=True))(
+                features, mask
+            )
+
+        specs = [
+            jax.ShapeDtypeStruct(("B", 16, 16), jnp.float32),
+            jax.ShapeDtypeStruct(("B", 16), jnp.bool_),
+        ]
+        names = ["audio_features", "audio_mask"]
+
+        def make_samples(b):
+            return (
+                rng.standard_normal((b, 16, 16)).astype(np.float32),
+                np.ones((b, 16), dtype=bool),
+            )
+
+    elif seam == "encode_with_embeds":
+
+        def fn(ids, mask, ve, vm, vide, vidm, ae, am):
+            return jax.vmap(
+                lambda *args: model.encode_with_embeds(
+                    args[0],
+                    args[1],
+                    vision_embeds=args[2],
+                    video_embeds=args[4],
+                    audio_embeds=args[6],
+                    vision_mask=args[3],
+                    video_mask=args[5],
+                    audio_mask=args[7],
+                    inference=True,
+                )
+            )(ids, mask, ve, vm, vide, vidm, ae, am)
+
+        specs = [
+            jax.ShapeDtypeStruct(("B", 12), jnp.int32),
+            jax.ShapeDtypeStruct(("B", 12), jnp.bool_),
+            jax.ShapeDtypeStruct(("B", 2, 16), jnp.float32),
+            jax.ShapeDtypeStruct(("B", 2), jnp.bool_),
+            jax.ShapeDtypeStruct(("B", 2, 16), jnp.float32),
+            jax.ShapeDtypeStruct(("B", 2), jnp.bool_),
+            jax.ShapeDtypeStruct(("B", 3, 16), jnp.float32),
+            jax.ShapeDtypeStruct(("B", 3), jnp.bool_),
+        ]
+        names = [
+            "input_ids",
+            "attention_mask",
+            "vision_embeds",
+            "vision_mask",
+            "video_embeds",
+            "video_mask",
+            "audio_embeds",
+            "audio_mask",
+        ]
+
+        def make_samples(b):
+            ids = np.tile(
+                np.array([[2, 60, 62, 61, 61, 5, 6, 7, 8, 9, 10, 1]], dtype=np.int32),
+                (b, 1),
+            )
+            return (
+                ids,
+                np.ones((b, 12), dtype=bool),
+                rng.standard_normal((b, 2, 16)).astype(np.float32),
+                np.tile(np.array([[True, False]]), (b, 1)),
+                rng.standard_normal((b, 2, 16)).astype(np.float32),
+                np.tile(np.array([[False, True]]), (b, 1)),
+                rng.standard_normal((b, 3, 16)).astype(np.float32),
+                np.tile(np.array([[True, False, True]]), (b, 1)),
+            )
+
+    else:
+        assert seam == "encode_vision_frames"
+
+        def fn(pv, pos):
+            return jax.vmap(
+                lambda p, q: model._encode_vision_frames(p, q, inference=True)[0]
+            )(pv, pos)
+
+        specs = [
+            jax.ShapeDtypeStruct(("B", 2, 18, 12), jnp.float32),
+            jax.ShapeDtypeStruct(("B", 2, 18, 2), jnp.int32),
+        ]
+        names = ["pixel_values", "pixel_position_ids"]
+
+        def make_samples(b):
+            return (
+                rng.random((b, 2, 18, 12), dtype=np.float32),
+                np.broadcast_to(grid_18[None, None], (b, 2, 18, 2)).copy(),
+            )
+
+    proto = to_onnx(
+        fn,
+        inputs=specs,
+        opset=18,
+        input_names=names,
+        output_names=["out"],
+    )
+    onnx.checker.check_model(proto)
+    sess = ort.InferenceSession(
+        proto.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    for batch_size in (1, 3):
+        sample_inputs = make_samples(batch_size)
+        (actual,) = sess.run(
+            ["out"],
+            {name: val for name, val in zip(names, sample_inputs, strict=True)},
+        )
+        expected = np.asarray(jax.jit(fn)(*(jnp.asarray(v) for v in sample_inputs)))
+        assert actual.shape == expected.shape
+        np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
