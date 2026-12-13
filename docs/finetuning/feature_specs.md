@@ -108,12 +108,15 @@ print(mxft.extract_features(model, image, feature_spec=last_two_cls).shape)  # (
 
 ## Padding masks and preprocessing fingerprints
 
-Padded sequence models name their mask argument in `mask_field`—either a top-level argument name (`"padding_mask"`) or a
-dotted attribute path into a structured argument such as a `NamedTuple` (`"inputs.attention_mask"`). By default
+Padded sequence models name their mask argument in `mask_field`—either a top-level argument name (`"padding_mask"`), a
+forwarded keyword argument (`"attn_mask"`), or a dotted attribute path into a structured argument such as a `NamedTuple`
+(`"inputs.attention_mask"`, `"x.valid_mask"` for `NaFlexImage`, including through `PromptedModel` wrappers). By default
 `mask_polarity="padding"` treats nonzero/`True` entries as padding; set `mask_polarity="valid"` when `True` marks real
-tokens (as in `EmbeddingGemma2Input.attention_mask`). A `preprocessing_fingerprint` binds the spec to one tokenizer or
-image pipeline; extraction then requires the same `observed_preprocessing_fingerprint` (or a
-`model.preprocessing_fingerprint` attribute):
+tokens (as in `EmbeddingGemma2Input.attention_mask` or `NaFlexImage.valid_mask`). `mask_field` works with `mean_token`,
+`mean_patch`, `cls_patch_mean`, `mean_frame`, `last_token`, `attention`, and `token_selection="last_valid"`, and patch
+selections/poolings accept either a full-sequence mask or a patch-only mask such as `"x.valid_mask"`. A
+`preprocessing_fingerprint` binds the spec to one tokenizer or image pipeline; extraction then requires the same
+`observed_preprocessing_fingerprint` (or a `model.preprocessing_fingerprint` attribute):
 
 ```python
 from meristax.language.models import TextTransformerEncoder
@@ -199,19 +202,19 @@ except ValueError as error:
 
 Every built-in registered model family has a characterized explicit contract:
 
-| Registry family                                                                              | Endpoint                | Layout | Selection and pooling                                                                                                     |
-| -------------------------------------------------------------------------------------------- | ----------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------- |
-| `vit`                                                                                        | `forward_features`      | `BNC`  | `cls` with no pool, or `patches` with `mean_patch`                                                                        |
-| `ast`                                                                                        | `forward_features`      | `BNC`  | `frames` with `mean_frame`, or `all` with `native`                                                                        |
-| `fastervit`, `partialformer`, `mlla`, `vssd`, `pmt`                                          | `features`              | `BNC`  | `all` with `global_avg`                                                                                                   |
-| `eomt`                                                                                       | `features`              | `BNC`  | `all` with `global_avg` over the joint query and backbone tokens                                                          |
-| `attnet`, `convnext`, `iformer`, `lowformer`, `mobilenetv3`, `reduceformer`, `shvit`, `sam3` | `features`              | `BCHW` | `all` with `global_avg`                                                                                                   |
-| `text_transformer_encoder`, `causal_text_transformer`                                        | `features`              | `BTC`  | `all` with `mean_token` and `mask_field="padding_mask"`                                                                   |
-| `t0`                                                                                         | `features`              | `BNC`  | `all` with `mean_token`                                                                                                   |
-| `tabpfn`                                                                                     | `__call__`              | `BC`   | `all` with no pooling                                                                                                     |
-| `embeddinggemma2`                                                                            | `__call__`              | `BC`   | `all` with no pooling (or `features`, `BTC`, `mean_token`, `mask_field="inputs.attention_mask"`, `mask_polarity="valid"`) |
-| `embeddinggemma2_vision_tower`, `embeddinggemma2_audio_tower`                                | `__call__`              | `BTC`  | `all` with no pooling                                                                                                     |
-| `deq`                                                                                        | `intermediate_features` | `BCHW` | `all` with `global_avg` and `layer_aggregation={"method": "last"}`                                                        |
+| Registry family                                                                              | Endpoint                | Layout | Selection and pooling                                                                                                           |
+| -------------------------------------------------------------------------------------------- | ----------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| `vit`                                                                                        | `forward_features`      | `BNC`  | `cls` with no pool, or `patches` with `mean_patch` (add `mask_field="x.valid_mask"`, `mask_polarity="valid"` for `NaFlexImage`) |
+| `ast`                                                                                        | `forward_features`      | `BNC`  | `frames` with `mean_frame`, or `all` with `native`                                                                              |
+| `fastervit`, `partialformer`, `mlla`, `vssd`, `pmt`                                          | `features`              | `BNC`  | `all` with `global_avg`                                                                                                         |
+| `eomt`                                                                                       | `features`              | `BNC`  | `all` with `global_avg` over the joint query and backbone tokens                                                                |
+| `attnet`, `convnext`, `iformer`, `lowformer`, `mobilenetv3`, `reduceformer`, `shvit`, `sam3` | `features`              | `BCHW` | `all` with `global_avg`                                                                                                         |
+| `text_transformer_encoder`, `causal_text_transformer`                                        | `features`              | `BTC`  | `all` with `mean_token` and `mask_field="padding_mask"`                                                                         |
+| `t0`                                                                                         | `features`              | `BNC`  | `all` with `mean_token`                                                                                                         |
+| `tabpfn`                                                                                     | `__call__`              | `BC`   | `all` with no pooling                                                                                                           |
+| `embeddinggemma2`                                                                            | `__call__`              | `BC`   | `all` with no pooling (or `features`, `BTC`, `mean_token`, `mask_field="inputs.attention_mask"`, `mask_polarity="valid"`)       |
+| `embeddinggemma2_vision_tower`, `embeddinggemma2_audio_tower`                                | `__call__`              | `BTC`  | `all` with no pooling                                                                                                           |
+| `deq`                                                                                        | `intermediate_features` | `BCHW` | `all` with `global_avg` and `layer_aggregation={"method": "last"}`                                                              |
 
 The DEQ contract passes `n_last_blocks=1` because its `features` endpoint returns both the feature map and solver
 diagnostics. TabPFN callers must keep `n_train` static when JIT-compiling, as for a direct model call. Named sizes and

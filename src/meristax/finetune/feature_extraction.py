@@ -15,9 +15,16 @@ import jax.random as jr
 from meristax.core._prng import site_key, split_optional_key
 from meristax.core._quantize import has_unwrapped_quantized_nodes
 from meristax.core.ops import softmax
+from meristax.vision.naflex import NaFlexImage
 
 from ._blocks import prefix_token_count
-from ._reductions import generalized_mean, l2_normalize, weighted_mean
+from ._reductions import (
+    generalized_mean,
+    l2_normalize,
+    masked_max,
+    masked_mean,
+    weighted_mean,
+)
 from ._typing import PyTree
 from .config import FeatureSpec
 from .heads import AttentionPoolingClassifierHead, IdentityHead, LinearHead, _call_head
@@ -255,6 +262,25 @@ class AttentionPoolingProbe(eqx.Module):
                 l2_normalize_cls=self.l2_normalize_cls,
             )
 
+        naflex_input = _find_naflex_input(args, kwargs)
+        if mask is None and naflex_input is not None:
+            patch_valid = jnp.asarray(naflex_input.valid_mask, dtype=jnp.bool_)
+            lead_true = (1 if self.prepend_cls_token else 0) + (
+                int(self.backbone.num_prompt_tokens)
+                if (
+                    _has_prompt_layout(self.backbone)
+                    and not bool(self.backbone.exclude_prompt_tokens_from_pool)
+                )
+                else 0
+            )
+            mask = (
+                jnp.concatenate(
+                    [jnp.ones((lead_true,), dtype=jnp.bool_), patch_valid], axis=0
+                )
+                if lead_true > 0
+                else patch_valid
+            )
+
         return self.head(tokens, mask=mask, key=key_head, inference=inference)
 
 
@@ -359,7 +385,7 @@ def extract_features(
     if eqx.is_array(features):
         pool = _layout_aware_pool(model, pool)
     pool = _resolve_pool(model, features, pool)
-    pool_kwargs = _pool_kwargs(model, args, kwargs)
+    pool_kwargs = _pool_kwargs(model, args, kwargs, features=features, pool=pool)
     return pool_features(features, pool, key=key, **pool_kwargs)
 
 
@@ -422,6 +448,7 @@ def _extract_with_policy(
         **endpoint_kwargs,
     )
     raw_features = features
+    naflex_input = _find_naflex_input(args, endpoint_kwargs)
     features = _aggregate_feature_layers(features, policy)
     if _keeps_separate_levels(policy.spec):
         levels = cast(tuple[jax.Array, ...], features)
@@ -430,14 +457,21 @@ def _extract_with_policy(
             (None,) * len(levels) if key is None else tuple(jr.split(key, len(levels)))
         )
         processed_with_axes = tuple(
-            _apply_feature_policy(model, level, mask, policy, key=level_key)
+            _apply_feature_policy(
+                model,
+                level,
+                mask,
+                policy,
+                key=level_key,
+                naflex_input=naflex_input,
+            )
             for level, level_key in zip(levels, level_keys, strict=True)
         )
         processed = tuple(item[0] for item in processed_with_axes)
         feature_axes = tuple(item[1] for item in processed_with_axes)
     else:
         result, feature_axis = _apply_feature_policy(
-            model, features, mask, policy, key=key
+            model, features, mask, policy, key=key, naflex_input=naflex_input
         )
         processed = result
         feature_axes = (feature_axis,)
@@ -520,21 +554,69 @@ def _resolve_feature_endpoint(model: PyTree, endpoint: str):
     return current
 
 
+def _bind_mask_root(endpoint, args: tuple, kwargs: dict, root_name: str):
+    """Resolve *root_name* from *endpoint* (unwrapping ``*args`` wrappers with ``.base``)."""
+    current = endpoint
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        try:
+            bound = inspect.signature(current).bind_partial(*args, **kwargs)
+        except TypeError as error:
+            if current is endpoint:
+                raise ValueError(
+                    f"FeatureSpec mask_field={root_name!r} could not be bound to the endpoint."
+                ) from error
+            break
+        if root_name in bound.arguments:
+            return bound.arguments[root_name], True
+        var_kw = next(
+            (
+                bound.arguments[name]
+                for name, param in bound.signature.parameters.items()
+                if param.kind is inspect.Parameter.VAR_KEYWORD
+                and name in bound.arguments
+            ),
+            None,
+        )
+        if isinstance(var_kw, Mapping) and root_name in var_kw:
+            return var_kw[root_name], True
+        has_var_pos = any(
+            param.kind is inspect.Parameter.VAR_POSITIONAL
+            for param in bound.signature.parameters.values()
+        )
+        if not has_var_pos:
+            break
+        owner = getattr(current, "__self__", None)
+        method_name = getattr(current, "__name__", None)
+        if owner is not None and hasattr(owner, "base"):
+            base = owner.base
+            current = (
+                base
+                if method_name == "__call__"
+                else (getattr(base, method_name, None) if method_name else None)
+            )
+        elif owner is None and hasattr(current, "base"):
+            current = current.base
+        else:
+            break
+    return None, False
+
+
 def _resolve_spec_mask(endpoint, args: tuple, kwargs: dict, field: str | None):
     if field is None:
         return None
+    root_name, *attrs = field.split(".")
     try:
-        bound = inspect.signature(endpoint).bind_partial(*args, **kwargs)
-    except TypeError as error:
+        mask, found = _bind_mask_root(endpoint, args, kwargs, root_name)
+    except ValueError as error:
         raise ValueError(
             f"FeatureSpec mask_field={field!r} could not be bound to the endpoint."
         ) from error
-    root_name, *attrs = field.split(".")
-    if root_name not in bound.arguments:
+    if not found:
         raise ValueError(
             f"FeatureSpec mask_field={field!r} was not supplied to the endpoint."
         )
-    mask = bound.arguments[root_name]
     for attr in attrs:
         if not hasattr(mask, attr):
             raise ValueError(
@@ -597,6 +679,7 @@ def _apply_feature_policy(
     policy: _FeaturePolicy,
     *,
     key: jax.Array | None,
+    naflex_input: NaFlexImage | None = None,
 ) -> tuple[jax.Array, int]:
     pooling = "none" if policy.spec.pooling is None else policy.spec.pooling
     if pooling == "native":
@@ -608,12 +691,18 @@ def _apply_feature_policy(
                 "FeatureSpec native endpoint did not return array features."
             )
         feature_axis, sequence_axes = policy.axes_for(carrier.ndim)
+        native_mask = (
+            _naflex_mask_for_features(model, naflex_input, features)
+            if mask is None and naflex_input is not None
+            else mask
+        )
         result = _native_readout(
             model,
             features,
             feature_axis,
             sequence_axes,
             exclude_prompt_tokens=policy.spec.exclude_prompt_tokens,
+            mask=native_mask,
         )
         feature_axis = result.ndim - 1
         return (
@@ -640,10 +729,8 @@ def _apply_feature_policy(
     elif features.ndim != carrier.ndim:
         raise ValueError("Feature dictionary values do not match the declared layout.")
 
-    if mask is not None:
-        _validate_mask_shape(mask, carrier, policy.axes_for(carrier.ndim)[0])
     if not selected_already:
-        features, feature_axis, sequence_axes = _select_declared_tokens(
+        features, mask, feature_axis, sequence_axes = _select_declared_tokens(
             model,
             features,
             mask,
@@ -653,6 +740,8 @@ def _apply_feature_policy(
             mask_polarity=policy.spec.mask_polarity,
             exclude_prompt_tokens=policy.spec.exclude_prompt_tokens,
         )
+    elif mask is not None:
+        _validate_mask_shape(mask, features, feature_axis)
     result, feature_axis = _pool_declared_features(
         model,
         features,
@@ -900,17 +989,68 @@ def _select_feature_dict(
     return _feature_dict_carrier(features), False
 
 
+def _expected_mask_shape(features: jax.Array, feature_axis: int) -> tuple[int, ...]:
+    return tuple(
+        size for axis, size in enumerate(features.shape) if axis != feature_axis
+    )
+
+
 def _validate_mask_shape(
     mask: jax.Array, features: jax.Array, feature_axis: int
 ) -> None:
-    expected = tuple(
-        size for axis, size in enumerate(features.shape) if axis != feature_axis
-    )
+    expected = _expected_mask_shape(features, feature_axis)
     if mask.shape != expected:
         raise ValueError(
             "FeatureSpec mask shape must match every non-feature axis; "
             f"expected {expected}, got {mask.shape}."
         )
+
+
+def _align_patch_mask(
+    model: PyTree,
+    features: jax.Array,
+    patches: jax.Array,
+    mask: jax.Array,
+    sequence_axis: int,
+    feature_axis: int,
+    *,
+    mask_polarity: Literal["padding", "valid"],
+    exclude_prompt_tokens: bool,
+) -> jax.Array:
+    """Align a full-sequence or patch-only mask to *patches*."""
+    expected_full = _expected_mask_shape(features, feature_axis)
+    expected_patches = _expected_mask_shape(patches, feature_axis)
+    mask_seq_axis = _axis_after_take(sequence_axis, feature_axis)
+    if mask.shape == expected_full:
+        return _explicit_patch_tokens(
+            model,
+            mask,
+            mask_seq_axis,
+            exclude_prompt_tokens=exclude_prompt_tokens,
+        )
+    if mask.shape == expected_patches:
+        return mask
+    layout = _token_layout(model)
+    if layout.prompt_count > 0 and not exclude_prompt_tokens:
+        base_patch_count = patches.shape[sequence_axis] - layout.prompt_count
+        expected_base_patches = (
+            expected_patches[:mask_seq_axis]
+            + (base_patch_count,)
+            + expected_patches[mask_seq_axis + 1 :]
+        )
+        if mask.shape == expected_base_patches:
+            valid_val = mask_polarity == "valid"
+            prompt_shape = (
+                mask.shape[:mask_seq_axis]
+                + (layout.prompt_count,)
+                + mask.shape[mask_seq_axis + 1 :]
+            )
+            prompt_mask = jnp.full(prompt_shape, valid_val, dtype=mask.dtype)
+            return jnp.concatenate([prompt_mask, mask], axis=mask_seq_axis)
+    raise ValueError(
+        "FeatureSpec mask shape must match every non-feature axis; "
+        f"expected {expected_full} or {expected_patches}, got {mask.shape}."
+    )
 
 
 def _select_declared_tokens(
@@ -923,9 +1063,9 @@ def _select_declared_tokens(
     *,
     mask_polarity: Literal["padding", "valid"] = "padding",
     exclude_prompt_tokens: bool,
-) -> tuple[jax.Array, int, tuple[int, ...]]:
+) -> tuple[jax.Array, jax.Array | None, int, tuple[int, ...]]:
     if selection in {"all", "frames"}:
-        return features, feature_axis, sequence_axes
+        return features, mask, feature_axis, sequence_axes
     if len(sequence_axes) != 1:
         raise ValueError(
             f"FeatureSpec token_selection={selection!r} requires one sequence axis."
@@ -934,7 +1074,7 @@ def _select_declared_tokens(
     if selection == "cls":
         index = _require_cls_token(model, selection)
         result = jnp.take(features, index, axis=sequence_axis)
-        return result, _axis_after_take(feature_axis, sequence_axis), ()
+        return result, mask, _axis_after_take(feature_axis, sequence_axis), ()
     if selection == "patches":
         result = _explicit_patch_tokens(
             model,
@@ -942,16 +1082,31 @@ def _select_declared_tokens(
             sequence_axis,
             exclude_prompt_tokens=exclude_prompt_tokens,
         )
-        return result, feature_axis, sequence_axes
+        aligned_mask = (
+            None
+            if mask is None
+            else _align_patch_mask(
+                model,
+                features,
+                result,
+                mask,
+                sequence_axis,
+                feature_axis,
+                mask_polarity=mask_polarity,
+                exclude_prompt_tokens=exclude_prompt_tokens,
+            )
+        )
+        return result, aligned_mask, feature_axis, sequence_axes
     if selection == "last_valid":
         if mask is None:
             raise ValueError(
                 "FeatureSpec token_selection='last_valid' requires mask_field."
             )
+        _validate_mask_shape(mask, features, feature_axis)
         result = _last_valid_token(
             features, mask, sequence_axis, feature_axis, mask_polarity=mask_polarity
         )
-        return result, result.ndim - 1, ()
+        return result, mask, result.ndim - 1, ()
     raise AssertionError(f"Uncompiled FeatureSpec token selection {selection!r}.")
 
 
@@ -981,51 +1136,60 @@ def _pool_declared_features(
             features, _require_cls_token(model, pooling), axis=sequence_axis
         )
         return result, _axis_after_take(feature_axis, sequence_axis)
-    if pooling == "cls_patch_mean":
+    if pooling in {"cls_patch_mean", "mean_patch"}:
         if len(sequence_axes) != 1:
             raise ValueError(
-                "FeatureSpec pooling='cls_patch_mean' requires one sequence axis."
+                f"FeatureSpec pooling={pooling!r} requires one sequence axis."
             )
         sequence_axis = sequence_axes[0]
-        cls = jnp.take(features, _require_cls_token(model, pooling), axis=sequence_axis)
-        patches = (
-            features
-            if tokens_are_patches
-            else _explicit_patch_tokens(
+        if tokens_are_patches:
+            patches = features
+            if mask is not None:
+                _validate_mask_shape(mask, patches, feature_axis)
+            patch_mask = mask
+        else:
+            patches = _explicit_patch_tokens(
                 model,
                 features,
                 sequence_axis,
                 exclude_prompt_tokens=exclude_prompt_tokens,
             )
-        )
-        mean = jnp.mean(patches, axis=sequence_axis)
+            patch_mask = (
+                None
+                if mask is None
+                else _align_patch_mask(
+                    model,
+                    features,
+                    patches,
+                    mask,
+                    sequence_axis,
+                    feature_axis,
+                    mask_polarity=mask_polarity,
+                    exclude_prompt_tokens=exclude_prompt_tokens,
+                )
+            )
+        if patch_mask is not None:
+            mean = _masked_mean(
+                patches,
+                patch_mask,
+                sequence_axis,
+                feature_axis,
+                mask_polarity=mask_polarity,
+            )
+        else:
+            mean = jnp.mean(patches, axis=sequence_axis)
+        if pooling == "mean_patch":
+            return mean, _axis_after_reduction(feature_axis, sequence_axes)
+        cls = jnp.take(features, _require_cls_token(model, pooling), axis=sequence_axis)
         result_feature_axis = _axis_after_take(feature_axis, sequence_axis)
         return jnp.concatenate(
             [cls, mean], axis=result_feature_axis
         ), result_feature_axis
-    if pooling == "mean_patch":
-        if len(sequence_axes) != 1:
-            raise ValueError(
-                "FeatureSpec pooling='mean_patch' requires one sequence axis."
-            )
-        sequence_axis = sequence_axes[0]
-        patches = (
-            features
-            if tokens_are_patches
-            else _explicit_patch_tokens(
-                model,
-                features,
-                sequence_axis,
-                exclude_prompt_tokens=exclude_prompt_tokens,
-            )
-        )
-        return jnp.mean(patches, axis=sequence_axis), _axis_after_reduction(
-            feature_axis, sequence_axes
-        )
     if pooling in {"mean_token", "mean_frame"}:
         if mask is not None:
             if len(sequence_axes) != 1:
                 raise ValueError("Masked mean pooling requires one sequence axis.")
+            _validate_mask_shape(mask, features, feature_axis)
             result = _masked_mean(
                 features,
                 mask,
@@ -1051,6 +1215,7 @@ def _pool_declared_features(
         if mask is None:
             result = jnp.take(features, -1, axis=sequence_axes[0])
         else:
+            _validate_mask_shape(mask, features, feature_axis)
             result = _last_valid_token(
                 features,
                 mask,
@@ -1066,6 +1231,8 @@ def _pool_declared_features(
             raise ValueError(
                 "FeatureSpec attention pooling requires one sequence axis."
             )
+        if mask is not None:
+            _validate_mask_shape(mask, features, feature_axis)
         if mask_polarity == "padding":
             result = _attention_pool_explicit(
                 features,
@@ -1094,6 +1261,7 @@ def _native_readout(
     sequence_axes: tuple[int, ...],
     *,
     exclude_prompt_tokens: bool,
+    mask: jax.Array | None = None,
 ) -> jax.Array:
     pool_type = getattr(model, "global_pool", None)
     if pool_type is None:
@@ -1116,6 +1284,29 @@ def _native_readout(
         if not eqx.is_array(patches_value):
             raise ValueError("Native aggregate pooling requires x_norm_patchtokens.")
         patches = cast(jax.Array, patches_value)
+        if mask is not None:
+            if pool_type == "cls_patch_mean":
+                if not eqx.is_array(cls_value):
+                    raise ValueError(
+                        "Native CLS-patch pooling requires x_norm_cls_token."
+                    )
+                cls = cast(jax.Array, cls_value)
+                mean_val = masked_mean(patches, mask, axis=-2, feature_axis=-1)
+                return jnp.concatenate([cls, mean_val], axis=-1)
+            if pool_type == "avg":
+                return masked_mean(patches, mask, axis=-2, feature_axis=-1)
+            if pool_type == "max":
+                return masked_max(patches, mask, axis=-2, feature_axis=-1)
+            if pool_type == "avgmax":
+                acc_dtype = jnp.result_type(patches, jnp.float32)
+                mean_val = masked_mean(patches, mask, axis=-2, feature_axis=-1).astype(
+                    acc_dtype
+                )
+                max_val = masked_max(patches, mask, axis=-2, feature_axis=-1).astype(
+                    acc_dtype
+                )
+                return (0.5 * (mean_val + max_val)).astype(patches.dtype)
+            raise ValueError(f"Unsupported native pool type {pool_type!r}.")
         if pool_type == "cls_patch_mean":
             if not eqx.is_array(cls_value):
                 raise ValueError("Native CLS-patch pooling requires x_norm_cls_token.")
@@ -1139,6 +1330,7 @@ def _native_readout(
         feature_axis=feature_axis,
         exclude_prompt_tokens=exclude_prompt_tokens,
         average_distillation_tokens=_has_dist_token(model),
+        mask=mask,
     )
 
 
@@ -1320,6 +1512,52 @@ def _require_cls_token(model: PyTree, pool: str) -> int:
     return cls_index
 
 
+def _find_naflex_input(args: tuple, kwargs: Mapping[str, Any]) -> NaFlexImage | None:
+    """Return a ``NaFlexImage`` passed either positionally or as ``x=...``."""
+    if args and isinstance(args[0], NaFlexImage):
+        return args[0]
+    x = kwargs.get("x")
+    return x if isinstance(x, NaFlexImage) else None
+
+
+def _naflex_token_valid_for_layout(
+    layout: _TokenLayout, naflex: NaFlexImage
+) -> jax.Array:
+    """Build the full-sequence ``True = valid`` mask for *naflex* under *layout*."""
+    patch_valid = jnp.asarray(naflex.valid_mask, dtype=jnp.bool_)
+    leading = patch_valid.shape[:-1]
+    parts = []
+    if layout.base_prefix > 0:
+        parts.append(jnp.ones((*leading, layout.base_prefix), dtype=jnp.bool_))
+    parts.append(patch_valid)
+    if layout.num_suffix > 0:
+        parts.append(jnp.ones((*leading, layout.num_suffix), dtype=jnp.bool_))
+    token_valid = jnp.concatenate(parts, axis=-1) if len(parts) > 1 else patch_valid
+    if layout.prompt_count > 0:
+        prompts = jnp.ones((*leading, layout.prompt_count), dtype=jnp.bool_)
+        if layout.prompt_start == 0:
+            token_valid = jnp.concatenate([prompts, token_valid], axis=-1)
+        else:
+            token_valid = jnp.concatenate(
+                [
+                    token_valid[..., : layout.prompt_start],
+                    prompts,
+                    token_valid[..., layout.prompt_start :],
+                ],
+                axis=-1,
+            )
+    return token_valid
+
+
+def _naflex_mask_for_features(
+    model: PyTree, naflex: NaFlexImage, features: Any
+) -> jax.Array:
+    """Return the ``True = valid`` mask aligned to *features* for a ``NaFlexImage``."""
+    if isinstance(features, dict):
+        return jnp.asarray(naflex.valid_mask, dtype=jnp.bool_)
+    return _naflex_token_valid_for_layout(_token_layout(model), naflex)
+
+
 def _layout_readout(
     features: jax.Array,
     layout: _TokenLayout,
@@ -1329,6 +1567,7 @@ def _layout_readout(
     feature_axis: int,
     exclude_prompt_tokens: bool,
     average_distillation_tokens: bool = False,
+    mask: jax.Array | None = None,
 ) -> jax.Array:
     cls = None
     if pool_type in _CLS_POOL_TYPES:
@@ -1350,6 +1589,40 @@ def _layout_readout(
     patches = _layout_patch_tokens(
         features, layout, sequence_axis, exclude_prompt_tokens=exclude_prompt_tokens
     )
+    if mask is not None:
+        mask_seq_axis = _axis_after_take(sequence_axis, feature_axis)
+        patch_mask = (
+            _layout_patch_tokens(
+                mask, layout, mask_seq_axis, exclude_prompt_tokens=exclude_prompt_tokens
+            )
+            if mask.shape[mask_seq_axis] == features.shape[sequence_axis]
+            else mask
+        )
+        if pool_type == "cls_patch_mean":
+            assert cls is not None
+            result_axis = _axis_after_take(feature_axis, sequence_axis)
+            mean_val = masked_mean(
+                patches, patch_mask, sequence_axis, feature_axis=feature_axis
+            )
+            return jnp.concatenate([cls, mean_val], axis=result_axis)
+        if pool_type == "avg":
+            return masked_mean(
+                patches, patch_mask, sequence_axis, feature_axis=feature_axis
+            )
+        if pool_type == "max":
+            return masked_max(
+                patches, patch_mask, sequence_axis, feature_axis=feature_axis
+            )
+        if pool_type == "avgmax":
+            acc_dtype = jnp.result_type(patches, jnp.float32)
+            mean_val = masked_mean(
+                patches, patch_mask, sequence_axis, feature_axis=feature_axis
+            ).astype(acc_dtype)
+            max_val = masked_max(
+                patches, patch_mask, sequence_axis, feature_axis=feature_axis
+            ).astype(acc_dtype)
+            return (0.5 * (mean_val + max_val)).astype(patches.dtype)
+        raise ValueError(f"Unsupported native pool type {pool_type!r}.")
     if pool_type == "cls_patch_mean":
         assert cls is not None
         result_axis = _axis_after_take(feature_axis, sequence_axis)
@@ -1375,7 +1648,9 @@ class _LayoutReadoutPool(eqx.Module):
     exclude_prompt_tokens: bool = eqx.field(static=True)
     average_distillation_tokens: bool = eqx.field(static=True, default=False)
 
-    def __call__(self, x: jax.Array, **kwargs) -> jax.Array:
+    def __call__(
+        self, x: jax.Array, *, mask: jax.Array | None = None, **kwargs
+    ) -> jax.Array:
         del kwargs
         if not self.pool_type:
             # An empty ``global_pool`` keeps every token, as timm's
@@ -1391,6 +1666,7 @@ class _LayoutReadoutPool(eqx.Module):
             feature_axis=1,
             exclude_prompt_tokens=self.exclude_prompt_tokens,
             average_distillation_tokens=self.average_distillation_tokens,
+            mask=mask,
         )
 
 
@@ -1869,8 +2145,36 @@ def _normalize_native_pool_type(pool_type: str) -> str:
     return pool_type
 
 
-def _pool_kwargs(model: PyTree, args: tuple, kwargs: dict) -> dict:
+def _accepts_mask_kwarg(pool: PoolName | eqx.Module | None) -> bool:
+    if not isinstance(pool, eqx.Module):
+        return True
+    try:
+        params = inspect.signature(pool).parameters
+    except (TypeError, ValueError):
+        return False
+    return "mask" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _pool_kwargs(
+    model: PyTree,
+    args: tuple,
+    kwargs: dict,
+    *,
+    features: Any = None,
+    pool: PoolName | eqx.Module | None = None,
+) -> dict:
     pool_kwargs = dict(kwargs)
+    naflex_input = _find_naflex_input(args, pool_kwargs)
+    if naflex_input is not None:
+        if isinstance(pool_kwargs.get("x"), NaFlexImage):
+            pool_kwargs.pop("x")
+        if "mask" not in pool_kwargs and _accepts_mask_kwarg(pool):
+            pool_kwargs["mask"] = _naflex_mask_for_features(
+                model, naflex_input, features
+            )
+        return pool_kwargs
     if not _is_text_model(model):
         return pool_kwargs
 

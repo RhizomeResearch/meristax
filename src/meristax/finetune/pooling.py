@@ -13,7 +13,7 @@ import jax.random as jr
 from meristax.core.ops import softmax
 from meristax.utils import pool_sd
 
-from ._reductions import generalized_mean, weighted_mean
+from ._reductions import generalized_mean, masked_max, masked_mean, weighted_mean
 
 PoolName = Literal[
     "auto",
@@ -81,10 +81,17 @@ class MeanPatchPool(eqx.Module):
         self.num_prompt_tokens = num_prompt_tokens
         self.num_suffix_tokens = num_suffix_tokens
 
-    def __call__(self, x: jax.Array, **kwargs) -> jax.Array:
+    def __call__(
+        self, x: jax.Array, *, mask: jax.Array | None = None, **kwargs
+    ) -> jax.Array:
         del kwargs
         start = self.num_prefix_tokens + self.num_prompt_tokens
-        return jnp.mean(x[start : x.shape[0] - self.num_suffix_tokens], axis=0)
+        end = x.shape[0] - self.num_suffix_tokens
+        patches = x[start:end]
+        if mask is not None:
+            patch_mask = mask[start:end] if mask.shape[0] == x.shape[0] else mask
+            return masked_mean(patches, patch_mask, axis=0)
+        return jnp.mean(patches, axis=0)
 
 
 class CLSPatchMeanPool(eqx.Module):
@@ -105,8 +112,18 @@ class CLSPatchMeanPool(eqx.Module):
         self.num_prompt_tokens = num_prompt_tokens
         self.num_suffix_tokens = num_suffix_tokens
 
-    def __call__(self, x: jax.Array, **kwargs) -> jax.Array:
+    def __call__(
+        self, x: jax.Array, *, mask: jax.Array | None = None, **kwargs
+    ) -> jax.Array:
         del kwargs
+        if mask is not None:
+            start = self.num_prefix_tokens + self.num_prompt_tokens
+            end = x.shape[0] - self.num_suffix_tokens
+            patches = x[start:end]
+            patch_mask = mask[start:end] if mask.shape[0] == x.shape[0] else mask
+            return jnp.concatenate(
+                [x[0], masked_mean(patches, patch_mask, axis=0)], axis=0
+            )
         return pool_sd(
             x[: x.shape[0] - self.num_suffix_tokens],
             pool_type="cls_patch_mean",
@@ -137,12 +154,30 @@ class _NativeReadoutPool(eqx.Module):
         self.num_prefix_tokens = num_prefix_tokens
         self.average_distillation_tokens = average_distillation_tokens
 
-    def __call__(self, features: jax.Array | dict, **kwargs) -> jax.Array:
+    def __call__(
+        self,
+        features: jax.Array | dict,
+        *,
+        mask: jax.Array | None = None,
+        **kwargs,
+    ) -> jax.Array:
         del kwargs
         if isinstance(features, dict):
-            return self._pool_dict(features)
+            return self._pool_dict(features, mask=mask)
         if self.pool_type == "token" and self.average_distillation_tokens:
             return 0.5 * (features[0] + features[1])
+        if mask is not None and self.pool_type != "token":
+            patches = features[self.num_prefix_tokens :]
+            patch_mask = (
+                mask[self.num_prefix_tokens :]
+                if mask.shape[0] == features.shape[0]
+                else mask
+            )
+            return self._pool_masked_patches(
+                patches,
+                patch_mask,
+                cls_token=features[0] if self.num_prefix_tokens > 0 else None,
+            )
         return pool_sd(
             features,
             pool_type=self.pool_type,
@@ -150,7 +185,31 @@ class _NativeReadoutPool(eqx.Module):
             reduce_include_prefix=False,
         )
 
-    def _pool_dict(self, features: dict) -> jax.Array:
+    def _pool_masked_patches(
+        self,
+        patch_tokens: jax.Array,
+        mask: jax.Array,
+        *,
+        cls_token: jax.Array | None,
+    ) -> jax.Array:
+        if self.pool_type == "cls_patch_mean":
+            if cls_token is None:
+                raise ValueError("CLS-patch pooling requires normalized CLS features.")
+            return jnp.concatenate(
+                [cls_token, masked_mean(patch_tokens, mask, axis=0)], axis=0
+            )
+        if self.pool_type == "avg":
+            return masked_mean(patch_tokens, mask, axis=0)
+        if self.pool_type == "max":
+            return masked_max(patch_tokens, mask, axis=0)
+        if self.pool_type == "avgmax":
+            acc_dtype = jnp.result_type(patch_tokens, jnp.float32)
+            mean_val = masked_mean(patch_tokens, mask, axis=0).astype(acc_dtype)
+            max_val = masked_max(patch_tokens, mask, axis=0).astype(acc_dtype)
+            return (0.5 * (mean_val + max_val)).astype(patch_tokens.dtype)
+        raise ValueError(f"Unknown native pool type {self.pool_type!r}.")
+
+    def _pool_dict(self, features: dict, *, mask: jax.Array | None = None) -> jax.Array:
         cls_token = features.get("x_norm_cls_token")
         dist_token = features.get("x_norm_dist_token")
         patch_tokens = features.get("x_norm_patchtokens")
@@ -173,6 +232,8 @@ class _NativeReadoutPool(eqx.Module):
             raise ValueError(
                 "Native aggregate pooling requires normalized patch features."
             )
+        if mask is not None:
+            return self._pool_masked_patches(patch_tokens, mask, cls_token=cls_token)
         if self.pool_type == "cls_patch_mean":
             if cls_token is None:
                 raise ValueError("CLS-patch pooling requires normalized CLS features.")
@@ -266,7 +327,7 @@ def pool_features(
         return features
     if isinstance(features, dict):
         if isinstance(pool, _NativeReadoutPool):
-            return pool(features)
+            return pool(features, mask=pool_kwargs.get("mask"))
         return _pool_feature_dict(features, pool, key=pool_key, **pool_kwargs)
     if isinstance(pool, eqx.Module):
         return _call_pool(pool, features, **pool_kwargs)
@@ -300,6 +361,7 @@ def _pool_feature_dict(
         return 0.5 * (features["x_norm_cls_token"] + features["x_norm_dist_token"])
     if pool in {"auto", "cls"} and features.get("x_norm_cls_token") is not None:
         return features["x_norm_cls_token"]
+    mask = kwargs.get("mask")
     if pool == "cls_patch_mean" and (
         "x_norm_cls_token" in features or "x_norm_patchtokens" in features
     ):
@@ -308,14 +370,23 @@ def _pool_feature_dict(
             raise ValueError(
                 "pool='cls_patch_mean' requires CLS and patch-token features."
             )
-        return jnp.concatenate(
-            [cls_token, jnp.mean(features["x_norm_patchtokens"], axis=0)],
-            axis=0,
+        patch_tokens = features["x_norm_patchtokens"]
+        patch_mean = (
+            masked_mean(patch_tokens, mask, axis=0)
+            if mask is not None
+            else jnp.mean(patch_tokens, axis=0)
         )
+        return jnp.concatenate([cls_token, patch_mean], axis=0)
     if pool == "mean_patch" and "x_norm_patchtokens" in features:
-        return jnp.mean(features["x_norm_patchtokens"], axis=0)
+        patch_tokens = features["x_norm_patchtokens"]
+        if mask is not None:
+            return masked_mean(patch_tokens, mask, axis=0)
+        return jnp.mean(patch_tokens, axis=0)
     if pool == "mean_frame" and "x_norm_patchtokens" in features:
-        return jnp.mean(features["x_norm_patchtokens"], axis=0)
+        patch_tokens = features["x_norm_patchtokens"]
+        if mask is not None:
+            return masked_mean(patch_tokens, mask, axis=0)
+        return jnp.mean(patch_tokens, axis=0)
     if pool == "auto" and "pooler_output" in features:
         return features["pooler_output"]
     if pool == "auto" and "last_hidden_state" in features:
@@ -323,6 +394,22 @@ def _pool_feature_dict(
     tokens = _normalized_token_sequence(features)
     if tokens is not None:
         _check_suffix_tokens(getattr(pool, "num_suffix_tokens", None), features)
+        patch_tokens = features["x_norm_patchtokens"]
+        if (
+            mask is not None
+            and mask.ndim >= 1
+            and mask.shape[0] == patch_tokens.shape[0]
+            and tokens.shape[0] > mask.shape[0]
+        ):
+            n_suffix = _num_suffix_tokens(features)
+            n_prefix = tokens.shape[0] - mask.shape[0] - n_suffix
+            parts = []
+            if n_prefix > 0:
+                parts.append(jnp.ones((n_prefix,), dtype=jnp.bool_))
+            parts.append(mask.astype(jnp.bool_))
+            if n_suffix > 0:
+                parts.append(jnp.ones((n_suffix,), dtype=jnp.bool_))
+            kwargs = {**kwargs, "mask": jnp.concatenate(parts, axis=0)}
         return pool_features(tokens, pool, **kwargs)
     if "x_prenorm" in features:
         return pool_features(features["x_prenorm"], pool, **kwargs)

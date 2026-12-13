@@ -9,7 +9,10 @@ see [Segmentation](segmentation.md), for SAM 3.1 see [SAM 3.1](sam3.md), and for
 
 ## Input contract and endpoints
 
-Every vision model processes one unbatched, channel-first float image `[C, H, W]`; batch with `jax.vmap`. Pass the
+Every vision model processes one unbatched, channel-first float image `[C, H, W]`; batch with `jax.vmap`. Plain
+`VisionTransformer` models (all eight preset families below) also accept an opt-in `NaFlexImage` patch sequence at call
+time to preserve arbitrary aspect ratios inside fixed-shape JAX/XLA batches without altering checkpoints or the default
+`(C, H, W)` contract (see [Variable-aspect NaFlex inputs](#variable-aspect-naflex-inputs-vision-transformers)). Pass the
 Python value `inference=True` to disable dropout and drop-path; the call then needs no PRNG key. Training calls
 (`inference=False`) need `key=`. Meristax does not preprocess images: resize and normalize them with the statistics of
 the checkpoint you load.
@@ -187,6 +190,253 @@ import meristax.vision.models as mxvm
 model = mxvm.siglip2_vitb16_256(pretrained=True)
 image = jnp.zeros((3, 256, 256))  # SigLIP2 expects pixels scaled to [-1, 1]
 patch_tokens = jax.vmap(model.norm)(model.features(image, inference=True))  # (256, 768)
+```
+
+## Variable-aspect NaFlex inputs (Vision Transformers)
+
+All eight plain `VisionTransformer` families—RoPE backbones (`dinov3_*`, `eupe_*`, `lingbot_*`), learned-APE backbones
+(`vit_*`, `dinov2_*`, `siglip2_*`, `tips_*`), and hybrid `vit5_*`—support opt-in **NaFlex** (variable-aspect patch
+sequences) at call time via `NaFlexImage(patches, coords, grid_shape)`:
+
+- **Zero overhead on `(C, H, W)` and zero checkpoint changes:** Existing dense calls, PyTree structures, checkpoint
+  signatures, and `EoMT`/`PMT` wrappers are unchanged. Even fixed-size `dynamic_img_size=False` presets (`dinov2_*`,
+  `siglip2_*`, `tips_*`, `vit5_*`, `vit_*`) accept `NaFlexImage` out of the box without rebuilding the model.
+- **One compiled executable across aspect ratios:** Images of any aspect ratio resize to `(grid_h * ph, grid_w * pw)`
+  within a static patch budget `max_patches` (for example `256` or `576`) and tail-pad with zero patches and `(-1, -1)`
+  coordinates. Because every example shares the same static shape `(max_patches, C, ph, pw)`, `eqx.filter_jit` +
+  `jax.vmap` batches landscape, portrait, and square images together in a single compiled call.
+- **Exact parity with dense evaluation & SigLIP 2:** `naflex_grid_size` solves the SigLIP 2 scaling criterion
+  (`max(1, ceil(H * s / ph)) * max(1, ceil(W * s / pw)) <= max_patches`) in exact integer arithmetic.
+  `PatchEmbedding.embed_patches` reuses the existing `proj` convolution (so PEFT and `lignax` weight-quantization
+  wrappers apply unchanged), `LearnedPosEmbed.resample_for_positions` resamples in float32 using each family's
+  interpolation settings without ONNX `Resize` ops, `VisionRoPE` computes per-coordinate rotary angles (preserving
+  ViT-5's `[cls, patches, registers]` layout), attention masks out padded keys, padded patch outputs are zeroed, and
+  `__call__` applies masked pooling (`avg`, `max`, `avgmax`, `cls_patch_mean`, `token`, `""`) in float32. Meristax's
+  shipped fixed-resolution `siglip2_*` presets match Hugging Face
+  `SiglipVisionModel(..., interpolate_pos_encoding=True)` (`bicubic`, `interpolate_antialias=False`); pass
+  `interpolate_mode="bilinear", interpolate_antialias=True` with `resampling="bilinear"`, `mean=(0.5, 0.5, 0.5)`,
+  `std=(0.5, 0.5, 0.5)` to match Hugging Face's NaFlex `Siglip2VisionModel` (`google/siglip2-*-naflex`) resampling.
+- **Scope:** Convolutional, hierarchical, windowed, and 2D-decoder architectures (`ConvNeXt`, `MobileNetV3`,
+  `FasterViT`, `IFormer`, `LowFormer`, `Mlla`, `Vssd`, `SHViT`, `PartialFormer`, `ReduceFormer`, `AttNet`, `DEQ`,
+  `EoMT`, `PMT`, and `Sam3`) stay on dense `(C, H, W)` inputs.
+
+Host preprocessing helpers live in `meristax.vision.naflex` and are lazily re-exported from `meristax.vision` without
+importing JAX or Equinox, so host data workers stay JAX-free:
+
+| Helper                                                                                                        | Role                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `NaFlexImage(patches, coords, grid_shape)`                                                                    | `NamedTuple` PyTree with `.valid_mask` (`True = valid`) and `.astype(dtype)` (keeps `int32` coords/grid) |
+| `NaFlexPreprocessingSpec(patch_size, max_patches, mean, std, resampling)`                                     | Serializable preprocessing contract with `.to_dict()`, `.from_dict()`, `.fingerprint()`, `.preprocess()` |
+| `naflex_grid_size(height, width, *, patch_size=16, max_patches=256)`                                          | Aspect-ratio-preserving `(grid_h, grid_w)` grid satisfying `1 <= grid_h * grid_w <= max_patches`         |
+| `patchify_array(image_chw, *, patch_size=16, max_patches=None)`                                               | Pure-NumPy `(C, H, W)` float array -> padded `NaFlexImage` (no Pillow required)                          |
+| `preprocess_naflex(image, *, patch_size=16, max_patches=256, mean=None, std=None, resampling=..., dtype=...)` | Path, `PIL.Image.Image`, or `uint8 (H, W, 3)` RGB array -> normalized padded `NaFlexImage` (`extras`)    |
+| `collate_naflex(examples, *, max_patches=None)`                                                               | Stack unbatched `NaFlexImage` items into one padded batch ready for `jax.vmap`                           |
+
+### Mixed aspect ratios in one compiled batch
+
+Pack landscape, portrait, and square images into one fixed-budget batch and run both RoPE (`dinov3`) and learned-APE
+(`siglip2`) backbones in a single `eqx.filter_jit` + `jax.vmap` call, or extract masked patch means through
+`mxft.FeatureSpec`:
+
+```python
+import numpy as np
+
+import meristax.finetune as mxft
+from meristax.vision import NaFlexImage, collate_naflex, patchify_array
+
+# Three aspect ratios (2x4 landscape, 4x2 portrait, 3x3 square) at patch_size=16, packed into max_patches=12.
+rng = np.random.default_rng(0)
+landscape = rng.standard_normal((3, 32, 64)).astype(np.float32)
+portrait = rng.standard_normal((3, 64, 32)).astype(np.float32)
+square = rng.standard_normal((3, 48, 48)).astype(np.float32)
+
+host_batch = collate_naflex(
+    [
+        patchify_array(landscape, patch_size=16),
+        patchify_array(portrait, patch_size=16),
+        patchify_array(square, patch_size=16),
+    ],
+    max_patches=12,
+)
+jax_batch = jax.tree.map(jnp.asarray, host_batch)
+
+
+@eqx.filter_jit
+def encode_naflex_batch(m, batch):
+    return jax.vmap(lambda x: m(x, inference=True))(batch)
+
+
+# Works on RoPE backbones (dinov3_*) AND fixed-size learned-APE backbones (siglip2_*).
+dinov3_emb = encode_naflex_batch(dinov3_like, jax_batch)  # (3, 32)
+siglip_emb = encode_naflex_batch(siglip_like, jax_batch)  # (3, 32)
+assert dinov3_emb.shape == (3, 32) and siglip_emb.shape == (3, 32)
+
+# Masked FeatureSpec extraction over valid patch tokens only:
+patch_spec = mxft.FeatureSpec(
+    endpoint="forward_features",
+    output_layout="BNC",
+    token_selection="patches",
+    pooling="mean_patch",
+    mask_field="x.valid_mask",
+    mask_polarity="valid",
+)
+single_naflex = jax.tree.map(lambda a: a[0], jax_batch)
+masked_mean = mxft.extract_features(dinov3_like, single_naflex, feature_spec=patch_spec, inference=True)
+assert jnp.allclose(masked_mean, dinov3_emb[0], atol=1e-4)
+```
+
+### Loading local image files for NaFlex
+
+`preprocess_naflex` accepts local paths, `PIL.Image.Image` objects, or `uint8 (H, W, 3)` RGB arrays (requiring Pillow
+from `meristax[extras]`). Pass each checkpoint family's normalization statistics (for example ImageNet `mean`/`std` for
+DINOv2/DINOv3/ViT/EUPE/LingBot/ViT-5, or `mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5)` for SigLIP2):
+
+```python docs-test:requires=PIL
+import tempfile
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from meristax.vision import collate_naflex, preprocess_naflex
+
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    # Two local images with different aspect ratios (wide 64x128 and tall 128x64).
+    wide_path = root / "wide.png"
+    tall_path = root / "tall.png"
+    Image.fromarray(np.full((64, 128, 3), 180, dtype=np.uint8)).save(wide_path)
+    Image.fromarray(np.full((128, 64, 3), 90, dtype=np.uint8)).save(tall_path)
+
+    examples = [
+        preprocess_naflex(
+            p,
+            patch_size=16,
+            max_patches=16,
+            mean=IMAGENET_MEAN,
+            std=IMAGENET_STD,
+        )
+        for p in (wide_path, tall_path)
+    ]
+    local_batch = jax.tree.map(jnp.asarray, collate_naflex(examples))
+    local_features = encode_naflex_batch(dinov3_like, local_batch)
+    assert local_features.shape == (2, 32)
+```
+
+### Loading datasets with Hugging Face `datasets`
+
+Pair streaming Parquet image datasets such as `jxie/flickr8k` with `preprocess_naflex` and `collate_naflex`. Using one
+fixed `max_patches` budget keeps XLA on a single compiled executable across the entire dataset, and
+`.astype("bfloat16")` halves host-to-device transfer bytes when running `bfloat16` models:
+
+```python docs-test:network docs-test:requires=datasets,PIL
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+from datasets import load_dataset
+
+import meristax.vision.models as mxvm
+from meristax.vision import collate_naflex, preprocess_naflex
+
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
+ds = load_dataset("jxie/flickr8k", split="train", streaming=True)
+rows = list(ds.take(4))
+
+# 1. Pretrained DINOv3 (RoPE) with ImageNet normalization and max_patches=256.
+dinov3 = mxvm.dinov3_vits16_pretrain_lvd1689m(pretrained=True, dtype=jnp.bfloat16)
+dinov3_batch = collate_naflex(
+    [
+        preprocess_naflex(
+            row["image"],
+            patch_size=16,
+            max_patches=256,
+            mean=IMAGENET_MEAN,
+            std=IMAGENET_STD,
+            dtype="bfloat16",
+        )
+        for row in rows
+    ]
+)
+dinov3_jax = jax.tree.map(jnp.asarray, dinov3_batch)
+dinov3_embeddings = eqx.filter_jit(lambda m, b: jax.vmap(lambda x: m(x, inference=True))(b))(
+    dinov3, dinov3_jax
+)
+
+# 2. Pretrained SigLIP2 (learned APE) with [-1, 1] normalization—no dynamic_img_size rebuild needed.
+# Pass interpolate_mode="bilinear", interpolate_antialias=True to match HF Siglip2VisionModel NaFlex resampling.
+siglip2 = mxvm.siglip2_vitb16_256(pretrained=True, dtype=jnp.bfloat16)
+siglip2_batch = collate_naflex(
+    [
+        preprocess_naflex(
+            row["image"],
+            patch_size=16,
+            max_patches=256,
+            mean=(0.5, 0.5, 0.5),
+            std=(0.5, 0.5, 0.5),
+            resampling="bilinear",
+            dtype="bfloat16",
+        )
+        for row in rows
+    ]
+)
+siglip2_jax = jax.tree.map(jnp.asarray, siglip2_batch)
+siglip2_embeddings = eqx.filter_jit(lambda m, b: jax.vmap(lambda x: m(x, inference=True))(b))(
+    siglip2, siglip2_jax
+)
+print(dinov3_embeddings.shape, siglip2_embeddings.shape)
+```
+
+### Sharing a JAX-free data contract with `xylax` or Grain workers
+
+In multi-process data loaders (`xylax` or Grain), import only `meristax.vision` (never `meristax.vision.models` or
+`jax`) inside worker processes so workers never initialize a JAX runtime. Pin the exact preprocessing settings with
+`NaFlexPreprocessingSpec` and verify parity at worker startup via `fingerprint()`:
+
+```python docs-test:requires=PIL
+import json
+
+import numpy as np
+
+from meristax.vision import NaFlexImage, NaFlexPreprocessingSpec, collate_naflex
+
+
+class NaFlexHostWorker:
+    """JAX-free host transform for xylax / Grain worker processes."""
+
+    def __init__(self, expected_spec_payload: dict, *, expected_fingerprint: str, dtype: str = "float32"):
+        self.spec = NaFlexPreprocessingSpec.from_dict(expected_spec_payload)
+        if self.spec.fingerprint() != expected_fingerprint:
+            raise ValueError("Worker NaFlexPreprocessingSpec does not match training contract.")
+        self.dtype = dtype
+
+    def collate_records(self, records: list[dict]) -> NaFlexImage:
+        prepared = [self.spec.preprocess(rec["image"], dtype=self.dtype) for rec in records]
+        return collate_naflex(prepared, max_patches=self.spec.max_patches)
+
+
+training_spec = NaFlexPreprocessingSpec(
+    patch_size=16,
+    max_patches=16,
+    mean=(0.485, 0.456, 0.406),
+    std=(0.229, 0.224, 0.225),
+)
+serialized = json.loads(json.dumps(training_spec.to_dict()))
+worker = NaFlexHostWorker(serialized, expected_fingerprint=training_spec.fingerprint(), dtype="bfloat16")
+
+worker_batch = worker.collate_records(
+    [
+        {"image": np.full((64, 128, 3), 120, dtype=np.uint8)},
+        {"image": np.full((96, 64, 3), 200, dtype=np.uint8)},
+    ]
+)
+assert worker_batch.patches.shape == (2, 16, 3, 16, 16)
+assert worker_batch.coords.shape == (2, 16, 2)
+assert worker_batch.grid_shape.shape == (2, 2)
 ```
 
 ## ConvNeXt

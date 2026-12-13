@@ -113,9 +113,12 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
 
 - `PatchEmbedding(in_channels, embed_dim, patch_size, *, img_size, flatten, dynamic_img_size, dynamic_img_pad, weight_init="default", ...)`:
   conv with kernel = stride = patch size; returns `(num_patches, embed_dim)` or `(embed_dim, gh, gw)`;
-  `dynamic_feat_size(img_size)` gives the grid. Under `weight_init="jax"` (`lecun_normal`), `"trunc_normal"`
-  (`normal(0.02)`) or `"torchvision_mobilenet"` (kaiming-normal fan-out), `proj` is redrawn with a zero bias; other
-  schemes keep the Equinox (PyTorch) draw. `[patch.py:PatchEmbedding]`
+  `dynamic_feat_size(img_size)` gives the grid. `embed_patches(patches)` projects a pre-patchified NaFlex sequence
+  `(N, C, ph, pw)` by reshaping into a non-overlapping 1-row strip `(C, ph, N * pw)` through `self.proj` (preserving
+  PEFT and quantization wrappers without changing PyTree leaves) and `jax.vmap(self.norm)`. Under `weight_init="jax"`
+  (`lecun_normal`), `"trunc_normal"` (`normal(0.02)`) or `"torchvision_mobilenet"` (kaiming-normal fan-out), `proj` is
+  redrawn with a zero bias; other schemes keep the Equinox (PyTorch) draw. `[patch.py:PatchEmbedding]`,
+  `[patch.py:PatchEmbedding.embed_patches]`
 - `ConvPatchEmbed`, `PatchMerging` (tokens `(seqlen, in_dim) -> (seqlen/4, out_dim)`), `SEPatchMerging`.
   `[patch.py:ConvPatchEmbed]`, `[patch.py:PatchMerging]`, `[patch.py:SEPatchMerging]`. `PatchMerging` follows the
   MLLA/VSSD PatchMerging: conv1 (1x1 + ReLU), conv2 (3x3 depthwise stride 2 + ReLU) and conv3 (1x1 + GroupNorm, no
@@ -133,13 +136,17 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
 
 - `LearnedPosEmbed`: learned table with three prefix-token modes, static `antialias` (default `True`), `interpolation`
   (`"bicubic"` or `"bilinear"`) and `interpolate_offset` (`[0, 1)`, checked in `__check_init__`);
-  `resample(*, new_size, num_embedded_prefix_tokens=None, old_size=None)` and
+  `resample(*, new_size, num_embedded_prefix_tokens=None, old_size=None)`,
+  `resample_for_positions(coords, grid_shape, *, valid_mask=None, num_embedded_prefix_tokens=None, old_size=None)`,
+  `apply_for_positions(x, coords, grid_shape, *, valid_mask=None, cls_token=None, reg_tokens=None)`, and
   `__call__(x, *, cls_token, reg_tokens, dynamic_img_size)`. Off the native grid the patch table is resized in float32
   like PyTorch CPU `F.interpolate(align_corners=False)` with `scale_factor=(new + offset) / old`: plain bicubic is JAX
   `cubic-pytorch` (A=-0.75, replicated borders); antialiased bicubic and bilinear renormalize in-bounds taps and copy an
   axis whose size does not change. Prefix rows are kept and the result is cast back to the table dtype; at the native
-  square grid the table is returned unchanged. The resampling uses `jax.image.scale_and_translate`, which jax2onnx
-  exports as dense contractions (no ONNX `Resize`). `[posemb.py:LearnedPosEmbed]`, `[posemb.py:_resample_grid]`
+  square grid the table is returned unchanged. Dense resampling uses `jax.image.scale_and_translate`;
+  `resample_for_positions` builds separable float32 `(N, old)` weight matrices (`_1d_resample_weights`) and contracts
+  via `jnp.matmul` so traced dynamic `grid_shape` values work under `jax.vmap` and export to ONNX without `Resize`,
+  zeroing padded rows. `[posemb.py:LearnedPosEmbed]`, `[posemb.py:_resample_grid]`, `[posemb.py:_1d_resample_weights]`
 - `PosEmbMLPSwinv1D`, `PosEmbMLPSwinv2D` (Swin-v2 continuous relative position bias; their coordinates follow
   NVlabs/FasterViT `faster_vit.py` at 22154cc: `PosEmbMLPSwinv2D` divides offsets by `pretrained_window_size - 1` (or
   `window_size - 1`) before the log spacing (lines 226-240), and `PosEmbMLPSwinv1D` with `rank=2` gives each raster
@@ -153,12 +160,14 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
   `[attention.py:WindowedAttention]`, `[attention.py:HATBlock]`
 - RoPE: `RoPE(shape, base)` (interleaved), `DinoRoPE` (`get_factors(H, W, key, inference) -> RotaryFactors`,
   `split_half` layout), `VisionRoPE(strategy="period" | "mode", ...)` with `layout`,
-  `get_factors(H, W, num_prefix_tokens, key, inference)` and `__call__`,
+  `get_factors(H, W, num_prefix_tokens, key, inference)`,
+  `get_factors_for_positions(coords, grid_shape, *, num_prefix_tokens=0, key=None, inference=True)` (traced-grid NaFlex
+  factors with identity rotation on padded rows), and `__call__`,
   `CompositeVisionRoPE(patch_rope, reg_rope, num_prefix_tokens, num_registers, reg_grid)` for
-  `[CLS | registers | patches]` layouts, whose `get_factors(*, H, W, key=None, inference=True)` gives identity rows for
-  prefix tokens, and for registers when `reg_rope` is `None`. Computed static tables use
-  `meristax.core.paths.static_table`. `[posemb.py:RoPE]`, `[posemb.py:DinoRoPE]`, `[posemb.py:VisionRoPE]`,
-  `[posemb.py:CompositeVisionRoPE]`
+  `[CLS | registers | patches]` layouts, whose `get_factors(*, H, W, key=None, inference=True)` and
+  `get_factors_for_positions(coords, grid_shape, *, key=None, inference=True)` give identity rows for prefix tokens, and
+  for registers when `reg_rope` is `None`. Computed static tables use `meristax.core.paths.static_table`.
+  `[posemb.py:RoPE]`, `[posemb.py:DinoRoPE]`, `[posemb.py:VisionRoPE]`, `[posemb.py:CompositeVisionRoPE]`
 - `PosCNN` (tokens, square grid), `PosCNN2D` (`[C, H, W]`). `[posemb.py:PosCNN]`, `[posemb.py:PosCNN2D]`
 - `VisionRoPE.width_first_factors(grid)`: factors for a square grid that rotate width before height, evaluated while
   tracing. `[posemb.py:VisionRoPE.width_first_factors]`
@@ -238,7 +247,8 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
   unless `dynamic_img_size`, and with `dynamic_img_size` asserts divisibility by the patch size unless
   `dynamic_img_pad`. With `img_size=None` neither check runs and the strided conv drops leftover pixels unless
   `dynamic_img_pad`. With `dynamic_img_pad` it pads right/bottom by `(p - H % p) % p`. Its geometry fields are static.
-  `[patch.py:PatchEmbedding]`
+  `embed_patches` requires a 4-D floating `(N, C, ph, pw)` array matching `patch_size` and unwrapped `proj.in_channels`
+  with `N > 0`, raising `ValueError` otherwise. `[patch.py:PatchEmbedding]`, `[patch.py:PatchEmbedding.embed_patches]`
 - `MBConv`, `DSConv`, and `UIB` enable the residual only when `residual=True` (default `False`), `stride == 1`, and
   `in_channels == out_channels`; tuple arguments must have length 3 (`MBConv`) or 2 (`DSConv`). `MBConv` fuses when
   `fuse` is set and `in_channels <= fuse_threshold` (always with `fuse_threshold=None`), and `padding` (default
@@ -308,7 +318,10 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
   failure, so a jax2onnx fix turns them into failures that prompt removing this note and the matching docs/export.md
   limitation.
 - `LearnedPosEmbed` validates `cls_token` and `reg_tokens` shapes and resamples the grid part only, leaving prefix rows
-  unchanged. `[posemb.py:LearnedPosEmbed]`
+  unchanged. `resample_for_positions`, `apply_for_positions`, and `VisionRoPE.get_factors_for_positions` validate
+  `(N, 2)` coords and `(2,)` `grid_shape` via `[posemb.py:_parse_position_coords]`, add no static fields or leaves
+  (keeping checkpoint signatures and identity hashes unchanged), and never emit 0-length tensors when prefix counts are
+  zero. `[posemb.py:LearnedPosEmbed]`, `[posemb.py:VisionRoPE]`
 
 ## Side Effects
 
@@ -326,7 +339,7 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
 ## Verification
 
 - Run:
-  `devenv shell -- uv run pytest tests/vision/test_attention.py tests/vision/test_fastervit.py tests/vision/test_shvit.py tests/vision/test_convolution.py tests/vision/test_downsample.py tests/vision/test_patch.py tests/vision/test_posemb.py tests/vision/test_squeeze_excite.py tests/vision/test_wavelet.py tests/test_registry.py tests/core/test_generic.py tests/vision/test_eomt.py::test_scale_block_matches_its_transposed_convolution -q`
+  `devenv shell -- uv run pytest tests/vision/test_attention.py tests/vision/test_fastervit.py tests/vision/test_shvit.py tests/vision/test_convolution.py tests/vision/test_downsample.py tests/vision/test_patch.py tests/vision/test_posemb.py tests/vision/test_naflex.py tests/vision/test_squeeze_excite.py tests/vision/test_wavelet.py tests/test_registry.py tests/core/test_generic.py tests/vision/test_eomt.py::test_scale_block_matches_its_transposed_convolution -q`
 - `upsample_twofold` and `ConvNeXtOverlapStem` have no direct test. `MaskedKeyAttention` is covered by
   `tests/vision/test_attention.py::TestAttentionLayers::test_masked_key_attention_drops_only_the_key_bias`, and PEFT on
   its `qkv` by the `masked_key` tests in `tests/finetune/test_real_model_strategy_coverage.py`. EoMT's `ScaleBlock` test

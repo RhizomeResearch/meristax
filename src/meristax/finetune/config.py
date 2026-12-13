@@ -252,10 +252,18 @@ class FeatureSpec:
             )
         if self.mask_field is not None and not (
             self.token_selection == "last_valid"
-            or pooling in {"mean_token", "mean_frame", "last_token", "attention"}
+            or pooling
+            in {
+                "mean_token",
+                "mean_patch",
+                "cls_patch_mean",
+                "mean_frame",
+                "last_token",
+                "attention",
+            }
         ):
             raise ValueError(
-                "FeatureSpec.mask_field requires masked token/frame pooling or "
+                "FeatureSpec.mask_field requires masked token/patch/frame pooling or "
                 "token_selection='last_valid'."
             )
 

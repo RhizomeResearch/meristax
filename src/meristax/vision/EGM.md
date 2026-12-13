@@ -3,8 +3,10 @@
 ## Overview
 
 The vision modality of Meristax: registered image models, vision-specific layers, query-segmentation training utilities,
-and a few top-level helpers for image loading, segmentation post-processing, and bounded PMT checkpoints. `__init__.py`
-holds only a docstring; import subpackages explicitly (`meristax.vision.models`, `meristax.vision.layers`,
+JAX-free NaFlex host preprocessing, and top-level helpers for image loading, segmentation post-processing, and bounded
+PMT checkpoints. `__init__.py` lazily re-exports the JAX-free NaFlex host helpers from sibling `naflex.py` through
+module `__getattr__` so data-loading workers (`xylax`, Grain) can import `meristax.vision` or `meristax.vision.naflex`
+without initializing JAX or Equinox; import subpackages explicitly (`meristax.vision.models`, `meristax.vision.layers`,
 `meristax.vision.query_training`) or the top-level modules below, including the sampling operations in
 `meristax.vision.ops`.
 
@@ -19,6 +21,27 @@ holds only a docstring; import subpackages explicitly (`meristax.vision.models`,
   named preset factories, auto-exported through each module's `__all__`.
 - [`query_training`](./query_training/EGM.md): JAX-native query matching, point sampling, and Mask2Former-style
   segmentation losses for EoMT and PMT outputs.
+
+### NaFlex host preprocessing (`naflex.py`, lazily re-exported by `__init__.py`)
+
+- `NaFlexImage(patches, coords, grid_shape)`: `NamedTuple` PyTree for variable-aspect ViT patch sequences (`patches`
+  `(..., N, C, ph, pw)` floating, `coords` `(..., N, 2)` int32 `(row, col)` with `(-1, -1)` padding, `grid_shape`
+  `(..., 2)` int32 `(grid_h, grid_w)`), exposing `.valid_mask` (`True = valid` within `[0, grid_h) x [0, grid_w)`) and
+  `.astype(dtype)` (casts `patches` to floating `dtype`, preserving `coords`/`grid_shape`). `[naflex.py:NaFlexImage]`
+- `NaFlexPreprocessingSpec(patch_size=(16, 16), max_patches=256, mean=None, std=None, resampling="bicubic")`: frozen
+  host-pipeline contract with `.to_dict()`, `.from_dict(payload)`, `.fingerprint() -> "sha256:..."`, and
+  `.preprocess(image, *, dtype=np.float32) -> NaFlexImage`. `[naflex.py:NaFlexPreprocessingSpec]`
+- `naflex_grid_size(height, width, *, patch_size=16, max_patches=256) -> (grid_h, grid_w)`: solves SigLIP 2's NaFlex
+  scaling criterion (`max(1, ceil(H * s / ph)) * max(1, ceil(W * s / pw)) <= max_patches`) in exact integer arithmetic,
+  guaranteeing `1 <= grid_h * grid_w <= max_patches` and exact transpose symmetry. `[naflex.py:naflex_grid_size]`
+- `patchify_array(image, *, patch_size=16, max_patches=None) -> NaFlexImage`: pure-NumPy channel-first floating
+  `(C, H, W)` array to padded `NaFlexImage` (no Pillow required). `[naflex.py:patchify_array]`
+- `preprocess_naflex(image, *, patch_size=16, max_patches=256, mean=None, std=None, resampling="bicubic", dtype=np.float32) -> NaFlexImage`:
+  accepts a path, `PIL.Image.Image`, or `uint8 (H, W, 3)` RGB NumPy array; resizes with Pillow (`bicubic` or
+  `bilinear`), scales to `[0, 1]`, optionally normalizes `(x - mean) / std` in float32, and packs into a padded
+  `NaFlexImage` in `dtype`. `[naflex.py:preprocess_naflex]`
+- `collate_naflex(examples, *, max_patches=None) -> NaFlexImage`: stacks unbatched `NaFlexImage` items into one padded
+  batch, tail-padding shorter items with zero patches and `(-1, -1)` coords. `[naflex.py:collate_naflex]`
 
 ### Image loading (`io.py`)
 
@@ -94,6 +117,13 @@ holds only a docstring; import subpackages explicitly (`meristax.vision.models`,
 
 ## Invariants
 
+- Importing `meristax.vision` or `meristax.vision.naflex` never imports `jax`, `equinox`, `huggingface_hub`, `lignax`,
+  `torch`, `tensorflow`, or `meristax.vision.models` (`[__init__.py:__getattr__]`). `preprocess_naflex` lazily imports
+  Pillow, raising `ImportError` naming the `extras` extra when absent, and rejects float arrays, CHW arrays, mismatched
+  `mean`/`std`, non-positive `std`, invalid `resampling`, and non-floating `dtype` (`[naflex.py:preprocess_naflex]`,
+  `[naflex.py:_require_pillow]`). `NaFlexPreprocessingSpec.from_dict` rejects unknown and missing required fields, and
+  `collate_naflex` rejects empty inputs, non-`NaFlexImage` items, mismatched patch shapes or dtypes, and `max_patches`
+  below the longest item (`[naflex.py:NaFlexPreprocessingSpec.from_dict]`, `[naflex.py:collate_naflex]`).
 - `load_image` raises `ValueError` when only one of `mean` / `std` is given, and requires Pillow, raising an
   `ImportError` naming the `extras` extra when it is missing. `[io.py:load_image]`
 - `roi_align` with `sampling_ratio <= 0` takes `ceil(roi_size / output_size)` samples per bin and axis, evaluated
@@ -142,7 +172,8 @@ holds only a docstring; import subpackages explicitly (`meristax.vision.models`,
 
 ## Side Effects
 
-- `load_image` reads the image file from disk. `[io.py:load_image]`
+- `load_image` and `preprocess_naflex` (when given a path) read image files from disk. `[io.py:load_image]`,
+  `[naflex.py:preprocess_naflex]`
 - `save_pmt_checkpoint` and `save_pmt_decoder` write a checkpoint directory at exactly `path` through
   `meristax.serialization.save_model` (`config.json`, `model.safetensors`, and `state.safetensors` for BatchNorm PMT).
   Loading reads through `inspect_checkpoint` and `load_weights` with optional `CheckpointLimits` and writes nothing.
@@ -155,7 +186,8 @@ holds only a docstring; import subpackages explicitly (`meristax.vision.models`,
 ## Verification
 
 - Run:
-  `devenv shell -- uv run pytest tests/vision/test_io.py tests/vision/test_ops.py tests/vision/test_eomt.py tests/vision/test_pmt.py tests/vision/test_query_training.py tests/vision/test_models.py tests/vision/test_attention.py tests/vision/test_convolution.py tests/vision/test_segmentation.py tests/vision/test_sam3_tiny_reference.py::test_antialiased_resize_matches_torch tests/test_optional_dependencies.py::test_load_image_missing_pillow_names_extras_extra -q`
+  `devenv shell -- uv run pytest tests/vision/test_io.py tests/vision/test_naflex.py tests/vision/test_ops.py tests/vision/test_eomt.py tests/vision/test_pmt.py tests/vision/test_query_training.py tests/vision/test_models.py tests/vision/test_attention.py tests/vision/test_convolution.py tests/vision/test_segmentation.py tests/vision/test_sam3_tiny_reference.py::test_antialiased_resize_matches_torch tests/test_optional_dependencies.py::test_load_image_missing_pillow_names_extras_extra tests/test_optional_dependencies.py::test_vision_preprocess_naflex_missing_pillow_names_extras_extra tests/multimodal/test_import_firewall.py -q`
 - `tests/vision/test_sam3_tiny_reference.py::test_antialiased_resize_matches_torch` is the only test of
-  `resize_bilinear_antialias`, and `tests/test_optional_dependencies.py` covers the missing-Pillow `ImportError` of
-  `load_image`.
+  `resize_bilinear_antialias`, `tests/test_optional_dependencies.py` covers the missing-Pillow `ImportError` of
+  `load_image` and `preprocess_naflex`, and `tests/multimodal/test_import_firewall.py` guards the JAX-free import
+  boundary of `meristax.vision` and `meristax.vision.naflex`.

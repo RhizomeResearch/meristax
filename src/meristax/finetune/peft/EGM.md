@@ -411,9 +411,14 @@ VPT, P-Tuning v2), and BitFit.
   the selected transformer layers (chunks unrolled, counted by `_num_layers`) with prompts in place. They are before any
   norm unless `apply_norm=True`, which maps `base.norm` over each output and raises `ValueError` if the base has none.
   On ViT each output is the tokens the next layer's `token_transform` receives, plus the final output, so a chunk with a
-  non-identity `posemb` or a `downsample` raises `ValueError` [prompts.py:PromptedModel.intermediate_features]
-  [prompts.py:\_meristax_vit_features] [prompts.py:\_check_chunk_runs_layer_by_layer] [prompts.py:\_holds_peft_wrappers]
-  [prompts.py:\_simple_token_features] [prompts.py:\_token_layers] [../feature_extraction.py:\_layout_readout_pool]
+  non-identity `posemb` or a `downsample` raises `ValueError`. On `NaFlexImage` inputs, `_meristax_vit_features` sets
+  `insert_index` (`0` for `before_all`/`input`, `1` for `after_cls`) on its `token_transform` so `VisionTransformer`
+  aligns the prompted valid-token mask, `forward_features()` and `intermediate_features(apply_norm=True)` zero padded
+  slots after `base.norm`, and `__call__()` passes the prompted valid-token mask into `_layout_readout_pool` (zeroing
+  padded head outputs when `global_pool == ""`) [prompts.py:PromptedModel.intermediate_features]
+  [prompts.py:\_meristax_vit_features] [prompts.py:\_naflex_prompted_token_valid]
+  [prompts.py:\_check_chunk_runs_layer_by_layer] [prompts.py:\_holds_peft_wrappers] [prompts.py:\_simple_token_features]
+  [prompts.py:\_token_layers] [../feature_extraction.py:\_layout_readout_pool]
   [../feature_extraction.py:\_prompted_readout_type]
 - `PEFTConfig` must equal the set of config types registered by the parent package's serialization codecs, which is
   checked at import time [\_\_init\_\_.py:PEFTConfig] [../serialization.py:\_validate_codec_config_families]

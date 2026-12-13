@@ -113,6 +113,95 @@ def dense_fourier_encoding(
     return jnp.moveaxis(encoded, -1, 0).astype(dtype)
 
 
+def _parse_position_coords(
+    coords: Integer[Array, "n 2"],
+    grid_shape: Integer[Array, " 2"],
+    *,
+    valid_mask: Array | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Validate ``(coords, grid_shape)`` and return ``(row, col, h, w, valid)``."""
+    coords_arr = jnp.asarray(coords)
+    grid_arr = jnp.asarray(grid_shape)
+    if coords_arr.ndim != 2 or coords_arr.shape[1] != 2:
+        raise ValueError(
+            f"coords must have shape (num_patches, 2), got {coords_arr.shape}."
+        )
+    if grid_arr.shape != (2,):
+        raise ValueError(f"grid_shape must have shape (2,), got {grid_arr.shape}.")
+    row, col = coords_arr[:, 0], coords_arr[:, 1]
+    h, w = grid_arr[0], grid_arr[1]
+    valid = (row >= 0) & (col >= 0) & (row < h) & (col < w)
+    if valid_mask is not None:
+        valid = valid & jnp.asarray(valid_mask, dtype=jnp.bool_)
+    return row, col, h, w, valid
+
+
+def _cubic_kernel(distance: jax.Array, a: float) -> jax.Array:
+    """Keys cubic interpolation kernel (PyTorch uses ``a=-0.75``, antialiased ``a=-0.5``)."""
+    d = jnp.abs(distance)
+    near = ((a + 2.0) * d - (a + 3.0)) * d * d + 1.0
+    far = ((a * d - 5.0 * a) * d + 8.0 * a) * d - 4.0 * a
+    return jnp.where(d < 1.0, near, jnp.where(d < 2.0, far, 0.0))
+
+
+def _1d_resample_weights(
+    old: int,
+    new: jax.Array,
+    pos: jax.Array,
+    *,
+    interpolation: str,
+    antialias: bool,
+    offset: float,
+    use_identity: jax.Array,
+) -> Float[Array, "n old"]:
+    """Compute float32 ``(N, old)`` resampling weights for dynamic target length *new*.
+
+    Matches :func:`_resample_grid` (PyTorch CPU ``F.interpolate(align_corners=False)``)
+    without requiring a static output grid shape, so heterogeneous grids can be
+    vmapped inside one compiled call.
+    """
+    safe_new = jnp.maximum(new.astype(jnp.float32), 1.0)
+    skips_unchanged = antialias or interpolation == "bilinear"
+    axis_unchanged = use_identity | ((new == old) & skips_unchanged)
+    inv_scale = jnp.where(
+        axis_unchanged,
+        jnp.float32(1.0),
+        jnp.float32(old) / (safe_new + jnp.float32(offset)),
+    )
+
+    if antialias:
+        k = jnp.arange(old, dtype=jnp.float32)
+        support_scale = jnp.maximum(inv_scale, jnp.float32(1.0))
+        center = (pos + jnp.float32(0.5)) * inv_scale
+        x = (k[None, :] + jnp.float32(0.5) - center[:, None]) / support_scale
+        if interpolation == "bicubic":
+            weights = _cubic_kernel(x, -0.5)
+        else:
+            weights = jnp.maximum(jnp.float32(0.0), jnp.float32(1.0) - jnp.abs(x))
+        total = jnp.sum(weights, axis=-1, keepdims=True)
+        return weights / jnp.where(total > 0.0, total, jnp.float32(1.0))
+
+    if interpolation == "bicubic":
+        source = (pos + jnp.float32(0.5)) * inv_scale - jnp.float32(0.5)
+        base = jnp.floor(source).astype(jnp.int32)
+        taps = base[:, None] + jnp.array([-1, 0, 1, 2], dtype=jnp.int32)[None, :]
+        tap_weights = _cubic_kernel(source[:, None] - taps.astype(jnp.float32), -0.75)
+        clamped = jnp.clip(taps, 0, old - 1)
+        one_hot = jax.nn.one_hot(clamped, old, dtype=jnp.float32)
+        return jnp.einsum("nt,nto->no", tap_weights, one_hot)
+
+    source = jnp.maximum(
+        (pos + jnp.float32(0.5)) * inv_scale - jnp.float32(0.5), jnp.float32(0.0)
+    )
+    base = jnp.floor(source).astype(jnp.int32)
+    idx0 = jnp.clip(base, 0, old - 1)
+    idx1 = jnp.clip(base + 1, 0, old - 1)
+    frac = source - base.astype(jnp.float32)
+    return (jnp.float32(1.0) - frac)[:, None] * jax.nn.one_hot(
+        idx0, old, dtype=jnp.float32
+    ) + frac[:, None] * jax.nn.one_hot(idx1, old, dtype=jnp.float32)
+
+
 def _resample_grid(
     grid: Float[Array, "h w dim"],
     new_size: tuple[int, int],
@@ -244,6 +333,184 @@ class LearnedPosEmbed(eqx.Module):
             grid = jnp.concatenate([prefix, grid], axis=0)
         return grid
 
+    def resample_for_positions(
+        self,
+        coords: Integer[Array, "n 2"],
+        grid_shape: Integer[Array, " 2"],
+        *,
+        valid_mask: Array | None = None,
+        num_embedded_prefix_tokens: int | None = None,
+        old_size: tuple[int, int] | None = None,
+    ) -> jax.Array:
+        """Resample the learned position table for explicit ``(row, col)`` patch coords.
+
+        Computes interpolation weights and the table contraction in float32 and
+        returns the table's dtype, with padded patch rows zeroed. ``grid_shape``
+        may be a traced JAX array, enabling ``jax.vmap`` across mixed aspect ratios.
+        """
+        row, col, h, w, valid = _parse_position_coords(
+            coords, grid_shape, valid_mask=valid_mask
+        )
+
+        pe = self.weight
+        num_embedded_prefix_tokens = (
+            self.num_embedded_prefix_tokens
+            if num_embedded_prefix_tokens is None
+            else num_embedded_prefix_tokens
+        )
+        if old_size is None:
+            L = pe.shape[0] - num_embedded_prefix_tokens
+            hw = int(math.sqrt(L))
+            old_size = (hw, hw)
+        old_h, old_w = old_size
+
+        pos_h = jnp.where(valid, row, 0).astype(jnp.float32)
+        pos_w = jnp.where(valid, col, 0).astype(jnp.float32)
+        use_identity = (h == old_h) & (w == old_w) & (old_h == old_w)
+
+        w_h = _1d_resample_weights(
+            old_h,
+            h,
+            pos_h,
+            interpolation=self.interpolation,
+            antialias=self.antialias,
+            offset=self.interpolate_offset,
+            use_identity=use_identity,
+        )
+        w_w = _1d_resample_weights(
+            old_w,
+            w,
+            pos_w,
+            interpolation=self.interpolation,
+            antialias=self.antialias,
+            offset=self.interpolate_offset,
+            use_identity=use_identity,
+        )
+        weights_2d = (w_h[:, :, None] * w_w[:, None, :]).reshape(
+            row.shape[0], old_h * old_w
+        )
+        grid_flat = pe[num_embedded_prefix_tokens:].astype(jnp.float32)
+        sampled = jnp.matmul(
+            weights_2d, grid_flat, preferred_element_type=jnp.float32
+        ).astype(pe.dtype)
+        sampled = jnp.where(valid[:, None], sampled, jnp.zeros_like(sampled))
+
+        if num_embedded_prefix_tokens:
+            prefix = pe[:num_embedded_prefix_tokens]
+            sampled = jnp.concatenate([prefix, sampled], axis=0)
+        return sampled
+
+    def _assemble_tokens(
+        self,
+        x: jax.Array,
+        pos_embed: jax.Array,
+        *,
+        cls_token: jax.Array | None,
+        reg_tokens: jax.Array | None,
+        patch_valid: jax.Array | None = None,
+    ) -> jax.Array:
+        to_cat = []
+        if cls_token is not None:
+            if cls_token.shape[-1] != self.dim or cls_token.shape[0] != 1:
+                raise ValueError(
+                    f"cls_token must have shape (1, {self.dim}), got {cls_token.shape}"
+                )
+            to_cat.append(cls_token)
+        if reg_tokens is not None:
+            if reg_tokens.ndim != 2 or reg_tokens.shape[-1] != self.dim:
+                raise ValueError(
+                    f"reg_tokens must have shape (R, {self.dim}), got {reg_tokens.shape}"
+                )
+            to_cat.append(reg_tokens)
+
+        if not self.global_pos_embed_cls:
+            # Add pos to patches only; then prepend any prefix tokens (cls/reg)
+            x = x + pos_embed
+            if patch_valid is not None:
+                x = jnp.where(patch_valid[:, None], x, jnp.zeros_like(x))
+            if to_cat:
+                x = jnp.concatenate(to_cat + [x], axis=0)
+
+        elif self.global_pos_embed_reg:
+            # All prefix tokens (cls + reg) are included in the positional grid; concat first, then add
+            if to_cat:
+                x = jnp.concatenate(to_cat + [x], axis=0)
+            x = x + pos_embed
+            if patch_valid is not None:
+                n_prefix = sum(t.shape[0] for t in to_cat)
+                valid = (
+                    jnp.concatenate(
+                        [jnp.ones((n_prefix,), dtype=jnp.bool_), patch_valid], axis=0
+                    )
+                    if n_prefix > 0
+                    else patch_valid
+                )
+                x = jnp.where(valid[:, None], x, jnp.zeros_like(x))
+
+        else:
+            # Only the class token is embedded with patches; reg tokens (if any) are inserted after
+            # the class token and before the patch tokens without global posemb.
+            # Note: this branch assumes that if reg_tokens are used, a cls_token exists too.
+            if cls_token is None and reg_tokens is not None:
+                raise ValueError(
+                    "Configuration invalid: reg_tokens without cls_token when "
+                    "global_pos_embed_reg=False and global_pos_embed_cls=True."
+                )
+            x = jnp.concatenate(to_cat[:1] + [x], axis=0)  # cat cls_token if present
+            x = x + pos_embed
+            if patch_valid is not None:
+                n_cls = to_cat[0].shape[0] if to_cat else 0
+                valid = (
+                    jnp.concatenate(
+                        [jnp.ones((n_cls,), dtype=jnp.bool_), patch_valid], axis=0
+                    )
+                    if n_cls > 0
+                    else patch_valid
+                )
+                x = jnp.where(valid[:, None], x, jnp.zeros_like(x))
+            if reg_tokens is not None:
+                # Insert reg_tokens between cls and patch tokens
+                x = jnp.concatenate([x[:1], reg_tokens, x[1:]], axis=0)
+
+        return x
+
+    def apply_for_positions(
+        self,
+        x: Float[Array, "n dim"],
+        coords: Integer[Array, "n 2"],
+        grid_shape: Integer[Array, " 2"],
+        *,
+        valid_mask: Array | None = None,
+        cls_token: jax.Array | None = None,
+        reg_tokens: jax.Array | None = None,
+    ) -> jax.Array:
+        """Add coordinate-resampled positional embeddings and prepend prefix tokens."""
+        if x.ndim != 2 or x.shape[-1] != self.dim:
+            raise ValueError(
+                f"Expected patch tokens of shape (N, {self.dim}), got {x.shape}."
+            )
+        row, _, _, _, patch_valid = _parse_position_coords(
+            coords, grid_shape, valid_mask=valid_mask
+        )
+        if row.shape[0] != x.shape[0]:
+            raise ValueError(
+                f"coords length ({row.shape[0]}) must match patch count ({x.shape[0]})."
+            )
+
+        pos_embed = self.resample_for_positions(
+            coords,
+            grid_shape,
+            valid_mask=patch_valid,
+            old_size=(self.embed_size, self.embed_size),
+        )
+        return self._assemble_tokens(
+            x,
+            pos_embed,
+            cls_token=cls_token,
+            reg_tokens=reg_tokens,
+            patch_valid=patch_valid,
+        )
+
     def __call__(
         self,
         x: jax.Array,
@@ -277,48 +544,12 @@ class LearnedPosEmbed(eqx.Module):
         else:
             pos_embed = self.weight
 
-        to_cat = []
-        if cls_token is not None:
-            if cls_token.shape[-1] != self.dim or cls_token.shape[0] != 1:
-                raise ValueError(
-                    f"cls_token must have shape (1, {self.dim}), got {cls_token.shape}"
-                )
-            to_cat.append(cls_token)
-        if reg_tokens is not None:
-            if reg_tokens.ndim != 2 or reg_tokens.shape[-1] != self.dim:
-                raise ValueError(
-                    f"reg_tokens must have shape (R, {self.dim}), got {reg_tokens.shape}"
-                )
-            to_cat.append(reg_tokens)
-
-        if not self.global_pos_embed_cls:
-            # Add pos to patches only; then prepend any prefix tokens (cls/reg)
-            x = x + pos_embed
-            if to_cat:
-                x = jnp.concatenate(to_cat + [x], axis=0)
-
-        elif self.global_pos_embed_reg:
-            # All prefix tokens (cls + reg) are included in the positional grid; concat first, then add
-            if to_cat:
-                x = jnp.concatenate(to_cat + [x], axis=0)
-            x = x + pos_embed
-
-        else:
-            # Only the class token is embedded with patches; reg tokens (if any) are inserted after
-            # the class token and before the patch tokens without global posemb.
-            # Note: this branch assumes that if reg_tokens are used, a cls_token exists too.
-            if cls_token is None and reg_tokens is not None:
-                raise ValueError(
-                    "Configuration invalid: reg_tokens without cls_token when "
-                    "global_pos_embed_reg=False and global_pos_embed_cls=True."
-                )
-            x = jnp.concatenate(to_cat[:1] + [x], axis=0)  # cat cls_token if present
-            x = x + pos_embed
-            if reg_tokens is not None:
-                # Insert reg_tokens between cls and patch tokens
-                x = jnp.concatenate([x[:1], reg_tokens, x[1:]], axis=0)
-
-        return x
+        return self._assemble_tokens(
+            x,
+            pos_embed,
+            cls_token=cls_token,
+            reg_tokens=reg_tokens,
+        )
 
 
 @register_posemb()
@@ -1015,31 +1246,13 @@ class VisionRoPE(eqx.Module):
             freqs = jnp.ones(self.num_freqs, dtype=jnp.float32)
         return freqs.astype(self.dtype)
 
-    def _coords_period(
-        self, H: int, W: int, *, key: PRNGKeyArray, inference: bool
+    def _augment_period_coords(
+        self, coords: jax.Array, *, key: PRNGKeyArray, inference: bool
     ) -> jax.Array:
-        """Normalised coords in [-1, 1] with optional augmentations, shape (H*W, 2)."""
-        dtype = self.dtype
-
-        if self.normalize_coords == "max":
-            d = float(max(H, W))
-            ch = jnp.arange(0.5, H, step=1.0) / d
-            cw = jnp.arange(0.5, W, step=1.0) / d
-        elif self.normalize_coords == "min":
-            d = float(min(H, W))
-            ch = jnp.arange(0.5, H, step=1.0) / d
-            cw = jnp.arange(0.5, W, step=1.0) / d
-        else:
-            ch = jnp.arange(0.5, H, step=1.0) / float(H)
-            cw = jnp.arange(0.5, W, step=1.0) / float(W)
-
-        hh, ww = jnp.meshgrid(ch, cw, indexing="ij")
-        coords = jnp.stack([hh, ww], axis=-1).reshape(H * W, 2)
-        coords = (2.0 * coords - 1.0).astype(dtype)
-
         if inference:
             return coords
 
+        dtype = self.dtype
         k_shift, k_jitter, k_rescale = jax.random.split(key, 3)
 
         if self.shift_coords is not None:
@@ -1067,6 +1280,29 @@ class VisionRoPE(eqx.Module):
             coords = coords * rescale
 
         return coords
+
+    def _coords_period(
+        self, H: int, W: int, *, key: PRNGKeyArray, inference: bool
+    ) -> jax.Array:
+        """Normalised coords in [-1, 1] with optional augmentations, shape (H*W, 2)."""
+        dtype = self.dtype
+
+        if self.normalize_coords == "max":
+            d = float(max(H, W))
+            ch = jnp.arange(0.5, H, step=1.0) / d
+            cw = jnp.arange(0.5, W, step=1.0) / d
+        elif self.normalize_coords == "min":
+            d = float(min(H, W))
+            ch = jnp.arange(0.5, H, step=1.0) / d
+            cw = jnp.arange(0.5, W, step=1.0) / d
+        else:
+            ch = jnp.arange(0.5, H, step=1.0) / float(H)
+            cw = jnp.arange(0.5, W, step=1.0) / float(W)
+
+        hh, ww = jnp.meshgrid(ch, cw, indexing="ij")
+        coords = jnp.stack([hh, ww], axis=-1).reshape(H * W, 2)
+        coords = (2.0 * coords - 1.0).astype(dtype)
+        return self._augment_period_coords(coords, key=key, inference=inference)
 
     def _coords_mode(self, H: int, W: int) -> tuple[jax.Array, jax.Array]:
         """Position vectors rescaled by pt_seq_len, shapes (H,) and (W,)."""
@@ -1136,6 +1372,78 @@ class VisionRoPE(eqx.Module):
                 count=num_prefix_tokens,
             )
 
+        return factors
+
+    def get_factors_for_positions(
+        self,
+        coords: Integer[Array, "n 2"],
+        grid_shape: Integer[Array, " 2"],
+        *,
+        num_prefix_tokens: int = 0,
+        key: PRNGKeyArray | None = None,
+        inference: bool = True,
+    ) -> RotaryFactors:
+        """Compute rotary factors for explicit ``(row, col)`` NaFlex patch coordinates.
+
+        Padded coordinates (outside ``[0, grid_h) x [0, grid_w)``, such as
+        ``(-1, -1)``) and optional prefix tokens receive identity rotation
+        (``sin=0, cos=1``). ``grid_shape`` may be a traced JAX array.
+        """
+        row, col, h, w, valid = _parse_position_coords(coords, grid_shape)
+        dtype = self.dtype
+        freqs = self.freqs
+        safe_h = jnp.maximum(h, 1).astype(jnp.float32)
+        safe_w = jnp.maximum(w, 1).astype(jnp.float32)
+        safe_r = jnp.where(valid, row, 0).astype(jnp.float32)
+        safe_c = jnp.where(valid, col, 0).astype(jnp.float32)
+
+        if self.strategy == "period":
+            assert self.D_head is not None
+            if key is None and not inference:
+                raise ValueError(
+                    "A PRNG key is required for period-based RoPE during training."
+                )
+            key = default_key_for_mode(key, inference=inference)
+            D_quarter = self.D_head // 4
+
+            if self.normalize_coords == "max":
+                d = jnp.maximum(safe_h, safe_w)
+                ch = (safe_r + 0.5) / d
+                cw = (safe_c + 0.5) / d
+            elif self.normalize_coords == "min":
+                d = jnp.minimum(safe_h, safe_w)
+                ch = (safe_r + 0.5) / d
+                cw = (safe_c + 0.5) / d
+            else:
+                ch = (safe_r + 0.5) / safe_h
+                cw = (safe_c + 0.5) / safe_w
+
+            norm_coords = (2.0 * jnp.stack([ch, cw], axis=-1) - 1.0).astype(dtype)
+            norm_coords = self._augment_period_coords(
+                norm_coords, key=key, inference=inference
+            )
+            angles = (2.0 * jnp.pi * norm_coords[:, :, None]) / freqs[None, None, :]
+            angles = angles.reshape(row.shape[0], 2 * D_quarter)
+            angles = jnp.tile(angles, (1, 2))
+
+        else:  # "mode"
+            assert self.pt_seq_len is not None
+            t_h = safe_r / safe_h * self.pt_seq_len
+            t_w = safe_c / safe_w * self.pt_seq_len
+            freqs_h = jnp.repeat(t_h[:, None] * freqs[None, :], 2, axis=-1)
+            freqs_w = jnp.repeat(t_w[:, None] * freqs[None, :], 2, axis=-1)
+            angles = jnp.concatenate([freqs_h, freqs_w], axis=-1)
+
+        sin = jnp.where(valid[:, None], jnp.sin(angles), 0.0).astype(dtype)
+        cos = jnp.where(valid[:, None], jnp.cos(angles), 1.0).astype(dtype)
+
+        factors = RotaryFactors(sin=sin, cos=cos, layout=self.layout)
+        if num_prefix_tokens > 0:
+            factors = insert_rotary_identity(
+                factors,
+                index=0,
+                count=num_prefix_tokens,
+            )
         return factors
 
     def width_first_factors(self, grid: int) -> RotaryFactors:
@@ -1246,24 +1554,13 @@ class CompositeVisionRoPE(eqx.Module):
             reg_grid = (side, side)
         self.reg_grid = reg_grid if reg_grid is not None else (0, 0)
 
-    def get_factors(
+    def _assemble_factors(
         self,
+        patch_factors: RotaryFactors,
         *,
-        H: int,
-        W: int,
         key: PRNGKeyArray | None = None,
         inference: bool = True,
     ) -> RotaryFactors:
-        """Compute rotary factors for the full sequence.
-
-        Returns shape ``(num_prefix + num_registers + H*W, D_out)``.
-        """
-        patch_factors = self.patch_rope.get_factors(
-            H=H,
-            W=W,
-            key=key,
-            inference=inference,
-        )
         sin_p, cos_p = patch_factors.sin, patch_factors.cos
         D_out = sin_p.shape[-1]
         dtype = sin_p.dtype
@@ -1301,6 +1598,47 @@ class CompositeVisionRoPE(eqx.Module):
             cos=jnp.concatenate(parts_cos, axis=0),
             layout=patch_factors.layout,
         )
+
+    def get_factors(
+        self,
+        *,
+        H: int,
+        W: int,
+        key: PRNGKeyArray | None = None,
+        inference: bool = True,
+    ) -> RotaryFactors:
+        """Compute rotary factors for the full sequence.
+
+        Returns shape ``(num_prefix + num_registers + H*W, D_out)``.
+        """
+        patch_factors = self.patch_rope.get_factors(
+            H=H,
+            W=W,
+            key=key,
+            inference=inference,
+        )
+        return self._assemble_factors(patch_factors, key=key, inference=inference)
+
+    def get_factors_for_positions(
+        self,
+        coords: Integer[Array, "n 2"],
+        grid_shape: Integer[Array, " 2"],
+        *,
+        key: PRNGKeyArray | None = None,
+        inference: bool = True,
+    ) -> RotaryFactors:
+        """Compute rotary factors for a NaFlex sequence with explicit patch coordinates.
+
+        Returns shape ``(num_prefix + num_registers + N, D_out)`` in
+        ``[CLS | registers | patches]`` order.
+        """
+        patch_factors = self.patch_rope.get_factors_for_positions(
+            coords,
+            grid_shape,
+            key=key,
+            inference=inference,
+        )
+        return self._assemble_factors(patch_factors, key=key, inference=inference)
 
     def __call__(
         self,

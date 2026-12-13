@@ -8,6 +8,7 @@ from meristax.language.tokenizers import _require_tokenizers
 from meristax.multimodal.preprocessing import preprocess_image
 from meristax.utils import PCAVisualizer, plot_image_and_feature_map
 from meristax.vision.io import load_image
+from meristax.vision.naflex import preprocess_naflex
 
 
 def _make_import_fail(monkeypatch, missing_package, substitutes=None):
@@ -87,3 +88,12 @@ def test_multimodal_preprocess_image_missing_pillow_names_multimodal_extra(monke
         preprocess_image(object())
 
     _assert_recovery_message(exc_info, cause, "multimodal")
+
+
+def test_vision_preprocess_naflex_missing_pillow_names_extras_extra(monkeypatch):
+    cause = _make_import_fail(monkeypatch, "PIL")
+
+    with pytest.raises(ImportError) as exc_info:
+        preprocess_naflex(object())
+
+    _assert_recovery_message(exc_info, cause, "extras")

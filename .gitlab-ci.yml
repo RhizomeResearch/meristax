@@ -121,7 +121,7 @@ test:extra:extras:
   before_script:
     - uv sync --locked --python "$PYTHON_VERSION" --group dev --extra extras
   script:
-    - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider tests/vision/test_io.py tests/test_utils.py
+    - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider tests/vision/test_io.py tests/vision/test_naflex.py::TestHostNaFlex tests/test_utils.py
 
 test:extra:tokenizers:
   stage: test
@@ -145,7 +145,7 @@ test:extra:multimodal:
   before_script:
     - uv sync --locked --python "$PYTHON_VERSION" --group dev --extra multimodal
   script:
-    - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider tests/language/test_tokenizers.py tests/vision/test_io.py tests/multimodal/test_preprocessing.py
+    - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider tests/language/test_tokenizers.py tests/vision/test_io.py tests/vision/test_naflex.py::TestHostNaFlex tests/multimodal/test_preprocessing.py
 
 test:extra:torch:
   stage: test

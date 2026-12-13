@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import inspect
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 import equinox as eqx
 import jax
@@ -241,7 +241,17 @@ class PromptedModel(eqx.Module):
         outputs = (layer_outputs[index] for index in sorted(wanted))
         if norm is None:
             return tuple(outputs)
-        return tuple(_map_tokens(norm, output) for output in outputs)
+        token_valid = _naflex_prompted_token_valid(self, args, kwargs)
+        if token_valid is None:
+            return tuple(_map_tokens(norm, output) for output in outputs)
+        return tuple(
+            jnp.where(
+                token_valid[:, None],
+                (normed := _map_tokens(norm, output)),
+                jnp.zeros_like(normed),
+            )
+            for output in outputs
+        )
 
     def _prompted_tokens(
         self,
@@ -305,6 +315,9 @@ class PromptedModel(eqx.Module):
         # ``features`` stop before the norm; other token bases end in it.
         if _norms_in_forward_features(self.base):
             x = jax.vmap(self.base.norm)(x)
+            token_valid = _naflex_prompted_token_valid(self, args, kwargs)
+            if token_valid is not None:
+                x = jnp.where(token_valid[:, None], x, jnp.zeros_like(x))
         return x
 
     def __call__(
@@ -319,22 +332,38 @@ class PromptedModel(eqx.Module):
                 "PromptedModel.__call__ reads out prompted features through the base "
                 "model's `head`; this base has none, so call `features()` instead."
             )
-        from ..feature_extraction import _layout_readout_pool, _prompted_readout_type
+        from ..feature_extraction import (
+            _layout_readout_pool,
+            _prompted_readout_type,
+            _token_layout,
+            _without_prompts,
+        )
 
         x = self.forward_features(*args, key=key, inference=inference, **kwargs)
+        token_valid = _naflex_prompted_token_valid(self, args, kwargs)
+        pool_type = _prompted_readout_type(self)
         # The base's own readout, at the prompted layout: AST averages its class
         # and distillation tokens, then applies its LayerNorm-and-linear head
         # (YuanGongND/ast src/models/ast_models.py:183-186 at 31088be).
-        x = _layout_readout_pool(
+        pool = _layout_readout_pool(
             self,
-            _prompted_readout_type(self),
+            pool_type,
             average_distillation_tokens=self.has_dist_token,
-        )(x)
+        )
+        x = pool(x) if token_valid is None else pool(x, mask=token_valid)
         if hasattr(self.base, "head_norm"):
             x = self.base.head_norm(x)
         # VPT trains its head outside the eval-mode encoder, so the head follows
         # the call's mode whatever ``config.base_mode`` is.
-        return _apply_linear(self.base.head, x, key=key, inference=inference)
+        out = _apply_linear(self.base.head, x, key=key, inference=inference)
+        if token_valid is not None and not pool_type:
+            out_valid = (
+                _without_prompts(token_valid, _token_layout(self), 0)
+                if self.exclude_prompt_tokens_from_pool
+                else token_valid
+            )
+            out = jnp.where(out_valid[:, None], out, jnp.zeros_like(out))
+        return out
 
 
 def apply_prompts(
@@ -451,6 +480,53 @@ def _prompt_from_embedding(model: PyTree, num_tokens: int) -> jax.Array | None:
     return weight[indices]
 
 
+class _PromptTokenTransform:
+    """Prompt-injection hook carrying ``insert_index`` for NaFlex mask alignment."""
+
+    def __init__(
+        self,
+        prompts: tuple[jax.Array, ...],
+        config: PromptConfig,
+        *,
+        inference: bool | None,
+        layer_outputs: list[jax.Array] | None,
+    ) -> None:
+        self.prompts = prompts
+        self.config = config
+        self.inference = inference
+        self.layer_outputs = layer_outputs
+        self.insert_index = 0 if _prepends_before_all(config) else 1
+
+    def __call__(
+        self,
+        tokens,
+        rotary,
+        index,
+        height,
+        width,
+        layer_key,
+        layer_inference,
+    ):
+        # ``features`` passes the base's mode; prompt dropout follows the call.
+        del height, width, layer_inference
+        if self.layer_outputs is not None and index > 0:
+            self.layer_outputs.append(tokens)
+        rows = tokens.shape[0]
+        tokens = _prompt_layer_input(
+            tokens,
+            self.prompts,
+            self.config,
+            index,
+            layer_key,
+            inference=self.inference,
+        )
+        # In training, ViT redraws its rotary factors for every block chunk
+        # (RoPE augmentation) without the prompt rows, which then come back.
+        if rotary is not None and (index == 0 or rotary.sequence_length != rows):
+            rotary = _insert_prompt_rotary(rotary, self.config)
+        return tokens, rotary
+
+
 def _meristax_vit_features(
     model,
     prompts: tuple[jax.Array, ...],
@@ -478,28 +554,12 @@ def _meristax_vit_features(
             if isinstance(block, BlockChunk):
                 _check_chunk_runs_layer_by_layer(block)
 
-    def inject_prompt(
-        tokens,
-        rotary,
-        index,
-        height,
-        width,
-        layer_key,
-        layer_inference,
-    ):
-        # ``features`` passes the base's mode; prompt dropout follows the call.
-        del height, width, layer_inference
-        if layer_outputs is not None and index > 0:
-            layer_outputs.append(tokens)
-        rows = tokens.shape[0]
-        tokens = _prompt_layer_input(
-            tokens, prompts, config, index, layer_key, inference=inference
-        )
-        # In training, ViT redraws its rotary factors for every block chunk
-        # (RoPE augmentation) without the prompt rows, which then come back.
-        if rotary is not None and (index == 0 or rotary.sequence_length != rows):
-            rotary = _insert_prompt_rotary(rotary, config)
-        return tokens, rotary
+    inject_prompt = _PromptTokenTransform(
+        prompts,
+        config,
+        inference=inference,
+        layer_outputs=layer_outputs,
+    )
 
     x = model.features(
         x,
@@ -805,6 +865,21 @@ def _base_inference(
 
 def _holds_peft_wrappers(base: PyTree) -> bool:
     return has_peft_wrappers(base)
+
+
+def _naflex_prompted_token_valid(
+    model: PromptedModel, args: tuple, kwargs: Mapping[str, Any]
+) -> jax.Array | None:
+    from ..feature_extraction import (
+        _find_naflex_input,
+        _naflex_token_valid_for_layout,
+        _token_layout,
+    )
+
+    naflex = _find_naflex_input(args, kwargs)
+    if naflex is None:
+        return None
+    return _naflex_token_valid_for_layout(_token_layout(model), naflex)
 
 
 def _validate_prompt_config(config: PromptConfig) -> None:

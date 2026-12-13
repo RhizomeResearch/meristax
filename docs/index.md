@@ -13,16 +13,16 @@ Equinox model. This page maps the guides by task. Every Python example in these 
 
 ## Models by Modality
 
-| Guide                           | Covers                                                                                                                                |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| [Vision](vision.md)             | ViT backbones (DINOv2, DINOv3, SigLIP2, TIPS, EUPE, LingBot, ViT-5), ConvNeXt, efficient backbones, DEQ, feature endpoints, image ops |
-| [Segmentation](segmentation.md) | EoMT and PMT mask transformers, semantic and panoptic post-processing                                                                 |
-| [SAM 3.1](sam3.md)              | Concept and box-exemplar segmentation, interactive prompts, video tracking                                                            |
-| [Language](language.md)         | Text encoders, the causal text transformer, SentencePiece and CLIP tokenizers, TIPS zero-shot classification                          |
-| [Audio](audio.md)               | Audio Spectrogram Transformer and pure-NumPy checkpoint-pinned waveform preprocessing                                                 |
-| [Multimodal](multimodal.md)     | EmbeddingGemma 2 (text, NaFlex images/video, audio), selective modality loading, dataset examples, multi-tower fine-tuning            |
-| [Tabular](tabular.md)           | TabPFN-3 in-context classification and regression                                                                                     |
-| [Time series](timeseries.md)    | T0 quantile forecasting with `predict()` and the raw patch-transformer contract (experimental)                                        |
+| Guide                           | Covers                                                                                                                                                   |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Vision](vision.md)             | ViT backbones (DINOv2, DINOv3, SigLIP2, TIPS, EUPE, LingBot, ViT-5) with opt-in NaFlex, ConvNeXt, efficient backbones, DEQ, feature endpoints, image ops |
+| [Segmentation](segmentation.md) | EoMT and PMT mask transformers, semantic and panoptic post-processing                                                                                    |
+| [SAM 3.1](sam3.md)              | Concept and box-exemplar segmentation, interactive prompts, video tracking                                                                               |
+| [Language](language.md)         | Text encoders, the causal text transformer, SentencePiece and CLIP tokenizers, TIPS zero-shot classification                                             |
+| [Audio](audio.md)               | Audio Spectrogram Transformer and pure-NumPy checkpoint-pinned waveform preprocessing                                                                    |
+| [Multimodal](multimodal.md)     | EmbeddingGemma 2 (text, NaFlex images/video, audio), selective modality loading, dataset examples, multi-tower fine-tuning                               |
+| [Tabular](tabular.md)           | TabPFN-3 in-context classification and regression                                                                                                        |
+| [Time series](timeseries.md)    | T0 quantile forecasting with `predict()` and the raw patch-transformer contract (experimental)                                                           |
 
 ## Fine-Tuning
 

@@ -305,10 +305,11 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   return features, and `ContrastiveProjectionHead` returns features that are L2-normalized by default
   [heads.py:LinearHead] [heads.py:LayerNormReadoutHead] [heads.py:IdentityHead] [heads.py:ProjectionHead]
   [heads.py:DenseFeatureAdapter] [heads.py:ContrastiveProjectionHead]
-- Masked means and generalized means accumulate in at least float32 and return the feature dtype. A fully masked finite
-  sequence gives zero with zero input gradient. Contrastive heads, feature distillation and L2-normalized readouts clamp
-  the denominator with a defined derivative at zero [\_reductions.py:weighted_mean] [\_reductions.py:generalized_mean]
-  [\_reductions.py:l2_normalize].
+- Masked means, masked maxes (double-`where` safe on empty masks), and generalized means accumulate in at least float32
+  and return the feature dtype. A fully masked finite sequence gives zero with zero input gradient. Contrastive heads,
+  feature distillation and L2-normalized readouts clamp the denominator with a defined derivative at zero
+  [\_reductions.py:weighted_mean] [\_reductions.py:masked_mean] [\_reductions.py:masked_max]
+  [\_reductions.py:generalized_mean] [\_reductions.py:l2_normalize].
 - Attention pooling softmaxes go through `meristax.core.ops.softmax` with `where=mask` and logits of at least float32.
   `AttentionPoolingClassifierHead` and `FeatureSpec(pooling="attention")` cast the probabilities back to the value
   dtype, and `AttentionPool` (float32 query) returns the pooled features in the feature dtype
@@ -316,13 +317,25 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
 - `FeatureSpec.mask_polarity: Literal["padding", "valid"] = "padding"` controls how the mask named by
   `FeatureSpec.mask_field` is interpreted (`"padding"` means `True` marks padding; `"valid"` means `True` marks valid
   tokens and requires non-`None` `mask_field`), while the `mask` argument of `pool_features` modules and heads always
-  marks valid tokens. `FeatureSpec.mask_field` accepts dotted attribute paths (such as `"inputs.attention_mask"`) for
-  structured `NamedTuple` arguments, and `serialization.py:_feature_spec_from_payload` defaults omitted `mask_polarity`
-  to `"padding"` on a non-mutating copy for backward compatibility with earlier bundles [config.py:FeatureSpec]
-  [feature_extraction.py:\_resolve_spec_mask] [feature_extraction.py:\_masked_mean]
+  marks valid tokens. `FeatureSpec.mask_field` accepts explicit arguments, forwarded `**kwargs` arguments, dotted
+  attribute paths (such as `"inputs.attention_mask"` or `"x.valid_mask"`) for structured `NamedTuple` arguments, and
+  unwraps `*args` wrapper chains with `.base` (such as `PromptedModel`), and is permitted with `mean_token`,
+  `mean_patch`, `cls_patch_mean`, `mean_frame`, `last_token`, `attention`, and `token_selection="last_valid"`. For patch
+  selections and `mean_patch`/`cls_patch_mean` poolings, `_align_patch_mask` aligns full-sequence masks, patch-aligned
+  masks, and patch-only masks under `PromptedModel(exclude_prompt_tokens=False)` (prepending valid prompt entries). When
+  called with a `meristax.vision.naflex.NaFlexImage` (positionally or as `x=...`), `extract_features` (both
+  `pool="auto"` / named pools and `FeatureSpec(pooling="native")`), `pool_features`, `MeanPatchPool`,
+  `CLSPatchMeanPool`, `_NativeReadoutPool`, `_LayoutReadoutPool`, and `AttentionPoolingProbe` automatically propagate
+  `NaFlexImage.valid_mask` (aligned to the model's `_token_layout`, `prepend_cls_token`, and
+  `exclude_prompt_tokens_from_pool`) unless `mask=` is supplied explicitly.
+  `serialization.py:_feature_spec_from_payload` defaults omitted `mask_polarity` to `"padding"` on a non-mutating copy
+  for backward compatibility with earlier bundles [config.py:FeatureSpec] [feature_extraction.py:\_find_naflex_input]
+  [feature_extraction.py:\_bind_mask_root] [feature_extraction.py:\_resolve_spec_mask]
+  [feature_extraction.py:\_align_patch_mask] [feature_extraction.py:\_naflex_token_valid_for_layout]
+  [feature_extraction.py:\_naflex_mask_for_features] [feature_extraction.py:\_masked_mean]
   [feature_extraction.py:\_last_valid_token] [feature_extraction.py:\_attention_pool_explicit]
-  [serialization.py:\_feature_spec_from_payload] [pooling.py:MeanTokenPool] [pooling.py:AttentionPool]
-  [pooling.py:LastTokenPool]
+  [serialization.py:\_feature_spec_from_payload] [pooling.py:MeanTokenPool] [pooling.py:MeanPatchPool]
+  [pooling.py:CLSPatchMeanPool] [pooling.py:\_NativeReadoutPool] [pooling.py:AttentionPool] [pooling.py:LastTokenPool]
 - `extract_features` with `FeatureSpec(pooling="attention")` raises `ValueError` without a key and draws a fresh random
   query from the key on every call [feature_extraction.py:\_pool_declared_features]
   [feature_extraction.py:\_attention_pool_explicit]

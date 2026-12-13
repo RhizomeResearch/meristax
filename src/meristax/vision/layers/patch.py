@@ -146,6 +146,56 @@ class PatchEmbedding(eqx.Module):
             )
         return img_size[0] // self.patch_size[0], img_size[1] // self.patch_size[1]
 
+    def embed_patches(
+        self,
+        patches: Float[Array, "num_patches channels patch_h patch_w"],
+    ) -> Float[Array, "num_patches dim"]:
+        """Project a pre-patchified NaFlex sequence ``(N, C, ph, pw)`` to ``(N, dim)``.
+
+        Reuses ``self.proj`` via a 1-row non-overlapping strip ``(C, ph, N * pw)``
+        so PEFT wrappers, quantized projections, and checkpoint weights match
+        :meth:`__call__` without altering PyTree structure.
+        """
+        if patches.ndim != 4:
+            raise ValueError(
+                "PatchEmbedding.embed_patches expects shape "
+                f"(num_patches, in_channels, patch_h, patch_w), got {patches.shape}."
+            )
+        if not jnp.issubdtype(patches.dtype, jnp.floating):
+            raise ValueError(
+                "PatchEmbedding.embed_patches expects floating normalized patches, "
+                f"got dtype {patches.dtype}."
+            )
+        num_patches, channels, patch_h, patch_w = patches.shape
+        if num_patches <= 0:
+            raise ValueError("NaFlex patch sequence must contain at least one slot.")
+        if (patch_h, patch_w) != self.patch_size:
+            raise ValueError(
+                f"Patch spatial size ({patch_h}, {patch_w}) does not match "
+                f"PatchEmbedding.patch_size {self.patch_size}."
+            )
+        inner_proj = self.proj
+        seen: set[int] = set()
+        while id(inner_proj) not in seen:
+            seen.add(id(inner_proj))
+            if hasattr(inner_proj, "layer"):
+                inner_proj = inner_proj.layer
+            elif hasattr(inner_proj, "base"):
+                inner_proj = inner_proj.base
+            else:
+                break
+        expected_channels = getattr(inner_proj, "in_channels", None)
+        if expected_channels is not None and channels != expected_channels:
+            raise ValueError(
+                f"Patch channel count ({channels}) does not match "
+                f"PatchEmbedding in_channels ({expected_channels})."
+            )
+
+        strip = rearrange(patches, "n c ph pw -> c ph (n pw)")
+        x = self.proj(strip)
+        x = rearrange(x, "c 1 n -> n c")
+        return jax.vmap(self.norm)(x)
+
     def __call__(self, x: Float[Array, "channels height width"]) -> Float[Array, "..."]:
         _, H, W = x.shape
         if H <= 0 or W <= 0:

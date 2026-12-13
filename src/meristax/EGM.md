@@ -240,9 +240,10 @@ only writer of `_hub_manifest.json`.
   PRNG mode helpers, the EMA update, `build_model_variant`, Deep Equilibrium layers, and parameter tags, field markers
   and masks.
 - vision: [./vision/EGM.md](./vision/EGM.md) - registered image architectures (ViT family with DINOv2/v3, SigLIP2, TIPS,
-  EUPE, LingBot and ViT-5 presets, ConvNeXt with timm/DINOv3/EUPE presets, EoMT, PMT, SAM 3.1, and others), vision
-  layers and registries, query-segmentation training losses, image loading, segmentation post-processing, PMT
-  checkpoints, and the `vision.ops` operations (`roi_align`, `grid_sample`, `resize_bilinear`,
+  EUPE, LingBot and ViT-5 presets supporting opt-in NaFlex variable-aspect patch sequences, ConvNeXt with
+  timm/DINOv3/EUPE presets, EoMT, PMT, SAM 3.1, and others), JAX-free NaFlex host preprocessing lazily re-exported from
+  the package root, vision layers and registries, query-segmentation training losses, image loading, segmentation
+  post-processing, PMT checkpoints, and the `vision.ops` operations (`roi_align`, `grid_sample`, `resize_bilinear`,
   `resize_bilinear_antialias`).
 - language: [./language/EGM.md](./language/EGM.md) - `TextTransformerEncoder` with six named `tips_*_text` factories,
   `CausalTextTransformer` with its `sam31_text` factory, and JAX-free Rust `tokenizers` loaders (`load_tokenizer_json`,

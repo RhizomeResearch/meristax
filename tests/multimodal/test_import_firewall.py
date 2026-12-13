@@ -32,6 +32,9 @@ def _run_fresh_python(snippet: str) -> None:
         "from meristax.language import SentencePieceTokenizer, ClipBpeTokenizer, load_tokenizer_json",
         "import meristax.audio",
         "from meristax.audio.io import decode_pcm16_wav, mono_float32, resample_sinc_interp_hann",
+        "import meristax.vision",
+        "from meristax.vision import NaFlexImage, NaFlexPreprocessingSpec, collate_naflex, naflex_grid_size, patchify_array, preprocess_naflex",
+        "import meristax.vision.naflex",
     ],
 )
 def test_host_helpers_never_import_jax_or_hub_or_lignax(import_stmt: str):
@@ -42,6 +45,7 @@ for forbidden in ("jax", "equinox", "huggingface_hub", "lignax", "torch", "tenso
     assert forbidden not in sys.modules, f"{{forbidden}} was eagerly imported by: {import_stmt}"
 assert "meristax.multimodal.models" not in sys.modules
 assert "meristax.language.models" not in sys.modules
+assert "meristax.vision.models" not in sys.modules
 """
     _run_fresh_python(snippet)
 

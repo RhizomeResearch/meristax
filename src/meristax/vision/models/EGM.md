@@ -57,16 +57,32 @@ auto-imports every module and merges each module's `__all__` into the package na
   zero attention biases, `normal(1e-6)` MLP biases, a zero head and a `lecun_normal` patch convolution with a zero bias.
   `tips_*` also sets `init_values=1.0` (Scenic has no layer scale; the port uses 1.0). EoMT and PMT built on a random
   ViT inherit its scheme. `[vit.py:VisionTransformer]`, `[vit.py:_VIT_REGISTRY]`
-- Endpoints, all on one unbatched `[C, H, W]` image: `__call__(x, key=None, inference=None) -> [num_classes]`;
+- Endpoints, on one unbatched `[C, H, W]` image or an opt-in `[../naflex.py:NaFlexImage]` patch sequence:
+  `__call__(x, key=None, inference=None) -> [num_classes]`;
   `features(x, key=None, mask=None, inference=None) -> [seqlen, dim]` (pre-norm tokens, order cls, registers, patches,
   or cls, patches, registers when `num_suffix_tokens > 0`);
   `intermediate_features(x, ..., indices=None, n_last_blocks=None, apply_norm=False)`; `forward_features(x) -> dict`
   (`x_norm_cls_token`, `x_norm_reg_tokens`, `x_norm_patchtokens`, `x_norm_suffix_tokens` (the registers after the
-  patches, empty otherwise), `x_prenorm`); `feature_metadata(x, *, endpoint, endpoint_options)`;
-  `prepare_tokens(x, *, key, inference)`; `num_blocks`; `block_at(index)`. `[vit.py:VisionTransformer.features]`,
-  `[vit.py:VisionTransformer.intermediate_features]`, `[vit.py:VisionTransformer.forward_features]`,
-  `[vit.py:VisionTransformer.feature_metadata]`, `[vit.py:VisionTransformer.prepare_tokens]`,
-  `[vit.py:VisionTransformer.block_at]`
+  patches, empty otherwise), `x_prenorm`); `feature_metadata(x, *, endpoint, endpoint_options)` (reporting `None` for
+  dynamic `input_size`, `grid_size`, and `patch_padding` on `NaFlexImage`); `prepare_tokens(x, *, key, inference)`
+  (dense `[C, H, W]` only; raises `ValueError` on `NaFlexImage`); `num_blocks`; `block_at(index)`.
+  `[vit.py:VisionTransformer.features]`, `[vit.py:VisionTransformer.intermediate_features]`,
+  `[vit.py:VisionTransformer.forward_features]`, `[vit.py:VisionTransformer.feature_metadata]`,
+  `[vit.py:VisionTransformer.prepare_tokens]`, `[vit.py:VisionTransformer.block_at]`
+- Opt-in NaFlex (`[../naflex.py:NaFlexImage]`) leaves the default `[C, H, W]` path, PyTree structure, and checkpoint
+  signatures unchanged and works on every `VisionTransformer` preset (regardless of `dynamic_img_size`).
+  `_prepare_naflex_tokens` projects patches with `PatchEmbedding.embed_patches`, applies optional 1-D `(N,)` MIM `mask`,
+  resamples `global_pos_embed` via `LearnedPosEmbed.apply_for_positions` and/or `local_pos_embed` via
+  `CompositeVisionRoPE.get_factors_for_positions`, builds the valid-key `attn_mask` in token order via
+  `_naflex_token_valid` (passed as `attn_mask` rather than `mask` so `SwiGlu`/`SwiGluFused` blocks accept it, merged
+  with any caller `attn_mask` after `token_transform` runs, and extended at
+  `getattr(token_transform, "insert_index", 0)` via `_extend_naflex_token_valid`), zeroes padded patch slots before
+  blocks, after each `token_transform`-wrapped block, after outputs/norms, and after `self.head` when
+  `global_pool == ""`, and pools valid patches in float32 via `_pool_naflex` (using a double-`where` guard on
+  `"max"`/`"avgmax"` so all-padded dummy inputs keep finite zero outputs and gradients).
+  `[vit.py:VisionTransformer._prepare_naflex_tokens]`, `[vit.py:VisionTransformer._naflex_token_valid]`,
+  `[vit.py:VisionTransformer._naflex_rotary_factors]`, `[vit.py:VisionTransformer._pool_naflex]`,
+  `[vit.py:_validate_naflex_image]`, `[vit.py:_merge_naflex_attn_mask]`, `[vit.py:_extend_naflex_token_valid]`
 - `reg_tokens_after_patches=True` (static `num_suffix_tokens`) appends the registers after the patches;
   `num_prefix_tokens` counts only the tokens before the patches. `_to_token_order` permutes tokens and rotary rows
   (`_rotary_factors`) from the class/register/patch build order, so RoPE and learned position embeddings are unchanged.
@@ -275,10 +291,12 @@ auto-imports every module and merges each module's `__all__` into the package na
 
 ## Invariants
 
-- Image endpoints take one unbatched channel-first `[C, H, W]` image; batch with `jax.vmap`.
-  `[vit.py:VisionTransformer.feature_metadata]` raises `ValueError` when `x.ndim != 3`; `[eomt.py:EoMT]` and
-  `[pmt.py:PMT.encode]` enforce the same. `Sam3.detect`, `predict_interactive`, `propagate`, `associate` and `commit`
-  take encoded features, prompts or tracker state instead. `[sam3/model.py:Sam3]`
+- Image endpoints take one unbatched channel-first `[C, H, W]` image (or an opt-in `[../naflex.py:NaFlexImage]` on
+  `VisionTransformer`'s `__call__`, `features`, `forward_features`, `intermediate_features`, and `feature_metadata`);
+  batch with `jax.vmap`. `[vit.py:VisionTransformer.feature_metadata]` raises `ValueError` for non-`NaFlexImage` inputs
+  when `x.ndim != 3`; `[vit.py:VisionTransformer.prepare_tokens]`, `[eomt.py:EoMT]` and `[pmt.py:PMT.encode]` require a
+  dense `[C, H, W]` image. `Sam3.detect`, `predict_interactive`, `propagate`, `associate` and `commit` take encoded
+  features, prompts or tracker state instead. `[sam3/model.py:Sam3]`
 - `key` defaults to `None` and is split with `split_for_mode`, so inference (`inference=True`) runs without a key while
   stochastic forwards without a key raise. `[vit.py:VisionTransformer.features]`, `[_features.py:DenseStageFeatures]`,
   `[deq.py:DEQ.features]`
@@ -302,9 +320,11 @@ auto-imports every module and merges each module's `__all__` into the package na
   `site_key(key, len(lateral) + 1)`: one draw per example, shared by all decoder blocks, where the reference draws one
   per batch (`utils.py:71-75`). `[../segmentation.py:_query_attention_mask]`, `[eomt.py:_predict_query_masks]`,
   `[pmt.py:_has_dinov3_rope]`, `[pmd.py:PlainMaskDecoder.__call__]`
-- `VisionTransformer` masking requires `use_mask_token=True` (assert) and keeps tokens where the mask is true. RoPE
-  requires a static integer `num_heads`. `block_at` raises `IndexError` outside `[0, num_blocks)`.
-  `[vit.py:VisionTransformer]`, `[_embedding.py:build_local_rope]`, `[vit.py:VisionTransformer.block_at]`
+- `VisionTransformer` masking requires `use_mask_token=True` (assert) and keeps tokens where the mask is true (`(H, W)`
+  for dense inputs or `(N,)` for `NaFlexImage`, raising `ValueError` on shape mismatch). A `token_transform` hook cannot
+  shrink a `NaFlexImage` sequence (`ValueError`). RoPE requires a static integer `num_heads`. `block_at` raises
+  `IndexError` outside `[0, num_blocks)`. `[vit.py:VisionTransformer]`, `[_embedding.py:build_local_rope]`,
+  `[vit.py:VisionTransformer.block_at]`
 - `VisionTransformer.__init__` takes no `**kwargs`, so an unknown config key raises `TypeError` instead of being
   ignored. EUPE ViTs share the DINOv3 patch RoPE config (`rescale_coords=2.0` during training) but compute periods in
   bfloat16, as the EUPE checkpoints store them. `[vit.py:VisionTransformer]`, `[vit.py:_EUPE_BASE_CFG]`
@@ -373,7 +393,7 @@ auto-imports every module and merges each module's `__all__` into the package na
 ## Verification
 
 - Run:
-  `devenv shell -- uv run pytest tests/vision/test_models.py tests/core/test_factory.py tests/test_catalog.py tests/vision/test_eomt.py tests/vision/test_pmt.py tests/vision/test_pmt_reference.py tests/vision/test_fastervit.py tests/vision/test_attnet.py tests/vision/test_mobilenet.py tests/vision/test_shvit.py tests/vision/test_vssd.py tests/interop/test_prng_free_inference.py tests/test_checkpoint_signature_stability.py -q`
+  `devenv shell -- uv run pytest tests/vision/test_models.py tests/vision/test_naflex.py tests/core/test_factory.py tests/test_catalog.py tests/vision/test_eomt.py tests/vision/test_pmt.py tests/vision/test_pmt_reference.py tests/vision/test_fastervit.py tests/vision/test_attnet.py tests/vision/test_mobilenet.py tests/vision/test_shvit.py tests/vision/test_vssd.py tests/interop/test_prng_free_inference.py tests/test_checkpoint_signature_stability.py -q`
 - `tests/vision/test_pmt_reference.py` compares `ReferenceBatchNorm` and the decoder with the author's implementation
   through the checked-in `tests/data/pmt_tiny_reference.npz` and `.json`, and needs no marker.
   `tests/test_checkpoint_signature_stability.py` checks the structure signatures of tiny ViT, EoMT, ConvNeXt, DEQ,

@@ -101,6 +101,80 @@ from meristax.vision.layers.attention import (
 from meristax.vision.layers.patch import PatchEmbedding
 from meristax.vision.layers.posemb import CompositeVisionRoPE, LearnedPosEmbed
 from meristax.vision.models._embedding import build_local_rope, build_token_embeddings
+from meristax.vision.naflex import NaFlexImage
+
+
+def _validate_naflex_image(
+    x: NaFlexImage,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Validate static shapes/dtypes of a ``NaFlexImage`` and derive its valid mask."""
+    patches = jnp.asarray(x.patches)
+    coords = jnp.asarray(x.coords)
+    grid_shape = jnp.asarray(x.grid_shape)
+    if patches.ndim != 4:
+        raise ValueError(
+            "NaFlexImage.patches must have shape (N, C, patch_h, patch_w), "
+            f"got {patches.shape}."
+        )
+    if coords.ndim != 2 or coords.shape != (patches.shape[0], 2):
+        raise ValueError(
+            f"NaFlexImage.coords must have shape ({patches.shape[0]}, 2), "
+            f"got {coords.shape}."
+        )
+    if not jnp.issubdtype(coords.dtype, jnp.integer):
+        raise ValueError(
+            f"NaFlexImage.coords must have an integer dtype, got {coords.dtype}."
+        )
+    if grid_shape.shape != (2,):
+        raise ValueError(
+            f"NaFlexImage.grid_shape must have shape (2,), got {grid_shape.shape}."
+        )
+    if not jnp.issubdtype(grid_shape.dtype, jnp.integer):
+        raise ValueError(
+            "NaFlexImage.grid_shape must have an integer dtype, "
+            f"got {grid_shape.dtype}."
+        )
+    patch_valid = (
+        (coords[:, 0] >= 0)
+        & (coords[:, 1] >= 0)
+        & (coords[:, 0] < grid_shape[0])
+        & (coords[:, 1] < grid_shape[1])
+    )
+    return patches, coords, grid_shape, patch_valid
+
+
+def _merge_naflex_attn_mask(kwargs: dict, token_valid: jax.Array) -> dict:
+    """Combine a NaFlex valid-key mask with any caller-supplied ``attn_mask``."""
+    user_attn_mask = kwargs.get("attn_mask")
+    if user_attn_mask is None:
+        attn_mask = token_valid[None, :]
+    else:
+        attn_mask = (jnp.asarray(user_attn_mask) != 0) & token_valid
+    return {**kwargs, "attn_mask": attn_mask}
+
+
+def _extend_naflex_token_valid(
+    current_valid: jax.Array,
+    delta: int,
+    insert_index: int = 0,
+) -> jax.Array:
+    """Insert ``delta`` valid token entries at *insert_index* after ``token_transform``."""
+    if delta < 0:
+        raise ValueError("token_transform cannot shrink a NaFlexImage sequence.")
+    if delta == 0:
+        return current_valid
+    if not 0 <= insert_index <= current_valid.shape[0]:
+        raise ValueError(
+            f"token_transform insert_index={insert_index} is out of range for "
+            f"sequence length {current_valid.shape[0]}."
+        )
+    inserted = jnp.ones((delta,), dtype=jnp.bool_)
+    if insert_index == 0:
+        return jnp.concatenate([inserted, current_valid], axis=0)
+    return jnp.concatenate(
+        [current_valid[:insert_index], inserted, current_valid[insert_index:]],
+        axis=0,
+    )
 
 
 @register_model("vit", modality="vision")
@@ -406,23 +480,25 @@ class VisionTransformer(eqx.Module):
 
     def features(
         self,
-        x: Float[Array, "channels height width"],
+        x: Float[Array, "channels height width"] | NaFlexImage,
         key: PRNGKeyArray | None = None,
-        mask: Int[Array, "embed_h embed_w"] | None = None,
+        mask: Int[Array, "..."] | None = None,
         inference: bool | None = None,
         *,
         token_transform: Callable | None = None,
         token_transform_key: PRNGKeyArray | None = None,
         **kwargs,
     ) -> Float[Array, "seqlen dim"]:
-        """Extract features from input image.
+        """Extract features from a dense CHW image or a :class:`NaFlexImage`.
 
         Args:
-            x: Input image tensor
+            x: Input image tensor ``(C, H, W)`` or a :class:`NaFlexImage`
             inference: Whether to run stochastic layers in inference mode;
                 True disables dropout and drop-path.
             key: PRNG key for random operations
-            mask: optional binary mask of the size of the input after patch embedding
+            mask: optional binary mask of the size of the input after patch
+                embedding (``(embed_h, embed_w)`` for CHW inputs or ``(N,)`` for
+                :class:`NaFlexImage`)
             token_transform: Optional hook
                 ``token_transform(tokens, rotary, layer_index, H, W, key,
                 inference) -> (tokens, rotary)`` called before every
@@ -441,6 +517,25 @@ class VisionTransformer(eqx.Module):
             Processed feature tensor
         """
         key_pos = split_for_mode(key, len(self.blocks) + 1, inference=inference)[0]
+        if isinstance(x, NaFlexImage):
+            tokens, token_valid, coords, grid_shape, rotary = (
+                self._prepare_naflex_tokens(
+                    x,
+                    key=key_pos,
+                    mask=mask,
+                    inference=inference,
+                )
+            )
+            return self._run_blocks(
+                (tokens, grid_shape[0], grid_shape[1], rotary),
+                key=key,
+                inference=inference,
+                token_transform=token_transform,
+                token_transform_key=token_transform_key,
+                naflex=(coords, grid_shape, token_valid),
+                **kwargs,
+            )
+
         x, H, W, rotary = self._prepare_tokens(
             x,
             key=key_pos,
@@ -458,9 +553,9 @@ class VisionTransformer(eqx.Module):
 
     def intermediate_features(
         self,
-        x: Float[Array, "channels height width"],
+        x: Float[Array, "channels height width"] | NaFlexImage,
         key: PRNGKeyArray | None = None,
-        mask: Int[Array, "embed_h embed_w"] | None = None,
+        mask: Int[Array, "..."] | None = None,
         inference: bool | None = None,
         indices: Sequence[int] | None = None,
         n_last_blocks: int | None = None,
@@ -476,44 +571,67 @@ class VisionTransformer(eqx.Module):
         key_pos, *block_subkeys = split_for_mode(
             key, len(self.blocks) + 1, inference=inference
         )
-        x, H, W, rotary = self._prepare_tokens(
-            x,
-            key=key_pos,
-            mask=mask,
-            inference=inference,
-        )
+        is_naflex = isinstance(x, NaFlexImage)
+        if is_naflex:
+            tokens, token_valid, coords, grid_shape, rotary = (
+                self._prepare_naflex_tokens(
+                    x,
+                    key=key_pos,
+                    mask=mask,
+                    inference=inference,
+                )
+            )
+            block_kwargs = _merge_naflex_attn_mask(kwargs, token_valid)
+            H = W = None
+        else:
+            tokens, H, W, rotary = self._prepare_tokens(
+                x,
+                key=key_pos,
+                mask=mask,
+                inference=inference,
+            )
+            token_valid = coords = grid_shape = None
+            block_kwargs = kwargs
 
         outputs = []
         offset = 0
         for blk, key_block in zip(self.blocks, block_subkeys):
             if self.local_pos_embed is not None and not inference:
                 key_pos, key_rope = jr.split(key_pos, 2)
-                rotary = self._rotary_factors(H, W, inference=False, key=key_rope)
+                if is_naflex:
+                    assert coords is not None and grid_shape is not None
+                    rotary = self._naflex_rotary_factors(
+                        coords, grid_shape, inference=False, key=key_rope
+                    )
+                else:
+                    assert H is not None and W is not None
+                    rotary = self._rotary_factors(H, W, inference=False, key=key_rope)
             blocks = blk.blocks
             n_blocks = 0 if blocks is None else len(blocks)
             local_indices = tuple(
                 i - offset for i in sorted(wanted) if offset <= i < offset + n_blocks
             )
             if local_indices:
-                x, chunk_outputs = blk.intermediate_features(
-                    x,
+                tokens, chunk_outputs = blk.intermediate_features(
+                    tokens,
                     rotary=rotary,
                     inference=inference,
                     key=key_block,
                     indices=local_indices,
-                    **kwargs,
+                    **block_kwargs,
                 )
-                outputs.extend(
-                    jax.vmap(self.norm)(output) if apply_norm else output
-                    for output in chunk_outputs
-                )
+                for output in chunk_outputs:
+                    out = jax.vmap(self.norm)(output) if apply_norm else output
+                    if token_valid is not None:
+                        out = jnp.where(token_valid[:, None], out, jnp.zeros_like(out))
+                    outputs.append(out)
             else:
-                x = blk(
-                    x,
+                tokens = blk(
+                    tokens,
                     rotary=rotary,
                     inference=inference,
                     key=key_block,
-                    **kwargs,
+                    **block_kwargs,
                 )
             offset += n_blocks
 
@@ -521,7 +639,7 @@ class VisionTransformer(eqx.Module):
 
     def feature_metadata(
         self,
-        x: Float[Array, "channels height width"],
+        x: Float[Array, "channels height width"] | NaFlexImage,
         *args,
         endpoint: str,
         endpoint_options: dict,
@@ -529,18 +647,24 @@ class VisionTransformer(eqx.Module):
         """Describe token geometry for explicit feature extraction contracts."""
 
         del args
-        if x.ndim != 3:
-            raise ValueError(
-                "VisionTransformer feature metadata requires one CHW image."
-            )
-        input_size = (int(x.shape[-2]), int(x.shape[-1]))
         patch_height, patch_width = self.patch_embed.patch_size
         patch_size = (int(patch_height), int(patch_width))
-        grid_size = self.patch_embed.dynamic_feat_size(input_size)
-        patch_padding = (
-            grid_size[0] * patch_size[0] - input_size[0],
-            grid_size[1] * patch_size[1] - input_size[1],
-        )
+        if isinstance(x, NaFlexImage):
+            _validate_naflex_image(x)
+            input_size: tuple[int, int] | None = None
+            grid_size: tuple[int, int] | None = None
+            patch_padding: tuple[int, int] | None = None
+        else:
+            if x.ndim != 3:
+                raise ValueError(
+                    "VisionTransformer feature metadata requires one CHW image."
+                )
+            input_size = (int(x.shape[-2]), int(x.shape[-1]))
+            grid_size = self.patch_embed.dynamic_feat_size(input_size)
+            patch_padding = (
+                grid_size[0] * patch_size[0] - input_size[0],
+                grid_size[1] * patch_size[1] - input_size[1],
+            )
         registers = tuple(f"register_{index}" for index in range(self.num_reg_tokens))
         num_prefix_registers = self.num_reg_tokens - self.num_suffix_tokens
         prefix_tokens = (("cls",) if self.cls_token is not None else ()) + registers[
@@ -683,6 +807,71 @@ class VisionTransformer(eqx.Module):
             rotary = self._rotary_factors(H, W, inference=True, key=key)
         return x, H, W, rotary
 
+    def _prepare_naflex_tokens(
+        self,
+        x: NaFlexImage,
+        *,
+        key: PRNGKeyArray | None,
+        mask: Int[Array, "..."] | None,
+        inference: bool | None,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, RotaryFactors | None]:
+        patches, coords, grid_shape, patch_valid = _validate_naflex_image(x)
+        tokens = self.patch_embed.embed_patches(patches)
+
+        if mask is not None:
+            assert self.mask_token is not None, (
+                "To use masked forward, init the model with `use_mask_token=True`."
+            )
+            mask_arr = jnp.asarray(mask)
+            if mask_arr.shape != (patches.shape[0],):
+                raise ValueError(
+                    f"For NaFlexImage inputs, mask must have shape ({patches.shape[0]},), "
+                    f"got {mask_arr.shape}."
+                )
+            tokens = jnp.where(
+                mask_arr[:, None], tokens, self.mask_token.astype(tokens.dtype)
+            )
+
+        tokens = jnp.where(patch_valid[:, None], tokens, jnp.zeros_like(tokens))
+
+        if self.global_pos_embed is not None:
+            tokens = self.global_pos_embed.apply_for_positions(
+                tokens,
+                coords,
+                grid_shape,
+                valid_mask=patch_valid,
+                cls_token=self.cls_token,
+                reg_tokens=self.reg_tokens,
+            )
+        else:
+            prefix = [t for t in (self.cls_token, self.reg_tokens) if t is not None]
+            tokens = jnp.concatenate([*prefix, tokens], axis=0) if prefix else tokens
+
+        tokens = self._to_token_order(tokens)
+        token_valid = self._naflex_token_valid(patch_valid)
+
+        tokens = self.pos_drop(
+            tokens, inference=inference, key=site_key(key, 0, inference=inference)
+        )
+        tokens = jnp.where(token_valid[:, None], tokens, jnp.zeros_like(tokens))
+
+        rotary = None
+        if self.local_pos_embed is not None and inference:
+            rotary = self._naflex_rotary_factors(
+                coords, grid_shape, inference=True, key=key
+            )
+        return tokens, token_valid, coords, grid_shape, rotary
+
+    def _naflex_token_valid(self, patch_valid: Array) -> jax.Array:
+        """Build the ``(seqlen,)`` boolean mask matching the model's token order."""
+        parts = []
+        if self.num_prefix_tokens:
+            parts.append(jnp.ones((self.num_prefix_tokens,), dtype=jnp.bool_))
+        parts.append(patch_valid)
+        if self.num_suffix_tokens:
+            parts.append(jnp.ones((self.num_suffix_tokens,), dtype=jnp.bool_))
+        return jnp.concatenate(parts, axis=0) if len(parts) > 1 else patch_valid
+
     def _to_token_order(self, x: jax.Array) -> jax.Array:
         """Move rows from class, register, patch order to the model's order.
 
@@ -712,6 +901,22 @@ class VisionTransformer(eqx.Module):
             return factors
         return jax.tree.map(self._to_token_order, factors)
 
+    def _naflex_rotary_factors(
+        self,
+        coords: jax.Array,
+        grid_shape: jax.Array,
+        *,
+        inference: bool,
+        key: PRNGKeyArray | None,
+    ) -> RotaryFactors:
+        assert self.local_pos_embed is not None
+        factors = self.local_pos_embed.get_factors_for_positions(
+            coords, grid_shape, inference=inference, key=key
+        )
+        if not self.num_suffix_tokens:
+            return factors
+        return jax.tree.map(self._to_token_order, factors)
+
     def prepare_tokens(
         self,
         x: Float[Array, "channels height width"],
@@ -725,6 +930,11 @@ class VisionTransformer(eqx.Module):
         registers when ``num_suffix_tokens`` is set. The returned rotary
         factors follow that same order and may be extended with query rows.
         """
+        if isinstance(x, NaFlexImage):
+            raise ValueError(
+                "prepare_tokens requires a dense CHW image; pass a NaFlexImage to "
+                "features(), forward_features(), intermediate_features(), or __call__()."
+            )
         tokens, height, width, rotary = self._prepare_tokens(
             x, key=key, mask=None, inference=inference
         )
@@ -757,6 +967,7 @@ class VisionTransformer(eqx.Module):
         inference: bool | None,
         token_transform: Callable | None = None,
         token_transform_key: PRNGKeyArray | None = None,
+        naflex: tuple[jax.Array, jax.Array, jax.Array] | None = None,
         **kwargs,
     ) -> Float[Array, "seqlen dim"]:
         """Run prepared tokens, optionally transforming them before each layer."""
@@ -772,7 +983,19 @@ class VisionTransformer(eqx.Module):
             else jr.split(token_transform_key, num_transform_keys)
         )
 
+        if naflex is not None:
+            coords, grid_shape, current_valid = naflex
+            block_kwargs: dict | None = (
+                _merge_naflex_attn_mask(kwargs, current_valid)
+                if token_transform is None
+                else None
+            )
+        else:
+            coords = grid_shape = current_valid = None
+            block_kwargs = kwargs
+
         if not self.blocks and token_transform is not None:
+            prev_len = x.shape[0]
             x, _ = token_transform(
                 x,
                 rotary,
@@ -782,21 +1005,34 @@ class VisionTransformer(eqx.Module):
                 transform_subkeys[0],
                 inference,
             )
+            if current_valid is not None:
+                insert_index = int(getattr(token_transform, "insert_index", 0))
+                current_valid = _extend_naflex_token_valid(
+                    current_valid, x.shape[0] - prev_len, insert_index
+                )
+                x = jnp.where(current_valid[:, None], x, jnp.zeros_like(x))
             return x
 
         layer_index = 0
         for blk, key_block in zip(self.blocks, block_subkeys, strict=True):
             if self.local_pos_embed is not None and not inference:
                 key_pos, key_rope = jr.split(key_pos, 2)
-                rotary = self._rotary_factors(H, W, inference=False, key=key_rope)
+                if naflex is not None:
+                    assert coords is not None and grid_shape is not None
+                    rotary = self._naflex_rotary_factors(
+                        coords, grid_shape, inference=False, key=key_rope
+                    )
+                else:
+                    rotary = self._rotary_factors(H, W, inference=False, key=key_rope)
 
             if token_transform is None:
+                assert block_kwargs is not None
                 x = blk(
                     x,
                     rotary=rotary,
                     inference=inference,
                     key=key_block,
-                    **kwargs,
+                    **block_kwargs,
                 )
                 continue
 
@@ -814,6 +1050,7 @@ class VisionTransformer(eqx.Module):
                 )
             if blocks is not None:
                 for block, layer_key in zip(blocks, layer_subkeys, strict=False):
+                    prev_len = x.shape[0]
                     x, rotary = token_transform(
                         x,
                         rotary,
@@ -823,13 +1060,31 @@ class VisionTransformer(eqx.Module):
                         transform_subkeys[layer_index],
                         inference,
                     )
+                    if current_valid is not None:
+                        if x.shape[0] != prev_len:
+                            insert_index = int(
+                                getattr(token_transform, "insert_index", 0)
+                            )
+                            current_valid = _extend_naflex_token_valid(
+                                current_valid, x.shape[0] - prev_len, insert_index
+                            )
+                            block_kwargs = _merge_naflex_attn_mask(
+                                kwargs, current_valid
+                            )
+                        elif block_kwargs is None:
+                            block_kwargs = _merge_naflex_attn_mask(
+                                kwargs, current_valid
+                            )
+                    assert block_kwargs is not None
                     x = block(
                         x,
                         rotary=rotary,
                         inference=inference,
                         key=layer_key,
-                        **kwargs,
+                        **block_kwargs,
                     )
+                    if current_valid is not None:
+                        x = jnp.where(current_valid[:, None], x, jnp.zeros_like(x))
                     layer_index += 1
             if blk.downsample_last and blk.downsample is not None:
                 x = (
@@ -838,7 +1093,64 @@ class VisionTransformer(eqx.Module):
                     else blk.downsample(x)
                 )
 
+        if current_valid is not None:
+            x = jnp.where(current_valid[:, None], x, jnp.zeros_like(x))
         return x
+
+    def _pool_naflex(
+        self,
+        x: Float[Array, "seqlen dim"],
+        patch_valid: Array,
+    ) -> Float[Array, "..."]:
+        """Apply ``self.global_pool`` over valid NaFlex tokens only."""
+        patch_end = x.shape[0] - self.num_suffix_tokens
+        if not self.global_pool:
+            token_valid = self._naflex_token_valid(patch_valid)
+            return jnp.where(token_valid[:, None], x, jnp.zeros_like(x))
+
+        if self.global_pool == "token":
+            return x[0]
+
+        patches = x[self.num_prefix_tokens : patch_end]
+        acc_dtype = jnp.promote_types(patches.dtype, jnp.float32)
+        valid_w = patch_valid.astype(acc_dtype)
+        count = jnp.sum(valid_w)
+        safe_count = jnp.maximum(count, jnp.asarray(1.0, dtype=acc_dtype))
+        mean_f32 = (
+            jnp.sum(patches.astype(acc_dtype) * valid_w[:, None], axis=0) / safe_count
+        )
+
+        if self.global_pool == "cls_patch_mean":
+            if self.num_prefix_tokens < 1:
+                raise ValueError(
+                    "cls_patch_mean pooling requires at least one prefix token"
+                )
+            return jnp.concatenate([x[0], mean_f32.astype(x.dtype)], axis=0)
+
+        if self.global_pool == "avg":
+            return mean_f32.astype(x.dtype)
+
+        if self.global_pool in ("max", "avgmax"):
+            has_valid = jnp.any(patch_valid)
+            # Double-where keeps -inf out of empty-mask forward and backward passes.
+            safe_valid = jnp.where(has_valid, patch_valid, True)
+            masked = jnp.where(
+                safe_valid[:, None],
+                patches.astype(acc_dtype),
+                jnp.asarray(-jnp.inf, dtype=acc_dtype),
+            )
+            max_f32 = jnp.where(
+                has_valid,
+                jnp.max(masked, axis=0),
+                jnp.zeros((patches.shape[-1],), dtype=acc_dtype),
+            )
+            if self.global_pool == "max":
+                return max_f32.astype(x.dtype)
+            return (jnp.asarray(0.5, dtype=acc_dtype) * (max_f32 + mean_f32)).astype(
+                x.dtype
+            )
+
+        raise ValueError(f"Unknown pool type {self.global_pool}")
 
     def _num_block_layers(self) -> int:
         """Return the number of logical transformer layers across block chunks."""
@@ -847,7 +1159,7 @@ class VisionTransformer(eqx.Module):
 
     def forward_features(
         self,
-        x: Float[Array, "channels height width"],
+        x: Float[Array, "channels height width"] | NaFlexImage,
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
         **kwargs,
@@ -855,7 +1167,7 @@ class VisionTransformer(eqx.Module):
         """Process features and return intermediate representations.
 
         Args:
-            x: Input image tensor
+            x: Input image tensor ``(C, H, W)`` or a :class:`NaFlexImage`
             inference: Whether to run stochastic layers in inference mode;
                 True disables dropout and drop-path.
             key: PRNG key for random operations
@@ -864,13 +1176,17 @@ class VisionTransformer(eqx.Module):
             Dictionary containing:
                 - x_norm_cls_token: Normalized class token
                 - x_norm_reg_tokens: Normalized registration tokens
-                - x_norm_patchtokens: Normalized patch tokens
+                - x_norm_patchtokens: Normalized patch tokens (padded NaFlex
+                  slots are zeroed)
                 - x_norm_suffix_tokens: Normalized tokens after the patches,
                   the ``feature_metadata`` ``suffix_tokens`` (ViT-5
                   registers, which ``x_norm_reg_tokens`` also holds); empty
                   for other layouts
                 - x_prenorm: Pre-normalized features
         """
+        patch_valid = (
+            _validate_naflex_image(x)[3] if isinstance(x, NaFlexImage) else None
+        )
         x = self.features(x, inference=inference, key=key, **kwargs)
         x_norm = jax.vmap(self.norm)(x)
         cls_offset = 1 if self.cls_token is not None else 0
@@ -880,11 +1196,16 @@ class VisionTransformer(eqx.Module):
             if self.num_suffix_tokens
             else x_norm[cls_offset : self.num_prefix_tokens]
         )
+        patch_tokens = x_norm[self.num_prefix_tokens : patch_end]
+        if patch_valid is not None:
+            patch_tokens = jnp.where(
+                patch_valid[:, None], patch_tokens, jnp.zeros_like(patch_tokens)
+            )
 
         return {
             "x_norm_cls_token": x_norm[0] if self.cls_token is not None else None,
             "x_norm_reg_tokens": reg_tokens,
-            "x_norm_patchtokens": x_norm[self.num_prefix_tokens : patch_end],
+            "x_norm_patchtokens": patch_tokens,
             # The dict entries have the same shapes in either register order,
             # so pooling a dict without the model reads the order from here.
             "x_norm_suffix_tokens": x_norm[patch_end:],
@@ -893,7 +1214,7 @@ class VisionTransformer(eqx.Module):
 
     def __call__(
         self,
-        x: Float[Array, "channels height width"],
+        x: Float[Array, "channels height width"] | NaFlexImage,
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
         **kwargs,
@@ -901,7 +1222,7 @@ class VisionTransformer(eqx.Module):
         """Process input image through the full network.
 
         Args:
-            x: Input image tensor
+            x: Input image tensor ``(C, H, W)`` or a :class:`NaFlexImage`
             inference: Whether to run stochastic layers in inference mode;
                 True disables dropout and drop-path.
             key: PRNG key for random operations
@@ -909,22 +1230,30 @@ class VisionTransformer(eqx.Module):
         Returns:
             Classification logits
         """
-        x = self.features(x, inference=inference, key=key, **kwargs)
-        x = jax.vmap(self.norm)(x)
-        if self.global_pool:
-            # Trailing registers are not patches; an empty pool keeps every
-            # token, as timm's global_pool_nlc does.
-            x = x[: x.shape[0] - self.num_suffix_tokens]
-        x = pool_sd(
-            x,
-            num_prefix_tokens=self.num_prefix_tokens,
-            pool_type=self.global_pool,
-            reduce_include_prefix=False,
+        patch_valid = (
+            _validate_naflex_image(x)[3] if isinstance(x, NaFlexImage) else None
         )
+        tokens = self.features(x, inference=inference, key=key, **kwargs)
+        tokens = jax.vmap(self.norm)(tokens)
+        if patch_valid is not None:
+            pooled = self._pool_naflex(tokens, patch_valid)
+        else:
+            if self.global_pool:
+                # Trailing registers are not patches; an empty pool keeps every
+                # token, as timm's global_pool_nlc does.
+                tokens = tokens[: tokens.shape[0] - self.num_suffix_tokens]
+            pooled = pool_sd(
+                tokens,
+                num_prefix_tokens=self.num_prefix_tokens,
+                pool_type=self.global_pool,
+                reduce_include_prefix=False,
+            )
 
-        x = _apply_linear(self.head, x, key=key, inference=inference)
-
-        return x
+        out = _apply_linear(self.head, pooled, key=key, inference=inference)
+        if patch_valid is not None and not self.global_pool:
+            token_valid = self._naflex_token_valid(patch_valid)
+            out = jnp.where(token_valid[:, None], out, jnp.zeros_like(out))
+        return out
 
 
 _VIT_BASE_CFG: dict = {
