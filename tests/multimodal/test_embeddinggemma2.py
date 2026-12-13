@@ -216,7 +216,7 @@ def test_sliding_window_dense_vs_block_local_equivalence():
     )
 
 
-def test_vision_scatter_pool_matches_one_hot_and_uint8_vs_float():
+def test_vision_spatial_pool_matches_one_hot_and_uint8_vs_float():
     tower = _make_tiny_vision_tower()
     # 18 valid patches (6x3) + 9 padded patches = 27 patches -> S_max = 3 (2 valid, 1 pad).
     pv_u8 = jr.randint(jr.PRNGKey(1), (18, 12), 0, 256, dtype=jnp.uint8)
@@ -234,26 +234,17 @@ def test_vision_scatter_pool_matches_one_hot_and_uint8_vs_float():
         np.asarray(tower.soft_token_mask(pos)), np.array([True, True, False])
     )
 
-    # Compare O(N) scatter-add pooling directly against dense one_hot pooling.
-    hidden = jr.normal(jr.PRNGKey(2), (27, 16))
-    valid = ~jnp.all(pos == -1, axis=-1)
-    hidden = jnp.where(valid[:, None], hidden, 0.0)
-    clamped = jnp.maximum(pos, 0)
-    max_x = jnp.max(jnp.where(valid, clamped[:, 0], 0)) + 1
-    kidx = (clamped[:, 0] // 3) + (max_x // 3) * (clamped[:, 1] // 3)
-    weights = jax.nn.one_hot(kidx, 3, dtype=jnp.float32) / 9.0
-    one_hot_pooled = (weights.T @ hidden) * (16**0.5)
-
-    dest, _, s_max = tower._pool_destinations(pos)
-    acc = (
-        jnp.zeros((s_max + 1, 16), dtype=jnp.float32)
-        .at[dest]
-        .add(hidden * valid[:, None])
-    )
-    scatter_pooled = acc[:s_max] * ((16**0.5) / 9.0)
-    np.testing.assert_allclose(
-        np.asarray(scatter_pooled), np.asarray(one_hot_pooled), rtol=1e-6, atol=1e-6
-    )
+    # The reference averages the nine patches in each spatial cell even
+    # when the input rows are permuted or followed by padding.
+    pos = jnp.pad(_tiny_grid(6, 6), ((0, 9), (0, 0)), constant_values=-1)
+    hidden = jr.normal(jr.PRNGKey(2), (45, 16))
+    cells = pos[:, 0] // 3 + 2 * (pos[:, 1] // 3)
+    weights = jax.nn.one_hot(cells, 5, dtype=jnp.float32) / 9.0
+    expected = (weights.T @ hidden) * (16**0.5)
+    for order in (jnp.arange(45), jr.permutation(jr.PRNGKey(3), 45)):
+        indices, _ = tower._pool_indices(pos[order])
+        actual = tower._pool(hidden[order], indices)
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
 
 
 def test_bfloat16_out_of_box_audio_uint8_vision_mrl_and_zero_vector_grads():

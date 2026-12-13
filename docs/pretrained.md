@@ -319,17 +319,9 @@ cached under `~/.cache/meristax/` and `~/.cache/equimo/` are no longer read and 
 
 ## Tokenizer Files
 
-`meristax.language.SentencePieceTokenizer(identifier="sentencepiece_tips")` downloads the TIPS SentencePiece model
-(`text/sentencepiece.model` of `RhizomeResearch/tips-vitb14-hr`) at its pinned commit into the Hugging Face cache, and
-checks the bytes it loads against the pinned SHA-256. It requires the `language` extra. The CLIP tokenizer,
-`ClipBpeTokenizer`, ships its vocabulary in the package and downloads nothing.
-
-```python docs-test:requires=tensorflow_text docs-test:network
-from meristax.language import SentencePieceTokenizer
-
-tokenizer = SentencePieceTokenizer(identifier="sentencepiece_tips")
-ids, paddings = tokenizer.encode(["a photo of a dog"], max_length=64)
-```
+Install `meristax[tokenizers]` for both text tokenizers. `ClipBpeTokenizer` uses the packaged vocabulary offline.
+`SentencePieceTokenizer` requires a Rust `tokenizers` JSON file. The pinned TIPS file is still a binary SentencePiece
+model. Follow the [TIPS conversion instructions](language.md#sentencepiecetokenizer-tips) to load it locally.
 
 ## Experimental Model Catalog
 

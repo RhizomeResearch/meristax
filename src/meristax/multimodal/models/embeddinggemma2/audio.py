@@ -120,12 +120,18 @@ class AudioSubsampleConvLayer(eqx.Module):
         self,
         x: Float[Array, "C T F"],
         mask: Bool[Array, " T"],
-    ) -> tuple[Float[Array, "C_out T_out F_out"], Bool[Array, " T_out"]]:
+    ) -> Float[Array, "C_out T_out F_out"]:
         x = jnp.where(mask[None, :, None], x, jnp.zeros_like(x))
         h = self.conv(x)
         h_tfc = jnp.transpose(h, (1, 2, 0))
         h_tfc = jax.nn.relu(layer_norm(self.norm, h_tfc))
-        return jnp.transpose(h_tfc, (2, 0, 1)), mask[::2]
+        return jnp.transpose(h_tfc, (2, 0, 1))
+
+
+def _subsample_mask(audio_mask: jax.Array) -> jax.Array:
+    # A single stride avoids a Triton GEMM fusion failure in the backward
+    # pass when two successive stride-2 slices mask the final projection.
+    return jnp.asarray(audio_mask, dtype=jnp.bool_)[::4]
 
 
 class AudioSubsampleConvStem(eqx.Module):
@@ -165,15 +171,15 @@ class AudioSubsampleConvStem(eqx.Module):
 
         x = audio_features.astype(compute_dtype)[None, :, :]
         mask = jnp.asarray(audio_mask, dtype=jnp.bool_)
-        x, mask = self.layer0(x, mask)
-        x, mask = self.layer1(x, mask)
+        x = self.layer0(x, mask)
+        x = self.layer1(x, mask[::2])
         # (C, T'', F'') -> (T'', F'', C) -> (T'', F'' * C)
         t_out = x.shape[1]
         flat = jnp.transpose(x, (1, 2, 0)).reshape(t_out, -1)
         projected = _apply_linear(
             self.input_proj, flat, key=key, inference=inference, site=0
         )
-        return projected, mask
+        return projected, _subsample_mask(mask)
 
 
 class AudioRelPositionalEncoding(eqx.Module):
@@ -717,7 +723,7 @@ class EmbeddingGemma2AudioTower(eqx.Module):
     @staticmethod
     def soft_token_mask(audio_mask: Bool[Array, " T"]) -> Bool[Array, " A_out"]:
         """Weight-free 4x stride-2 decimation mask matching the conv stem."""
-        return jnp.asarray(audio_mask, dtype=jnp.bool_)[::2][::2]
+        return _subsample_mask(audio_mask)
 
     def _blocked_allowed_mask(self, out_mask: Bool[Array, " A_out"]) -> jax.Array:
         seq_len = out_mask.shape[0]

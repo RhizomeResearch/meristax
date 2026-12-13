@@ -323,7 +323,7 @@ class MultimodalProjector(eqx.Module):
 
 @register_model("embeddinggemma2_vision_tower", modality="multimodal")
 class EmbeddingGemma2VisionTower(eqx.Module):
-    """16-layer variable-aspect vision encoder + 3x3 scatter-add pooler + projector."""
+    """16-layer variable-aspect vision encoder + 3x3 spatial pooler + projector."""
 
     patch_embed: eqx.nn.Linear
     pos_embed: jax.Array
@@ -435,9 +435,9 @@ class EmbeddingGemma2VisionTower(eqx.Module):
 
         return FeatureSpec("__call__", "BTC", "all", None)
 
-    def _pool_destinations(
+    def _pool_indices(
         self, pixel_position_ids: Int[Array, "N 2"]
-    ) -> tuple[jax.Array, jax.Array, int]:
+    ) -> tuple[jax.Array, jax.Array]:
         n_patches = pixel_position_ids.shape[0]
         k = self.pooling_kernel_size
         k2 = k * k
@@ -451,23 +451,35 @@ class EmbeddingGemma2VisionTower(eqx.Module):
         clamped = jnp.maximum(pixel_position_ids.astype(jnp.int32), 0)
         max_valid_x = jnp.max(jnp.where(valid, clamped[:, 0], 0))
         width_bins = jnp.maximum(jax.lax.div(max_valid_x + 1, k), 1)
-        kidx = jax.lax.div(clamped[:, 0], k) + width_bins * jax.lax.div(
-            clamped[:, 1], k
+        cells = jax.lax.div(clamped, k)
+        kidx = cells[:, 0] + width_bins * cells[:, 1]
+        # Place indices in spatial order before reducing. Float scatter-adds
+        # to a shared cell otherwise race on GPU and perturb rematerialized gradients.
+        local = clamped - cells * k
+        slot = kidx * k2 + local[:, 0] + k * local[:, 1]
+        # One-based indices reserve zero for missing patches. Padding adds
+        # zero so it cannot overwrite the patch at the origin.
+        index = jnp.arange(1, n_patches + 1, dtype=jnp.int32)
+        indices = (
+            jnp.zeros((n_patches,), dtype=jnp.int32)
+            .at[slot]
+            .add(jnp.where(valid, index, 0))
         )
-        dest = jnp.where(valid, kidx, s_max)
-        return dest, valid, s_max
+        return indices.reshape(s_max, k2) - 1, valid
+
+    def _pool(self, hidden: jax.Array, indices: jax.Array) -> jax.Array:
+        patches = jnp.where((indices >= 0)[..., None], hidden[indices], 0)
+        scale = jnp.float32(self.dim**0.5) / jnp.float32(self.pooling_kernel_size**2)
+        return (jnp.sum(patches, axis=1, dtype=jnp.float32) * scale).astype(
+            hidden.dtype
+        )
 
     def soft_token_mask(
         self, pixel_position_ids: Int[Array, "N 2"]
     ) -> Bool[Array, " S_max"]:
         """Weight-free O(N) mask of valid pooled vision soft tokens."""
-        dest, valid, s_max = self._pool_destinations(pixel_position_ids)
-        counts = (
-            jnp.zeros((s_max + 1,), dtype=jnp.int32)
-            .at[dest]
-            .add(valid.astype(jnp.int32))
-        )
-        return counts[:s_max] > 0
+        indices, _ = self._pool_indices(pixel_position_ids)
+        return jnp.any(indices >= 0, axis=1)
 
     def __call__(
         self,
@@ -497,7 +509,7 @@ class EmbeddingGemma2VisionTower(eqx.Module):
         if pixel_values.dtype != jnp.uint8:
             _check_not_float16(pixel_values.dtype, label="pixel_values")
 
-        dest, valid, s_max = self._pool_destinations(pixel_position_ids)
+        indices, valid = self._pool_indices(pixel_position_ids)
 
         if pixel_values.dtype == jnp.uint8:
             pixels = (
@@ -546,21 +558,7 @@ class EmbeddingGemma2VisionTower(eqx.Module):
                     inference=inference,
                 )
 
-        # O(N) scatter-add 3x3 spatial pooling in float32 (matching dense one_hot average).
-        valid_f32 = valid.astype(jnp.float32)[:, None]
-        acc = (
-            jnp.zeros((s_max + 1, self.dim), dtype=jnp.float32)
-            .at[dest]
-            .add(hidden.astype(jnp.float32) * valid_f32)
-        )
-        scale = jnp.float32(self.dim**0.5) / jnp.float32(self.pooling_kernel_size**2)
-        pooled = (acc[:s_max] * scale).astype(hidden.dtype)
-
-        counts = (
-            jnp.zeros((s_max + 1,), dtype=jnp.int32)
-            .at[dest]
-            .add(valid.astype(jnp.int32))
-        )
-        out_valid = counts[:s_max] > 0
+        pooled = self._pool(hidden, indices)
+        out_valid = jnp.any(indices >= 0, axis=1)
         projected = self.projector(pooled, key=k_proj, inference=inference)
         return jnp.where(out_valid[:, None], projected, jnp.zeros_like(projected))

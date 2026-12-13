@@ -34,7 +34,9 @@ from models._conversion import (
     verify_upstream,
 )
 
+from meristax._io import atomic_file
 from meristax.conversion.utils import convert_torch_to_equinox
+from meristax.language import SentencePieceTokenizer
 from meristax.language.models import TextTransformerEncoder
 
 CHECKPOINT_FILENAMES = {
@@ -148,24 +150,6 @@ def _encode_tf_reference(
     return tokens.numpy().astype(np.int32), padding_mask.numpy().astype(np.int32)
 
 
-def _encode_rust_tokenizer(
-    tokenizer, texts: list[str], *, max_length: int, lowercase: bool
-):
-    if lowercase:
-        texts = [t.encode("utf-8").lower().decode("utf-8") for t in texts]
-    tokenizer.no_padding()
-    tokenizer.no_truncation()
-    encodings = tokenizer.encode_batch(texts, add_special_tokens=False)
-    token_ids = np.zeros((len(texts), max_length), dtype=np.int32)
-    padding_mask = np.ones((len(texts), max_length), dtype=np.int32)
-    for row, encoding in enumerate(encodings):
-        ids = encoding.ids[:max_length]
-        if ids:
-            token_ids[row, : len(ids)] = ids
-            padding_mask[row, : len(ids)] = 0
-    return token_ids, padding_mask
-
-
 def _convert_sentencepiece_tokenizer(source: Path, output: Path) -> str:
     """Convert a SentencePiece ``.model`` to Rust ``tokenizers`` JSON and verify TF parity."""
     from tokenizers import (
@@ -252,15 +236,23 @@ def _convert_sentencepiece_tokenizer(source: Path, output: Path) -> str:
     converted.no_padding()
     converted.no_truncation()
 
-    model_bytes = source.read_bytes()
+    with atomic_file(output) as staged:
+        converted.save(str(staged))
+        _verify_tokenizer(source.read_bytes(), SentencePieceTokenizer(path=staged))
+        digest = hashlib.sha256(staged.read_bytes()).hexdigest()
+    print(f"Converted {source} -> {output} (sha256={digest})")
+    return digest
+
+
+def _verify_tokenizer(model_bytes: bytes, tokenizer: SentencePieceTokenizer) -> None:
     corpus = list(_TOKENIZER_PARITY_CORPUS)
     for lowercase in (True, False):
         for max_length in (64, 4):
             expected_ids, expected_mask = _encode_tf_reference(
                 model_bytes, corpus, max_length=max_length, lowercase=lowercase
             )
-            actual_ids, actual_mask = _encode_rust_tokenizer(
-                converted, corpus, max_length=max_length, lowercase=lowercase
+            actual_ids, actual_mask = tokenizer.encode(
+                corpus, max_length=max_length, lowercase=lowercase
             )
             if not np.array_equal(actual_ids, expected_ids):
                 diffs = [
@@ -275,12 +267,6 @@ def _convert_sentencepiece_tokenizer(source: Path, output: Path) -> str:
                 raise AssertionError(
                     f"Padding mask mismatch (lowercase={lowercase}, max_length={max_length})."
                 )
-
-    output.parent.mkdir(parents=True, exist_ok=True)
-    converted.save(str(output))
-    digest = hashlib.sha256(output.read_bytes()).hexdigest()
-    print(f"Converted {source} -> {output} (sha256={digest})")
-    return digest
 
 
 def parse_args():

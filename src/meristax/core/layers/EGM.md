@@ -276,11 +276,12 @@ Not re-exported from `meristax.core.layers.__all__`; import from `meristax.core.
   `[_apply.py:_apply_layers]` applies a layer, or each layer of an `eqx.nn.Sequential`, through `_apply_linear` with
   layer `i` at site `i`, for hosts holding small position MLPs or projection stacks. `[_apply.py:_call_vector_module]`
   invokes a 1D vector module with `key`/`inference` only when `_needs_key` is truthy (shared by `ClippableLinear` and
-  `finetune/peft/_common.py:call_base`). `[_apply.py:_layer_compute_dtype]` iteratively unwraps `.base`/`.layer` and
-  delegates to `meristax.core._quantize.logical_weight_dtype(module.weight)` so tower entry casts work across float,
-  PEFT, and quantized layers without importing `lignax` or `finetune`. The `meristax.finetune` heads, adapter modules
-  and PEFT wrappers set `_needs_key` when they or a layer they wrap use dropout, so these hosts hand them the key and
-  mode to pass on.
+  `finetune/peft/_common.py:call_base`). `[_apply.py:_unwrap_layer]` follows `.base`/`.layer` for both NaFlex patch
+  projection and `[_apply.py:_layer_compute_dtype]`, which delegates to
+  `meristax.core._quantize.logical_weight_dtype(module.weight)` so tower entry casts work across float, PEFT, and
+  quantized layers without importing `lignax` or `finetune`. The `meristax.finetune` heads, adapter modules and PEFT
+  wrappers set `_needs_key` when they or a layer they wrap use dropout, so these hosts hand them the key and mode to
+  pass on.
 - `[attention.py:CrossAttention.__call__]` takes `key=None` and uses it only for projections that need it.
 - `[attention.py:Attention.__call__]`, `[attention.py:AttentionBlock.__call__]`, `[ffn.py:Mlp.__call__]`,
   `[ffn.py:SwiGlu.__call__]`, `[ffn.py:SwiGluFused.__call__]`, `[generic.py:Residual.__call__]`,

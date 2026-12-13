@@ -3,10 +3,10 @@
 ## Overview
 
 Pure-JAX Equinox implementation of EmbeddingGemma 2: a 24-layer bidirectional Gemma 4 text backbone with projection-only
-Per-Layer Embeddings (PLE), a 16-layer variable-aspect (NaFlex) vision tower with `O(N)` scatter-add 3×3 pooling, a
-12-layer Universal Speech Model (USM) Conformer audio tower with `ClippableLinear` buffers, a composite
-`EmbeddingGemma2` module with `O(M)` masked soft-token compaction and prefix-sum splicing, and a single
-selective-loading factory `embeddinggemma2(...)`.
+Per-Layer Embeddings (PLE), a 16-layer variable-aspect (NaFlex) vision tower with `O(N)` spatial 3×3 pooling, a 12-layer
+Universal Speech Model (USM) Conformer audio tower with `ClippableLinear` buffers, a composite `EmbeddingGemma2` module
+with `O(M)` masked soft-token compaction and prefix-sum splicing, and a single selective-loading factory
+`embeddinggemma2(...)`.
 
 ## Interface
 
@@ -55,6 +55,12 @@ selective-loading factory `embeddinggemma2(...)`.
 - Only `VisionAttention` carries an `implementation` field, so `with_attention_implementation(model, "cudnn")` switches
   the vision tower only (using `scale=1.0`, 4-byte `key_value_seq_lengths`, and per-block padded-token zeroing) while
   text and audio remain on `"xla"` [vision.py:VisionAttention].
+- Vision pooling maps unique valid `(x, y)` coordinates to fixed slots within each spatial cell. Only integer indices
+  are scattered. Summing the gathered patches in spatial order in `float32` avoids GPU atomic rounding differences
+  during rematerialization. Padding contributes zero and the divisor stays `pooling_kernel_size**2`
+  [vision.py:EmbeddingGemma2VisionTower.\_pool_indices, vision.py:EmbeddingGemma2VisionTower.\_pool].
+- The second convolution uses `mask[::2]`. The stem output and `soft_token_mask` take a single `mask[::4]` slice of the
+  original mask for CUDA backward compilation [audio.py:\_subsample_mask].
 - Vision and audio tower entries cast inputs to `_layer_compute_dtype(...)` so default `uint8` images and `float32`
   audio STFT features run on native `bfloat16`, PEFT-wrapped, and Design 03 quantized models without mixed-dtype
   failures \[vision.py:EmbeddingGemma2VisionTower.__call__, audio.py:AudioSubsampleConvStem.__call__\].
@@ -70,8 +76,8 @@ selective-loading factory `embeddinggemma2(...)`.
 
 - Importing `model.py`, `vision.py`, or `audio.py` registers `"embeddinggemma2"`, `"embeddinggemma2_vision_tower"`, and
   `"embeddinggemma2_audio_tower"` in `meristax.registry._MODEL_REGISTRY`.
-- `embeddinggemma2(pretrained=True, ...)` downloads and verifies component checkpoints from Hugging Face Hub through
-  `meristax.serialization._load_built_components`.
+- `embeddinggemma2(pretrained=True, ...)` requires published manifest entries for every requested component before
+  fetching checkpoints through `meristax.serialization._load_built_components`.
 
 ## Verification
 

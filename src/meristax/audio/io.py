@@ -276,38 +276,26 @@ def resample_sinc_interp_hann(
     base_freq = min(orig_g, new_g) * float(rolloff)
     width = math.ceil(lowpass_filter_width * orig_g / base_freq)
     scale = base_freq / orig_g
-    target_length = math.ceil(new_freq * orig_len / orig_freq)
+    target_length = (new_g * orig_len + orig_g - 1) // orig_g
 
-    is_1d = array.ndim == 1
-    x = np.ascontiguousarray(array[None, :] if is_1d else array, dtype=np.float32)
-    channels = x.shape[0]
-    pad_left = width + 1
-    pad_right = width + 2
-    padded = np.pad(x, ((0, 0), (pad_left, pad_right)), mode="constant")
-
-    offsets = np.arange(-width, width + 2, dtype=np.int64)
-    out = np.empty((channels, target_length), dtype=np.float32)
-    chunk_size = 16_384
-    ratio = orig_g / new_g
-    for start in range(0, target_length, chunk_size):
-        stop = min(start + chunk_size, target_length)
-        n = np.arange(start, stop, dtype=np.int64)
-        exact = (n * orig_g) / new_g
-        base = np.floor(exact).astype(np.int64)
-        sample_idx = base[:, None] + offsets[None, :]
-        # dt = (i - n * orig_g / new_g) * base_freq / orig_g
-        t = (sample_idx - n[:, None] * ratio) * scale
+    # After new_g outputs the same fractional delays recur, shifted by
+    # orig_g input samples. Apply each phase to a strided view so neither
+    # the filter coefficients nor the input windows grow with clip length.
+    x = np.asarray(array, dtype=np.float32)
+    padded = np.pad(x, [(0, 0)] * (x.ndim - 1) + [(width, width)])
+    windows = np.lib.stride_tricks.sliding_window_view(padded, 2 * width + 1, axis=-1)
+    offsets = np.arange(-width, width + 1, dtype=np.float64)
+    out = np.empty((*x.shape[:-1], target_length), dtype=np.float32)
+    for phase in range(min(new_g, target_length)):
+        start, remainder = divmod(phase * orig_g, new_g)
+        t = (offsets - remainder / new_g) * scale
         t = np.clip(t, -lowpass_filter_width, lowpass_filter_width)
         window = np.cos(t * (math.pi / (2.0 * lowpass_filter_width))) ** 2
-        t_pi = t * math.pi
-        sinc = np.where(
-            t_pi == 0.0, 1.0, np.sin(t_pi) / np.where(t_pi == 0.0, 1.0, t_pi)
-        )
-        weights = (sinc * window * scale).astype(np.float32)
-        gathered = padded[:, sample_idx + pad_left]
-        out[:, start:stop] = np.einsum("ckt,kt->ck", gathered, weights)
-
-    return out[0] if is_1d else out
+        weights = (np.sinc(t) * window * scale).astype(np.float32)
+        dest = out[..., phase::new_g]
+        samples = windows[..., start::orig_g, :]
+        np.einsum("...t,t->...", samples, weights, out=dest)
+    return out
 
 
 def _kaldi_mel(freq_hz: np.ndarray | float) -> np.ndarray:
@@ -318,15 +306,15 @@ def _kaldi_fbank(waveform: np.ndarray, *, spec: AudioPreprocessingSpec) -> np.nd
     """Compute pure-NumPy Kaldi log-power mel filterbanks matching ``spec``."""
     window_size = int(spec.sample_rate * spec.frame_length_ms * 0.001)
     window_shift = int(spec.sample_rate * spec.frame_shift_ms * 0.001)
-    num_samples = waveform.shape[0]
-    num_frames = 1 + (num_samples - window_size) // window_shift
+    windows = np.lib.stride_tricks.sliding_window_view(waveform, window_size)[
+        ::window_shift
+    ]
 
-    stride = waveform.strides[0]
-    frames = np.lib.stride_tricks.as_strided(
-        waveform,
-        shape=(num_frames, window_size),
-        strides=(window_shift * stride, stride),
-    ).astype(np.float32, copy=True)
+    # Mean subtraction depends on the entire utterance. Otherwise discarded
+    # frames need no windowing, FFT, or mel projection.
+    if not spec.subtract_mean:
+        windows = windows[: spec.max_frames]
+    frames = windows.copy()
 
     if spec.remove_dc_offset:
         frames -= np.mean(frames, axis=1, keepdims=True)
@@ -399,10 +387,6 @@ def preprocess_ast_waveform(
 
     array = mono_float32(waveform)
     frame_samples = round(spec.sample_rate * spec.frame_length_ms / 1000)
-    if sampling_rate == spec.sample_rate and array.size < frame_samples:
-        raise ValueError(
-            f"waveform must contain at least {frame_samples} samples after resampling."
-        )
     if sampling_rate != spec.sample_rate:
         array = resample_sinc_interp_hann(
             array,

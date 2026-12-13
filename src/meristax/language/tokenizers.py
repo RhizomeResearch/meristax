@@ -198,10 +198,8 @@ class SentencePieceTokenizer:
 
         Pass exactly one source:
 
-        - *identifier*: a tokenizer this release publishes, such as
-          ``"sentencepiece_tips"``. It is fetched into the Hugging Face cache
-          at the commit this release pins and checked against the pinned
-          SHA-256.
+        - *identifier*: a published JSON tokenizer, fetched into the Hugging
+          Face cache at the pinned commit and checked against its SHA-256.
         - *url*: an ``http://`` or ``https://`` file, cached under
           ``~/.cache/meristax/tokenizers`` and checked against
           *expected_sha256*, else against the SHA-256 the server sends as its

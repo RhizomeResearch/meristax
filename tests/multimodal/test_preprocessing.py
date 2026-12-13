@@ -232,8 +232,13 @@ def test_load_audio_wav_and_preprocess_audio(tmp_path):
     assert np.all(feats[~mask] == 0.0)
     assert n_soft == int(mask[::2][::2].sum()) == 25
 
-    feats_bf16, _, _ = preprocess_audio(wave16, dtype=ml_dtypes.bfloat16)
+    feats_bf16, unpadded_mask, n_unpadded = preprocess_audio(
+        wave16, dtype=ml_dtypes.bfloat16, audio_pad_multiple=None
+    )
     assert feats_bf16.dtype == np.dtype(ml_dtypes.bfloat16)
+    np.testing.assert_array_equal(feats_bf16, feats[:99].astype(ml_dtypes.bfloat16))
+    np.testing.assert_array_equal(unpadded_mask, np.ones(99, dtype=bool))
+    assert n_unpadded == n_soft
 
     with pytest.raises(ValueError, match="float16"):
         preprocess_audio(wave16, dtype=np.float16)

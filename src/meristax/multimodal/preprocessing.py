@@ -521,9 +521,7 @@ def load_audio_wav(
 
 
 def _compute_sscp_len(num_frames: int) -> int:
-    for _ in range(2):
-        num_frames = (num_frames + 1) // 2
-    return num_frames
+    return (num_frames + 3) // 4
 
 
 def _audio_frame_boundary(seconds: float) -> int:
@@ -576,36 +574,27 @@ def preprocess_audio(
                 mono, sample_rate, _DEFAULT_SPEC.audio_sampling_rate
             )
 
-    if mono.size == 0:
-        raise ValueError("Audio waveform cannot be empty.")
-
-    mono = np.ascontiguousarray(mono[:max_length], dtype=np.float32)
-
+    mono = mono[:max_length]
     frame_length = _DEFAULT_SPEC.audio_frame_length
     hop_length = _DEFAULT_SPEC.audio_hop_length
     fft_length = _DEFAULT_SPEC.audio_fft_length
     pad_left = frame_length // 2
     frame_size_for_unfold = frame_length + 1
 
-    sample_mask = np.ones(mono.shape[0], dtype=bool)
-    padded_wave = np.pad(mono, (pad_left, 0), mode="constant", constant_values=0.0)
-    padded_mask = np.pad(
-        sample_mask, (pad_left, 0), mode="constant", constant_values=False
-    )
-
-    num_frames = (padded_wave.shape[0] - frame_size_for_unfold) // hop_length + 1
-    if num_frames <= 0:
-        min_samples = frame_size_for_unfold - pad_left
+    min_samples = frame_size_for_unfold - pad_left
+    if mono.size < min_samples:
         raise ValueError(
             f"Audio waveform of {mono.shape[0]} samples is too short to form "
             f"an STFT frame (need at least {min_samples} samples at 16 kHz)."
         )
 
-    strides = (padded_wave.strides[0] * hop_length, padded_wave.strides[0])
-    frames_to_process = np.lib.stride_tricks.as_strided(
-        padded_wave, shape=(num_frames, frame_size_for_unfold), strides=strides
+    # Gemma 4 uses one extra sample to decide whether a frame is complete.
+    # Every window ends in real audio because padding is only on the left.
+    padded_wave = np.pad(mono, (pad_left, 0))
+    windows = np.lib.stride_tricks.sliding_window_view(
+        padded_wave, frame_size_for_unfold
     )
-    frames = frames_to_process[..., :-1] * _periodic_hann_window(frame_length)
+    frames = windows[::hop_length, :-1] * _periodic_hann_window(frame_length)
     stft = np.fft.rfft(frames, n=fft_length, axis=-1)
     magnitude = np.abs(stft)
     mel_filters = _gemma4_htk_mel_filterbank(
@@ -618,27 +607,17 @@ def preprocess_audio(
     mel_spec = np.matmul(magnitude, mel_filters)
     log_mel = np.log(mel_spec + np.float64(_DEFAULT_SPEC.audio_mel_floor))
 
-    frame_end_indices = np.arange(num_frames) * hop_length + frame_size_for_unfold - 1
-    mask = padded_mask[frame_end_indices].astype(bool)
-
+    num_frames = frames.shape[0]
+    pad_frames = 0 if audio_pad_multiple is None else -num_frames % audio_pad_multiple
     features = log_mel.astype(np.float32)
-    features = np.where(mask[:, None], features, np.float32(0.0))
-
-    if audio_pad_multiple is not None:
-        rem = num_frames % audio_pad_multiple
-        if rem != 0:
-            pad_frames = audio_pad_multiple - rem
-            features = np.pad(
-                features,
-                ((0, pad_frames), (0, 0)),
-                mode="constant",
-                constant_values=0.0,
-            )
-            mask = np.pad(mask, (0, pad_frames), mode="constant", constant_values=False)
-
-    features = features.astype(target_dtype, copy=False)
-    num_soft_tokens = int(mask[::2][::2].sum())
-    return features, mask, num_soft_tokens
+    if pad_frames:
+        features = np.pad(features, ((0, pad_frames), (0, 0)))
+    mask = np.arange(features.shape[0]) < num_frames
+    return (
+        features.astype(target_dtype, copy=False),
+        mask,
+        _compute_sscp_len(num_frames),
+    )
 
 
 def _timestamp_fmt(sec: float) -> str:

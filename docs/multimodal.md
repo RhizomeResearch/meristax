@@ -152,10 +152,16 @@ assert post_mrl.shape == (2, 4)
 
 ## Selective Modality Loading and Prompts
 
-`mxmm.embeddinggemma2(pretrained=True, modalities=...)` downloads only the requested component subfolders from
-`RhizomeResearch/embeddinggemma-2` (native `bfloat16`, each subfolder `< 1 GiB`):
+The current manifest does not yet include EmbeddingGemma 2. The examples using `pretrained=True` or the default
+`EmbeddingGemma2Tokenizer()` require publication of the converted components and tokenizer. For local preprocessing,
+pass `EmbeddingGemma2Tokenizer(path=...)` with the upstream `google/embeddinggemma-2` tokenizer JSON. The
+[conversion script](../models/embeddinggemma2.py) pins the source revision and SHA-256 digests.
 
-- `modalities=("text",)`: downloads only `text/` (~517 MiB) and `text/tokenizer.json` (30.7 MiB).
+Once published, `mxmm.embeddinggemma2(pretrained=True, modalities=...)` downloads the requested component subfolders
+from `RhizomeResearch/embeddinggemma-2` (native `bfloat16`, each subfolder `< 1 GiB`):
+
+- `modalities=("text",)`: loads the text model (~517 MiB). The tokenizer loads `text/tokenizer.json` (30.7 MiB)
+  separately.
 - `modalities=("text", "vision")`: downloads `text/` and `vision/` (~837 MiB), supporting text, images, and visual-only
   video.
 - `modalities=("text", "vision", "audio")` (default): downloads all three towers (~1.39 GiB).

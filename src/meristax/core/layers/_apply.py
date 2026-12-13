@@ -32,10 +32,8 @@ def _call_vector_module(
     return module(x)
 
 
-def _layer_compute_dtype(module: Any) -> jnp.dtype:
-    """Return the logical compute dtype of a linear/conv module or wrapper."""
-    from .._quantize import logical_weight_dtype
-
+def _unwrap_layer(module: Any) -> Any:
+    """Find the underlying projection through PEFT and resolution wrappers."""
     current = module
     seen: set[int] = set()
     while id(current) not in seen:
@@ -46,6 +44,14 @@ def _layer_compute_dtype(module: Any) -> jnp.dtype:
             current = current.layer
         else:
             break
+    return current
+
+
+def _layer_compute_dtype(module: Any) -> jnp.dtype:
+    """Return the logical compute dtype of a linear/conv module or wrapper."""
+    from .._quantize import logical_weight_dtype
+
+    current = _unwrap_layer(module)
     if not hasattr(current, "weight"):
         raise TypeError(
             f"Cannot infer compute dtype from {type(module).__name__}: "

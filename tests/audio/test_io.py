@@ -125,6 +125,17 @@ def test_invalid_waveform_inputs(waveform, sampling_rate, error, message):
         preprocess_ast_waveform(waveform, sampling_rate, spec=SPEECHSPEC)
 
 
+@pytest.mark.parametrize(("orig", "new", "length"), [(5, 3, 5), (3, 5, 12)])
+def test_resample_stereo_impulse_with_partial_final_phase(orig, new, length):
+    waveform = np.zeros((2, 7), dtype=np.float32)
+    waveform[:, 0] = [1.0, -0.5]
+    actual = resample_sinc_interp_hann(waveform, orig, new)
+    scale = 0.99 * min(orig, new) / orig
+    t = np.arange(length) * (orig / new) * scale
+    kernel = np.where(t < 6, np.sinc(t) * np.cos(np.pi * t / 12) ** 2 * scale, 0)
+    np.testing.assert_allclose(actual, waveform[:, :1] * kernel, atol=1e-7)
+
+
 def test_resample_sinc_interp_hann_edge_cases():
     empty_1d = resample_sinc_interp_hann(
         np.zeros((0,), dtype=np.float32), 8_000, 16_000

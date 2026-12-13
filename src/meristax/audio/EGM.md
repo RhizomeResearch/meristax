@@ -42,11 +42,13 @@ shared WAV/resampling primitives live in `meristax.audio.io`, and models and lay
   \[io.py:AudioPreprocessingSpec.__post_init__\].
 - `resample_sinc_interp_hann` validates positive non-`bool` `int` frequencies and `lowpass_filter_width`,
   `0 < rolloff <= 1`, and 1D/2D waveforms; returns `(*shape[:-1], 0)` on empty time axes, a float32 copy when
-  `orig_freq == new_freq`, and exact output length `ceil(new_freq * orig_len / orig_freq)` otherwise
+  `orig_freq == new_freq`, and exact output length `ceil(new_freq * orig_len / orig_freq)` otherwise. Each fractional
+  delay uses one Hann-sinc kernel over a strided window view, including the final partial cycle
   [io.py:resample_sinc_interp_hann].
 - Pure-NumPy Kaldi log-power fbank applies `snip_edges=True` framing, per-frame `remove_dc_offset` (honoring
   `subtract_mean` separately), Kaldi left-replicated pre-emphasis, non-periodic Hann window, Kaldi mel scale
-  `1127 * ln(1 + f / 700)`, and `np.finfo(np.float32).eps` log floor [io.py:\_kaldi_fbank].
+  `1127 * ln(1 + f / 700)`, and `np.finfo(np.float32).eps` log floor. Crop to `max_frames` before the FFT unless
+  `subtract_mean` needs the full utterance [io.py:\_kaldi_fbank].
 - Waveforms must be 1D or 2D and non-empty. Multi-channel input is averaged to mono in float32, and the finiteness and
   `[-1, 1]` checks apply to that mono mix [io.py:mono_float32].
 - WAV input must be uncompressed with 2-byte samples scaled by `1 / 32768`; `wave.Error` and `EOFError` convert to

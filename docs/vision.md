@@ -329,8 +329,9 @@ with tempfile.TemporaryDirectory() as tmp:
 ### Loading datasets with Hugging Face `datasets`
 
 Pair streaming Parquet image datasets such as `jxie/flickr8k` with `preprocess_naflex` and `collate_naflex`. Using one
-fixed `max_patches` budget keeps XLA on a single compiled executable across the entire dataset, and
-`.astype("bfloat16")` halves host-to-device transfer bytes when running `bfloat16` models:
+fixed `max_patches` budget lets XLA reuse one executable across aspect ratios. The patch projection casts the default
+`float32` patches to its compute dtype. For `bfloat16` models, casting on the host with `.astype("bfloat16")` also
+halves the bytes transferred for patch values.
 
 ```python docs-test:network docs-test:requires=datasets,PIL
 import equinox as eqx

@@ -92,6 +92,9 @@ devenv shell -- uv run pytest -q                                                
   `devenv shell -- bash -c 'export LD_LIBRARY_PATH=/run/opengl-driver/lib:$LD_LIBRARY_PATH; uv run --with "jax[cuda12]==0.11.2" pytest ...'`,
   and set `JAX_DEFAULT_MATMUL_PRECISION=highest` on GPU when checking `float32` parity (avoiding TF32). On CPU, never
   assert bit-identity between eager and `jit`/`vmap` outputs (XLA transpose and FMA rewrites vary across CPU families).
+- **EmbeddingGemma 2 GPU gradients:** Keep the stem output mask as one `mask[::4]` slice. Chaining two `[::2]` slices
+  can abort XLA Triton GEMM compilation on CUDA during the backward pass. Exercise
+  `tests/multimodal/test_embeddinggemma2.py::test_checkpoint_remat_and_frame_chunking_gradients` on GPU.
 - **Accelerator checkpoints:** Even `jax.device_put(array, cpu)` can retain an unpacked host copy on the original device
   array. Use `_host_array` for one-leaf transfers and check host memory growth across repeated layers.
 - **Physical multi-GPU BatchNorm parity:**

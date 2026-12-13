@@ -51,6 +51,9 @@ initializing JAX, Equinox, or `meristax.multimodal.models`. Pure-JAX multimodal 
   of `core`, `vision`, `language`, `audio`, `tabular`, or `timeseries` top-level imports `meristax.multimodal`.
 - `float16` is rejected across `EmbeddingGemma2Input.astype`, `preprocess_image`, `preprocess_audio`, and
   `prepare_input` [preprocessing.py:\_validate_float_dtype].
+- `preprocess_audio` takes complete windows of `audio_frame_length + 1` samples after left padding and excludes the last
+  sample from the FFT. Only tail padding added after feature extraction is masked. The number of valid soft tokens is
+  `ceil(num_frames / 4)` before padding [preprocessing.py:preprocess_audio, preprocessing.py:\_compute_sscp_len].
 - Compressed media container paths (`.mp3`, `.flac`, `.mp4`, `.webm`, etc.), float or CHW `(3, H, W)` image arrays,
   `timestamps_s` + `fps` together, non-monotonic `timestamps_s`, `add_timestamps=False` with `audio`, `task`/`title`
   without `text`, placeholder count mismatches, and sequences exceeding 8,192 tokens fail fast with actionable
@@ -67,7 +70,8 @@ initializing JAX, Equinox, or `meristax.multimodal.models`. Pure-JAX multimodal 
 - `preprocess_image` lazily imports `PIL.Image`, raising an `ImportError` pointing to the `multimodal` extra when
   missing [preprocessing.py:\_require_pillow].
 - `prepare_input` caches a default `EmbeddingGemma2Tokenizer()` via `functools.lru_cache(maxsize=1)` when
-  `tokenizer is None` [preprocessing.py:\_default_tokenizer].
+  `tokenizer is None`. This requires a published `embeddinggemma2` tokenizer entry. Pass an explicit tokenizer for local
+  JSON files [preprocessing.py:\_default_tokenizer].
 - `load_audio_wav` reads local PCM16 WAV files from disk [preprocessing.py:load_audio_wav].
 
 ## Verification

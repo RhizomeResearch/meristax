@@ -8,6 +8,8 @@ import jax.random as jr
 from einops import rearrange
 from jaxtyping import Array, Float, PRNGKeyArray
 
+from meristax.core._quantize import logical_weight_dtype
+from meristax.core.layers._apply import _unwrap_layer
 from meristax.core.layers._registry import make_get, make_register
 from meristax.core.layers.activation import get_act
 from meristax.core.layers.norm import get_norm
@@ -174,16 +176,7 @@ class PatchEmbedding(eqx.Module):
                 f"Patch spatial size ({patch_h}, {patch_w}) does not match "
                 f"PatchEmbedding.patch_size {self.patch_size}."
             )
-        inner_proj = self.proj
-        seen: set[int] = set()
-        while id(inner_proj) not in seen:
-            seen.add(id(inner_proj))
-            if hasattr(inner_proj, "layer"):
-                inner_proj = inner_proj.layer
-            elif hasattr(inner_proj, "base"):
-                inner_proj = inner_proj.base
-            else:
-                break
+        inner_proj = _unwrap_layer(self.proj)
         expected_channels = getattr(inner_proj, "in_channels", None)
         if expected_channels is not None and channels != expected_channels:
             raise ValueError(
@@ -191,6 +184,7 @@ class PatchEmbedding(eqx.Module):
                 f"PatchEmbedding in_channels ({expected_channels})."
             )
 
+        patches = patches.astype(logical_weight_dtype(inner_proj.weight))
         strip = rearrange(patches, "n c ph pw -> c ph (n pw)")
         x = self.proj(strip)
         x = rearrange(x, "c 1 n -> n c")

@@ -518,9 +518,16 @@ class TestHostNaFlex:
 class TestLayerNaFlexParity:
     @pytest.mark.parametrize("patch_size", [8, (4, 8)])
     @pytest.mark.parametrize("norm_layer", [None, eqx.nn.LayerNorm])
-    @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
+    @pytest.mark.parametrize(
+        "dtype,input_dtype",
+        [
+            (jnp.float32, jnp.float32),
+            (jnp.bfloat16, jnp.bfloat16),
+            (jnp.bfloat16, jnp.float32),
+        ],
+    )
     def test_patch_embedding_embed_patches_matches_dense_call(
-        self, patch_size, norm_layer, dtype
+        self, patch_size, norm_layer, dtype, input_dtype
     ):
         layer = _cast_floating(
             PatchEmbedding(
@@ -534,8 +541,8 @@ class TestLayerNaFlexParity:
             ),
             dtype,
         )
-        image = jr.normal(jr.PRNGKey(2), (3, 16, 24)).astype(dtype)
-        dense = layer(image)
+        image = jr.normal(jr.PRNGKey(2), (3, 16, 24)).astype(input_dtype)
+        dense = layer(image.astype(dtype))
 
         naflex = _to_jax(patchify_array(np.asarray(image), patch_size=patch_size))
         actual = layer.embed_patches(naflex.patches)
@@ -1131,6 +1138,42 @@ class TestVisionTransformerNaFlex:
                 jnp.all(jnp.isfinite(leaf))
                 for leaf in jax.tree.leaves(eqx.filter(grads, eqx.is_array))
             )
+
+    @pytest.mark.parametrize("family", ("dinov3", "siglip2"))
+    @pytest.mark.skipif(jax.default_backend() != "gpu", reason="cuDNN requires CUDA")
+    def test_cudnn_mixed_precision_batch_with_empty_image(self, family):
+        from meristax.core.layers import with_attention_implementation
+
+        model = _cast_floating(_build_family_vit(family), jnp.bfloat16)
+        image = (
+            np.random.default_rng(42).standard_normal((3, 16, 24)).astype(np.float32)
+        )
+        sample = _to_jax(patchify_array(image, patch_size=8, max_patches=10))
+        empty = NaFlexImage(
+            jnp.zeros_like(sample.patches),
+            jnp.full_like(sample.coords, -1),
+            jnp.zeros_like(sample.grid_shape),
+        )
+        batch = jax.tree.map(lambda x, y: jnp.stack((x, y)), sample, empty)
+
+        def loss(m):
+            output = jax.vmap(lambda x: m(x, inference=True))(batch)
+            return output[:, 0].astype(jnp.float32).sum(), output
+
+        fused = with_attention_implementation(model, "cudnn")
+        (_, actual), grads = eqx.filter_jit(
+            eqx.filter_value_and_grad(loss, has_aux=True)
+        )(fused)
+        expected = model(sample.astype(jnp.bfloat16), inference=True)
+        assert actual.dtype == jnp.bfloat16
+        np.testing.assert_allclose(
+            actual[0].astype(jnp.float32),
+            expected.astype(jnp.float32),
+            rtol=0.02,
+            atol=0.01,
+        )
+        np.testing.assert_array_equal(actual[1].astype(jnp.float32), 0)
+        assert all(jnp.all(jnp.isfinite(leaf)) for leaf in jax.tree.leaves(grads))
 
     @pytest.mark.parametrize("family", ("dinov3", "siglip2"))
     def test_bfloat16_forward_and_gradients_are_finite(self, family):

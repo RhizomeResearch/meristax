@@ -67,7 +67,9 @@ tokenizers never initializes JAX or mutates `_MODEL_REGISTRY`.
   checking the `tokenizers` extra, checks `_require_tokenizers()` before any Hub or HTTP download, enforces
   `http://`/`https://`, `_MAX_TOKENIZER_BYTES` (64 MiB), and mandatory SHA-256 verification, and raises an actionable
   `ValueError` naming `tokenizer.json` if `Tokenizer.from_buffer` rejects binary `.model` inputs
-  [tokenizers.py:load_tokenizer_json].
+  [tokenizers.py:load_tokenizer_json]. If the manifest pins `text/sentencepiece.model`, use the JSON produced by
+  `models/tips_text.py --convert-tokenizer` via `path=`. Conversion checks IDs and masks through
+  `SentencePieceTokenizer.encode` against TensorFlow Text before atomically replacing the output.
 
 ## Side Effects
 

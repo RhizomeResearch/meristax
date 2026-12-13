@@ -114,11 +114,11 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
 - `PatchEmbedding(in_channels, embed_dim, patch_size, *, img_size, flatten, dynamic_img_size, dynamic_img_pad, weight_init="default", ...)`:
   conv with kernel = stride = patch size; returns `(num_patches, embed_dim)` or `(embed_dim, gh, gw)`;
   `dynamic_feat_size(img_size)` gives the grid. `embed_patches(patches)` projects a pre-patchified NaFlex sequence
-  `(N, C, ph, pw)` by reshaping into a non-overlapping 1-row strip `(C, ph, N * pw)` through `self.proj` (preserving
-  PEFT and quantization wrappers without changing PyTree leaves) and `jax.vmap(self.norm)`. Under `weight_init="jax"`
-  (`lecun_normal`), `"trunc_normal"` (`normal(0.02)`) or `"torchvision_mobilenet"` (kaiming-normal fan-out), `proj` is
-  redrawn with a zero bias; other schemes keep the Equinox (PyTorch) draw. `[patch.py:PatchEmbedding]`,
-  `[patch.py:PatchEmbedding.embed_patches]`
+  `(N, C, ph, pw)` by casting to the projection's logical weight dtype and reshaping into a non-overlapping 1-row strip
+  `(C, ph, N * pw)` through `self.proj` (preserving PEFT and quantization wrappers without changing PyTree leaves) and
+  `jax.vmap(self.norm)`. Under `weight_init="jax"` (`lecun_normal`), `"trunc_normal"` (`normal(0.02)`) or
+  `"torchvision_mobilenet"` (kaiming-normal fan-out), `proj` is redrawn with a zero bias; other schemes keep the Equinox
+  (PyTorch) draw. `[patch.py:PatchEmbedding]`, `[patch.py:PatchEmbedding.embed_patches]`
 - `ConvPatchEmbed`, `PatchMerging` (tokens `(seqlen, in_dim) -> (seqlen/4, out_dim)`), `SEPatchMerging`.
   `[patch.py:ConvPatchEmbed]`, `[patch.py:PatchMerging]`, `[patch.py:SEPatchMerging]`. `PatchMerging` follows the
   MLLA/VSSD PatchMerging: conv1 (1x1 + ReLU), conv2 (3x3 depthwise stride 2 + ReLU) and conv3 (1x1 + GroupNorm, no
@@ -340,6 +340,8 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
 
 - Run:
   `devenv shell -- uv run pytest tests/vision/test_attention.py tests/vision/test_fastervit.py tests/vision/test_shvit.py tests/vision/test_convolution.py tests/vision/test_downsample.py tests/vision/test_patch.py tests/vision/test_posemb.py tests/vision/test_naflex.py tests/vision/test_squeeze_excite.py tests/vision/test_wavelet.py tests/test_registry.py tests/core/test_generic.py tests/vision/test_eomt.py::test_scale_block_matches_its_transposed_convolution -q`
+- On CUDA, `tests/vision/test_naflex.py::TestVisionTransformerNaFlex::test_cudnn_mixed_precision_batch_with_empty_image`
+  checks forward and backward passes with `float32` input, `bfloat16` weights, and an all-padded batch member.
 - `upsample_twofold` and `ConvNeXtOverlapStem` have no direct test. `MaskedKeyAttention` is covered by
   `tests/vision/test_attention.py::TestAttentionLayers::test_masked_key_attention_drops_only_the_key_bias`, and PEFT on
   its `qkv` by the `masked_key` tests in `tests/finetune/test_real_model_strategy_coverage.py`. EoMT's `ScaleBlock` test

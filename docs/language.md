@@ -200,14 +200,25 @@ print(features.shape)  # (2, 32, 256)
 (binary SentencePiece `.model` files raise `ValueError`; convert them with `models/tips_text.py --convert-tokenizer`)
 from exactly one source:
 
-- `identifier`, a tokenizer this release publishes, such as `"sentencepiece_tips"` (from
-  `RhizomeResearch/tips-vitb14-hr`). It is downloaded into the Hugging Face cache at the pinned commit and checked
-  against the pinned SHA-256; `expected_sha256` is rejected with it.
+- `identifier` downloads a published JSON tokenizer into the Hugging Face cache and checks the pinned commit and
+  SHA-256. It rejects `expected_sha256` overrides.
 - `url`, an `http(s)://` file cached under `~/.cache/meristax/tokenizers/` and checked against `expected_sha256`, else
   against the SHA-256 the server sends as its ETag.
 - `path`, a local file (`str` or `os.PathLike`), checked against `expected_sha256` when given.
 
 Tokenizer files are limited to 64 MiB, and the bytes loaded are the bytes checked.
+
+The current `sentencepiece_tips` manifest entry still pins the binary
+[`text/sentencepiece.model`](https://huggingface.co/RhizomeResearch/tips-vitb14-hr/resolve/a17f5f82bb681ca04be7b11418b56c1736e14ead/text/sentencepiece.model).
+Until the JSON is published, download that file and convert it once from a checkout using Python 3.12. The conversion
+checks the source digest and compares token IDs and padding masks against TensorFlow Text. Only the conversion needs
+TensorFlow.
+
+```bash
+devenv shell -- uv run --no-sync --with tensorflow==2.20.0 --with tensorflow-text==2.20.1 \
+  --with sentencepiece==0.2.1 --with transformers==5.24.1 models/tips_text.py --convert-tokenizer \
+  --tokenizer sentencepiece.model --output ~/.cache/meristax/tokenizers/tips-627c012925ed6bac/tokenizer.json
+```
 
 `encode(input_text, max_length=64, lowercase=True)` tokenizes a list of strings without adding BOS/EOS tokens, pads or
 truncates to `max_length` with id `0`, and returns `int32` ids and an `int32` mask where `1` marks padding, matching
@@ -216,7 +227,7 @@ truncates to `max_length` with id `0`, and returns `int32` ids and an `int32` ma
 ```python docs-test:network docs-test:requires=tokenizers
 from meristax.language import SentencePieceTokenizer
 
-tokenizer = SentencePieceTokenizer(identifier="sentencepiece_tips")
+tokenizer = SentencePieceTokenizer(path="~/.cache/meristax/tokenizers/tips-627c012925ed6bac/tokenizer.json")
 ids, padding = tokenizer.encode(["A baby discovering happiness", "A computer"])
 print(ids.shape, padding.shape)  # (2, 64) (2, 64)
 ```
@@ -239,8 +250,8 @@ print(ids.shape, padding.shape)  # (2, 64) (2, 64)
 | `tips_vitg14_lr_text`      | `tips_vitg14_lr`      |  1536 |          24 |      12 | `4.0`         | `0.003806645981967449` |
 
 To load a text tower into an encoder you built, pass it to `meristax.serialization.load_weights(model, identifier)`,
-which matches every tensor by name and shape, so the configuration must match the table. The TIPS weights are under CC
-BY 4.0; see the [pretrained-model license index](../LICENSES/pretrained/README.md#tips).
+which matches every tensor by name and shape, so the configuration must match the table. See the
+[pretrained-model license index](../LICENSES/pretrained/README.md#tips).
 
 ```python docs-test:network
 from meristax.language import tips_vitb14_hr_text
@@ -285,9 +296,8 @@ captions = ["A baby discovering happiness", "A computer"]
 image_encoder = mxvm.tips_vits14_hr(pretrained=True)
 text_encoder = tips_vits14_hr_text(pretrained=True)
 
-ids, padding = SentencePieceTokenizer(identifier="sentencepiece_tips").encode(
-    captions, max_length=64
-)
+tokenizer = SentencePieceTokenizer(path="~/.cache/meristax/tokenizers/tips-627c012925ed6bac/tokenizer.json")
+ids, padding = tokenizer.encode(captions, max_length=64)
 text_embedding = normalize(
     jax.vmap(lambda i, m: text_encoder(i, m, inference=True))(ids, padding)
 )
