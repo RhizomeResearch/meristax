@@ -121,7 +121,8 @@ only writer of `_hub_manifest.json`.
   - `[_hub_manifest.json]`:
     `{schema_version, models: {variant: {repo_id, subfolder, revision, license, files: {path: sha256}, total_weight_bytes, ...}}, tokenizers: {name: {repo_id, revision, files}}}`,
     read by `catalog.py` (`PretrainedWeights.from_manifest`), `core/factory.py` (the allow-list) and
-    `language/tokenizers.py`.
+    `language/tokenizers.py`. `sentencepiece_tips` and `embeddinggemma2` each pin their own `text/tokenizer.json`. The
+    three `embeddinggemma2_*` weight identifiers share the public `embeddinggemma2` factory.
 
 ### Invariants
 

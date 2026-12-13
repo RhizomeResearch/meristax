@@ -1162,6 +1162,45 @@
       "subfolder": null,
       "total_weight_bytes": 114809960
     },
+    "embeddinggemma2_audio_tower": {
+      "family": "embeddinggemma2",
+      "files": {
+        "audio/config.json": "7a336174866f37517bfeb821179a7d41e1923d7d29edec0d52bd49633947b485",
+        "audio/model.safetensors": "6ad40e3701f44017eb896519ac8109b59acf3c622c2bd88dad2973ca3cde024a"
+      },
+      "license": "apache-2.0",
+      "modality": "multimodal",
+      "repo_id": "RhizomeResearch/embeddinggemma-2",
+      "revision": "0ddb54143875966079809baf8e51bfc8d9e894df",
+      "subfolder": "audio",
+      "total_weight_bytes": 611298304
+    },
+    "embeddinggemma2_text": {
+      "family": "embeddinggemma2",
+      "files": {
+        "text/config.json": "907cfdc561d0a07d7fee294b629bcdfeb72cffe83e30984ad031cc3535f73d32",
+        "text/model.safetensors": "02a8bfb0cfe4e399b2e54ee86673325bbbc6974cdf9b8723b7632e9f3f8a8070"
+      },
+      "license": "apache-2.0",
+      "modality": "multimodal",
+      "repo_id": "RhizomeResearch/embeddinggemma-2",
+      "revision": "0ddb54143875966079809baf8e51bfc8d9e894df",
+      "subfolder": "text",
+      "total_weight_bytes": 542051040
+    },
+    "embeddinggemma2_vision_tower": {
+      "family": "embeddinggemma2",
+      "files": {
+        "vision/config.json": "4d0d73f17cf7a4eb55d9d780e50e8935e49ba0d0a0155dee905d716d245ada6d",
+        "vision/model.safetensors": "d9aad69e955618dac1269afbc4c32edb505836f0bb2617e89d54d0e32ab62373"
+      },
+      "license": "apache-2.0",
+      "modality": "multimodal",
+      "repo_id": "RhizomeResearch/embeddinggemma-2",
+      "revision": "0ddb54143875966079809baf8e51bfc8d9e894df",
+      "subfolder": "vision",
+      "total_weight_bytes": 335536432
+    },
     "eupe_convnext_base": {
       "family": "eupe",
       "files": {
@@ -1645,7 +1684,7 @@
       "license": "apache-2.0",
       "modality": "vision",
       "repo_id": "RhizomeResearch/tips-vitb14-hr",
-      "revision": "a17f5f82bb681ca04be7b11418b56c1736e14ead",
+      "revision": "ada212b299605460f2858216c2a5d48e9b28abc1",
       "subfolder": "vision",
       "total_weight_bytes": 345283152
     },
@@ -1658,7 +1697,7 @@
       "license": "apache-2.0",
       "modality": "language",
       "repo_id": "RhizomeResearch/tips-vitb14-hr",
-      "revision": "a17f5f82bb681ca04be7b11418b56c1736e14ead",
+      "revision": "ada212b299605460f2858216c2a5d48e9b28abc1",
       "subfolder": "text",
       "total_weight_bytes": 438543784
     },
@@ -1799,12 +1838,20 @@
   },
   "schema_version": 1,
   "tokenizers": {
+    "embeddinggemma2": {
+      "files": {
+        "text/tokenizer.json": "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4"
+      },
+      "repo_id": "RhizomeResearch/embeddinggemma-2",
+      "revision": "0ddb54143875966079809baf8e51bfc8d9e894df",
+      "subfolder": "text"
+    },
     "sentencepiece_tips": {
       "files": {
-        "text/sentencepiece.model": "4c40e7723348d5d9a3d3c2bdcec5120d97fb29edfe1bf118b4494bce02fc7624"
+        "text/tokenizer.json": "627c012925ed6bac201a7e17a2e61f879f7d0c8392bf75a7694b6390fe323bf7"
       },
       "repo_id": "RhizomeResearch/tips-vitb14-hr",
-      "revision": "a17f5f82bb681ca04be7b11418b56c1736e14ead",
+      "revision": "ada212b299605460f2858216c2a5d48e9b28abc1",
       "subfolder": "text"
     }
   }

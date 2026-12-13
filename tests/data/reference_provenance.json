@@ -248,6 +248,78 @@
         "pooler_output": {"dtype": "float32", "shape": [768]}
       }
     },
+    "embeddinggemma2_reference.npz": {
+      "generator": "uv run --group reference --extra multimodal python models/embeddinggemma2.py --references-only --references-out /path/to/output/embeddinggemma2_reference.npz",
+      "identifier": "embeddinggemma2_text",
+      "additional_identifiers": [
+        "embeddinggemma2_vision_tower",
+        "embeddinggemma2_audio_tower"
+      ],
+      "upstream": {
+        "repository": "google/embeddinggemma-2",
+        "revision": "f9972ac22e696a105c482202646979e33e4b5a1e",
+        "checkpoint": "197a32965d4b1105faf060417baa899e193fb73cd401f42ec9295234d5553d79",
+        "tokenizer_sha256": "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4"
+      },
+      "seed": null,
+      "input_shape": {
+        "text_query": [17],
+        "text_document": [27],
+        "image": [67],
+        "audio": [34],
+        "video": [212]
+      },
+      "environment": {
+        "python": "3.12.14",
+        "numpy": "2.4.4",
+        "torch": "2.11.0",
+        "transformers": "5.24.1",
+        "tokenizers": "0.23.3",
+        "pillow": "12.1.1"
+      },
+      "sha256": "33d1a10cc9af88a2c09fae2266b3e624c4f353c653c24da97f70d353d56d65f7",
+      "tolerance": 0.005,
+      "comparison": {
+        "metric": "mean_absolute_error",
+        "atol": 0.005
+      },
+      "arrays": {
+        "input_text_query_ids": {"dtype": "int32", "shape": [17]},
+        "input_text_query_mask": {"dtype": "bool", "shape": [17]},
+        "input_text_document_ids": {"dtype": "int32", "shape": [27]},
+        "input_text_document_mask": {"dtype": "bool", "shape": [27]},
+        "input_image_ids": {"dtype": "int32", "shape": [67]},
+        "input_image_mask": {"dtype": "bool", "shape": [67]},
+        "input_image_pixel_values": {"dtype": "uint8", "shape": [1, 630, 768]},
+        "input_image_image_position_ids": {"dtype": "int32", "shape": [1, 630, 2]},
+        "input_audio_ids": {"dtype": "int32", "shape": [34]},
+        "input_audio_mask": {"dtype": "bool", "shape": [34]},
+        "input_audio_audio_features": {"dtype": "float32", "shape": [1, 128, 128]},
+        "input_audio_audio_mask": {"dtype": "bool", "shape": [1, 128]},
+        "input_video_ids": {"dtype": "int32", "shape": [212]},
+        "input_video_mask": {"dtype": "bool", "shape": [212]},
+        "input_video_video_pixel_values": {"dtype": "uint8", "shape": [2, 630, 768]},
+        "input_video_video_position_ids": {"dtype": "int32", "shape": [2, 630, 2]},
+        "input_video_audio_features": {"dtype": "float32", "shape": [1, 256, 128]},
+        "input_video_audio_mask": {"dtype": "bool", "shape": [1, 256]},
+        "f32_text_query": {"dtype": "float32", "shape": [768]},
+        "f32_text_query_mrl128": {"dtype": "float32", "shape": [128]},
+        "f32_text_query_mrl256": {"dtype": "float32", "shape": [256]},
+        "f32_text_query_mrl512": {"dtype": "float32", "shape": [512]},
+        "f32_text_document": {"dtype": "float32", "shape": [768]},
+        "f32_image": {"dtype": "float32", "shape": [768]},
+        "f32_audio": {"dtype": "float32", "shape": [768]},
+        "f32_video": {"dtype": "float32", "shape": [768]},
+        "bf16_text_query": {"dtype": "float32", "shape": [768]},
+        "bf16_text_query_mrl128": {"dtype": "float32", "shape": [128]},
+        "bf16_text_query_mrl256": {"dtype": "float32", "shape": [256]},
+        "bf16_text_query_mrl512": {"dtype": "float32", "shape": [512]},
+        "bf16_text_document": {"dtype": "float32", "shape": [768]},
+        "bf16_image": {"dtype": "float32", "shape": [768]},
+        "bf16_audio": {"dtype": "float32", "shape": [768]},
+        "bf16_video": {"dtype": "float32", "shape": [768]}
+      }
+    },
     "pmt_dinov3_taps_reference.npz": {
       "generator": "uv run --group reference python models/qualify_pmt_dinov3.py --snapshot /path/to/pinned/snapshot --output /tmp/equimo-references/pmt_dinov3_taps_reference.npz",
       "upstream": {"repository":"facebook/dinov3-vits16-pretrain-lvd1689m","revision":"114c1379950215c8b35dfcd4e90a5c251dde0d32","checkpoint":"model.safetensors","checkpoint_sha256":"4610ad75edef83e75afdebf162d148dc628045ea6cbb83d67d4708c709c4f91d"},

@@ -121,12 +121,13 @@ devenv shell -- uv run pytest -q                                                
   (`--dry-run` renders every card offline); it never reads ambient Hugging Face credentials, skips repositories whose
   files already match the manifest, and rewrites the manifest atomically. Repositories, licenses and cards are data in
   `models/huggingface/repositories.toml`; conversion scripts share `models/_conversion.py` and write to
-  `artifact-staging/converted` by default. Tests that need manifest entries patch them with
-  `tests/support/hub.py:use_manifest`; only the coverage tests listed in `docs/testing.md` read the shipped manifest.
-  `MERISTAX_VERIFY=auto|fast|strict` sets how cached Hub files are re-hashed on load. Multi-GB uploads need `TMPDIR` and
-  `HF_XET_CACHE` on a writable disk path (`/tmp` is RAM-backed). The Hub allows 100 collection creations a day, and
-  creating one that exists still counts, so `--collections` stops instead of sleeping on a long rate limit; rerun it
-  without `--staging` once the limit resets.
+  `artifact-staging/converted` by default. The publisher removes unstaged files from a selected repository. Include both
+  `tokenizer.json` and the original `sentencepiece.model` beside `tips_vitb14_hr_text/config.json` to retain both
+  formats on the Hub. Tests that need manifest entries patch them with `tests/support/hub.py:use_manifest`; only the
+  coverage tests listed in `docs/testing.md` read the shipped manifest. `MERISTAX_VERIFY=auto|fast|strict` sets how
+  cached Hub files are re-hashed on load. Multi-GB uploads need `TMPDIR` and `HF_XET_CACHE` on a writable disk path
+  (`/tmp` is RAM-backed). The Hub allows 100 collection creations a day, and creating one that exists still counts, so
+  `--collections` stops instead of sleeping on a long rate limit; rerun it without `--staging` once the limit resets.
 - **`models/` imports:** scripts there put the repository root at `sys.path[0]` (never `models/`, where `models/ast.py`
   shadows the standard library) before any import that reaches `ast` (`dataclasses`, `inspect`, `unittest.mock`), and
   import shared code as `models._conversion`; pytest already puts the root on `sys.path`.

@@ -53,6 +53,14 @@ before replacing a fixture. Replacement is a deliberate human action; the valida
 When a fixture is accepted, update its generation command, revision, checkpoint checksum (when published), environment
 versions, schema, tolerance, and new fixture SHA-256 in `reference_provenance.json` in the same change.
 
+## EmbeddingGemma 2
+
+`models/embeddinggemma2.py --references-only --references-out <path>` generates deterministic text, image, audio and
+two-frame video inputs with upstream Transformers embeddings. The archive stores bfloat16 results widened to float32 so
+NumPy can load it without pickle. The published-model test loads all three components, checks the native bfloat16
+outputs against these references, and covers the three truncated query dimensions. Conversion also checks the float32
+outputs.
+
 ## SAM 3.1
 
 `models/sam31_reference.py` generates the SAM 3.1 fixtures on a CUDA GPU, because the reference hard-codes CUDA in

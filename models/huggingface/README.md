@@ -4,9 +4,7 @@
 
 ## Usage
 
-```python
 %usage
-```
 
 Meristax models take one unbatched example; use `jax.vmap` to run a batch. Loading builds the model without first
 allocating random weights and checks every downloaded file against its SHA-256 digest. Pass `dtype=` or `device=` to

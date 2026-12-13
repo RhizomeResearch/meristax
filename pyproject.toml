@@ -15,6 +15,7 @@ license-files = [
   "LICENSES/pretrained/convnextv2-CC-BY-NC-4.0.txt",
   "LICENSES/pretrained/dinov2-Apache-2.0.txt",
   "LICENSES/pretrained/dinov3-License.md",
+  "LICENSES/pretrained/embeddinggemma2-Apache-2.0.txt",
   "LICENSES/pretrained/eupe-FAIR-Noncommercial-Research-License.md",
   "LICENSES/pretrained/lingbot-vision-Apache-2.0.txt",
   "LICENSES/pretrained/sam-License.md",

@@ -16,6 +16,7 @@
 # family's.
 
 [collections]
+"Multimodal — EmbeddingGemma 2" = "EmbeddingGemma 2 for text, images, audio and video in Meristax (JAX/Equinox)."
 "Vision — DINOv2 & DINOv3" = "Self-supervised DINOv2 and DINOv3 vision backbones, converted for Meristax (JAX/Equinox)."
 "Vision — SigLIP 2 & TIPS" = "SigLIP 2 image encoders and TIPS image-text encoders, converted for Meristax (JAX/Equinox)."
 "Vision — SAM 3.1" = "SAM 3.1 promptable segmentation, converted for Meristax (JAX/Equinox)."
@@ -195,6 +196,54 @@ acknowledge them (section 1.b.ii) and uses to comply with trade control laws
 pipeline_tag = "image-feature-extraction"
 tags = ["dinov3", "self-supervised"]
 collection = "Vision — DINOv2 & DINOv3"
+
+[families.embeddinggemma2]
+name = "EmbeddingGemma 2"
+description = """\
+EmbeddingGemma 2 maps text, images, audio, and video into a shared 768-dimensional embedding space. The text \
+backbone combines the requested modalities. Pass `modalities=("text",)` to load only the text model, or include \
+`"vision"` for images and video frames and `"audio"` for speech and soundtracks. The tokenizer lives in \
+`text/tokenizer.json`. Install `meristax[multimodal]` for preprocessing."""
+source = "https://huggingface.co/google/embeddinggemma-2"
+paper = "https://arxiv.org/abs/2610.37364"
+citation = '''
+@misc{embeddinggemma2_2026,
+    title={EmbeddingGemma 2: Unified and Efficient Multimodal Representations},
+    author={Schechter Vera, Henrique and Dua, Sahil and Team, EmbeddingGemma},
+    year={2026},
+    eprint={2610.37364},
+    archivePrefix={arXiv}
+}'''
+license = "apache-2.0"
+license_title = "Apache 2.0"
+license_file = "embeddinggemma2-Apache-2.0.txt"
+license_url = "https://ai.google.dev/gemma/docs/gemma_4_license"
+notice = '''
+EmbeddingGemma 2
+Google DeepMind, 2026
+Source: https://huggingface.co/google/embeddinggemma-2
+
+Meristax split the original checkpoint into text, vision and audio
+components, converted the parameters to Equinox layout and retained
+the upstream tokenizer.json unchanged.'''
+pipeline_tag = "feature-extraction"
+tags = ["embeddinggemma2", "embeddings", "multimodal", "image-text", "audio", "video"]
+collection = "Multimodal — EmbeddingGemma 2"
+usage = '''
+from meristax.multimodal import prepare_input
+
+query = prepare_input(text="Which planet has the largest moon?", task="Retrieval")
+embedding = model(query, inference=True)  # (768,)'''
+
+[tokenizers.embeddinggemma2]
+repository = "embeddinggemma-2"
+file = "text/tokenizer.json"
+
+[repositories.embeddinggemma-2]
+family = "embeddinggemma2"
+components = { text = "embeddinggemma2_text", vision = "embeddinggemma2_vision_tower", audio = "embeddinggemma2_audio_tower" }
+base_model = "google/embeddinggemma-2"
+composite_factory = "meristax.multimodal.models:embeddinggemma2"
 
 [families.eupe]
 name = "EUPE"
@@ -429,7 +478,7 @@ TIPS
 Copyright 2025 DeepMind Technologies Limited
 Source: https://github.com/google-deepmind/tips
 
-The TIPS checkpoints and tokenizer, including text/sentencepiece.model, are
+The TIPS checkpoints and tokenizer, including the JSON conversion, are
 published under the Apache License 2.0, as the google/tipsv1-* repositories
 declare. The upstream source states that it is not an official Google product.'''
 pipeline_tag = "zero-shot-image-classification"
@@ -451,7 +500,7 @@ embeddings = jax.vmap(lambda i, m: text(i, m, inference=True))(ids, padding)'''
 
 [tokenizers.sentencepiece_tips]
 repository = "tips-vitb14-hr"
-file = "text/sentencepiece.model"
+file = "text/tokenizer.json"
 
 [datasets.meristax-test-fixtures]
 family = "sam31"

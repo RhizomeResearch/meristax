@@ -3,6 +3,7 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
@@ -14,6 +15,8 @@ import meristax.finetune as mxft
 import meristax.tabular.models as tabular_models
 import meristax.vision.models as vision_models
 from meristax.language import sam31_text
+from meristax.multimodal import EmbeddingGemma2Input
+from meristax.multimodal.models import embeddinggemma2
 from meristax.timeseries.models import t0_alpha
 from meristax.vision.layers.posemb import sine_position_encoding
 from meristax.vision.models.sam3 import (
@@ -109,6 +112,39 @@ def _dinov3_convnext(reference):
         "pooler_output": np.asarray(pooler_output),
         "patch_tokens": np.asarray(patch_tokens),
     }
+
+
+def _embeddinggemma2(reference):
+    model = embeddinggemma2(pretrained=True)
+
+    @eqx.filter_jit
+    def encode(m, inputs, dim):
+        return m(inputs, truncate_dim=dim, inference=True)
+
+    outputs = {}
+    for name in ("text_query", "text_document", "image", "audio", "video"):
+        prefix = f"input_{name}_"
+        inputs = EmbeddingGemma2Input(
+            reference[prefix + "ids"],
+            reference[prefix + "mask"],
+            **{
+                field: reference[prefix + field]
+                for field in EmbeddingGemma2Input._fields[2:]
+                if prefix + field in reference
+            },
+        )
+        for dim in (None, 128, 256, 512) if name == "text_query" else (None,):
+            key = f"bf16_{name}" + (f"_mrl{dim}" if dim else "")
+            embedding = encode(model, inputs, dim)
+            assert embedding.dtype == jnp.bfloat16
+            actual = np.asarray(embedding, dtype=np.float32)
+            expected = reference[key]
+            cosine = np.dot(actual, expected) / (
+                np.linalg.norm(actual) * np.linalg.norm(expected)
+            )
+            assert cosine >= 0.999, (key, cosine)
+            outputs[key] = actual
+    return outputs
 
 
 def _eupe(reference):
@@ -346,6 +382,13 @@ REFERENCE_CASES = (
         "dinov3_convnext_tiny_pretrain_lvd1689m",
         "dinov3_convnext_tiny_reference.npz",
         _dinov3_convnext,
+    ),
+    ReferenceCase(
+        "embeddinggemma2",
+        "huggingface-multimodal",
+        "embeddinggemma2_text",
+        "embeddinggemma2_reference.npz",
+        _embeddinggemma2,
     ),
     ReferenceCase(
         "eupe",

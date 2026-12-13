@@ -208,17 +208,10 @@ from exactly one source:
 
 Tokenizer files are limited to 64 MiB, and the bytes loaded are the bytes checked.
 
-The current `sentencepiece_tips` manifest entry still pins the binary
-[`text/sentencepiece.model`](https://huggingface.co/RhizomeResearch/tips-vitb14-hr/resolve/a17f5f82bb681ca04be7b11418b56c1736e14ead/text/sentencepiece.model).
-Until the JSON is published, download that file and convert it once from a checkout using Python 3.12. The conversion
-checks the source digest and compares token IDs and padding masks against TensorFlow Text. Only the conversion needs
-TensorFlow.
-
-```bash
-devenv shell -- uv run --no-sync --with tensorflow==2.20.0 --with tensorflow-text==2.20.1 \
-  --with sentencepiece==0.2.1 --with transformers==5.24.1 models/tips_text.py --convert-tokenizer \
-  --tokenizer sentencepiece.model --output ~/.cache/meristax/tokenizers/tips-627c012925ed6bac/tokenizer.json
-```
+All TIPS text towers share the
+[published tokenizer JSON](https://huggingface.co/RhizomeResearch/tips-vitb14-hr/tree/main/text). Use
+`identifier="sentencepiece_tips"` to fetch the verified file. The repository retains the original binary model for
+earlier releases.
 
 `encode(input_text, max_length=64, lowercase=True)` tokenizes a list of strings without adding BOS/EOS tokens, pads or
 truncates to `max_length` with id `0`, and returns `int32` ids and an `int32` mask where `1` marks padding, matching
@@ -227,7 +220,7 @@ truncates to `max_length` with id `0`, and returns `int32` ids and an `int32` ma
 ```python docs-test:network docs-test:requires=tokenizers
 from meristax.language import SentencePieceTokenizer
 
-tokenizer = SentencePieceTokenizer(path="~/.cache/meristax/tokenizers/tips-627c012925ed6bac/tokenizer.json")
+tokenizer = SentencePieceTokenizer(identifier="sentencepiece_tips")
 ids, padding = tokenizer.encode(["A baby discovering happiness", "A computer"])
 print(ids.shape, padding.shape)  # (2, 64) (2, 64)
 ```
@@ -296,7 +289,7 @@ captions = ["A baby discovering happiness", "A computer"]
 image_encoder = mxvm.tips_vits14_hr(pretrained=True)
 text_encoder = tips_vits14_hr_text(pretrained=True)
 
-tokenizer = SentencePieceTokenizer(path="~/.cache/meristax/tokenizers/tips-627c012925ed6bac/tokenizer.json")
+tokenizer = SentencePieceTokenizer(identifier="sentencepiece_tips")
 ids, padding = tokenizer.encode(captions, max_length=64)
 text_embedding = normalize(
     jax.vmap(lambda i, m: text_encoder(i, m, inference=True))(ids, padding)

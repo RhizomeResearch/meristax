@@ -3,7 +3,7 @@
 ``models/huggingface/repositories.toml`` lists every repository of the
 organization. A model repository is assembled from staged checkpoint
 directories, ``<staging>/<variant>/`` as ``meristax.serialization.save_model``
-writes them (with companion files such as ``sentencepiece.model``), plus a
+writes them (with companion files such as ``tokenizer.json``), plus a
 model card rendered from ``models/huggingface/README.md``, the family's license
 snapshot as ``LICENSE`` and a ``NOTICE`` rendered from
 ``models/huggingface/NOTICE``. A dataset repository is staged as
@@ -968,51 +968,46 @@ def _usage(
     *,
     composite_factory: str | None = None,
 ) -> str:
-    """A snippet loading every component, through its factory when it has one
-    and from ``config.json`` otherwise, followed by the family's *extra* lines."""
+    """Keep factory and direct loading separate so copying a snippet loads weights once."""
 
-    imports = ["import meristax"]
+    imports = []
     loads = []
-    alternatives = []
+    direct = []
     if composite_factory is not None:
         module, fn = composite_factory.split(":", 1)
         imports.append(f"from {module} import {fn}")
         loads.append(f"model = {fn}(pretrained=True)")
-        for component in components:
-            name = component.subfolder or "model"
-            subfolder = (
-                f', subfolder="{component.subfolder}"' if component.subfolder else ""
-            )
-            alternatives.append(
-                f'{name} = meristax.from_pretrained("{repo_id}"{subfolder})'
-            )
-    else:
-        for component in components:
-            name = component.subfolder or "model"
-            subfolder = (
-                f', subfolder="{component.subfolder}"' if component.subfolder else ""
-            )
-            load = f'{name} = meristax.from_pretrained("{repo_id}"{subfolder})'
+    for component in components:
+        name = component.subfolder or "model"
+        subfolder = (
+            f', subfolder="{component.subfolder}"' if component.subfolder else ""
+        )
+        load = f'{name} = meristax.from_pretrained("{repo_id}"{subfolder})'
+        direct.append(load)
+        if composite_factory is None:
             module = _factory_module(component)
             if module is None:
+                if "import meristax" not in imports:
+                    imports.append("import meristax")
                 loads.append(load)
             else:
                 imports.append(f"from {module} import {component.variant}")
                 loads.append(f"{name} = {component.variant}(pretrained=True)")
-                alternatives.append(load)
-    lines = [*imports, ""]
-    if alternatives:
-        lines += [
-            "# Build the architecture and load the weights this Meristax release pins.",
-            *loads,
-            "",
-            "# Or read the architecture from config.json.",
-            *alternatives,
-        ]
-    else:
-        lines += loads
+    lines = ["```python", *imports, "", *loads]
     if extra:
         lines += ["", extra.strip()]
+    lines.append("```")
+    if loads != direct:
+        lines += [
+            "",
+            "To load individual checkpoints from their saved configuration, use this alternative.",
+            "",
+            "```python",
+            "import meristax",
+            "",
+            *direct,
+            "```",
+        ]
     return "\n".join(lines)
 
 
@@ -1111,7 +1106,9 @@ def _provenance_facts(provenance: Mapping[str, Any]) -> list[str]:
     if upstream := provenance.get("upstream_repo"):
         revision = provenance.get("upstream_revision")
         checkpoint = provenance.get("checkpoint")
-        digest = provenance.get("checkpoint_sha256")
+        digest = provenance.get("checkpoint_sha256") or provenance.get(
+            "upstream_weights_sha256"
+        )
         facts.append(
             f"Upstream source: `{upstream}`"
             + (f" at revision `{revision}`" if revision else "")
@@ -1128,8 +1125,9 @@ def _provenance_facts(provenance: Mapping[str, Any]) -> list[str]:
             f"[`{repo}`](https://huggingface.co/{repo}/tree/{revision}), "
             f"SHA-256 `{archive}`."
         )
-    if "validation" in provenance:
-        errors = _largest_errors(provenance["validation"])
+    validation = provenance.get("validation", provenance.get("parity"))
+    if validation is not None:
+        errors = _largest_errors(validation)
         facts.append(
             "Outputs compared with the upstream implementation"
             + (

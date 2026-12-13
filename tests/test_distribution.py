@@ -21,6 +21,7 @@ EXPECTED_LICENSE_FILES = [
     "LICENSES/pretrained/convnextv2-CC-BY-NC-4.0.txt",
     "LICENSES/pretrained/dinov2-Apache-2.0.txt",
     "LICENSES/pretrained/dinov3-License.md",
+    "LICENSES/pretrained/embeddinggemma2-Apache-2.0.txt",
     "LICENSES/pretrained/eupe-FAIR-Noncommercial-Research-License.md",
     "LICENSES/pretrained/lingbot-vision-Apache-2.0.txt",
     "LICENSES/pretrained/sam-License.md",
@@ -61,6 +62,10 @@ def test_wheel_metadata_matches_project(built_distributions):
             path for path in archive.namelist() if path.endswith(".dist-info/METADATA")
         )
         metadata = BytesParser(policy=default).parsebytes(archive.read(metadata_path))
+        assert (
+            archive.read("meristax/_hub_manifest.json")
+            == (ROOT / "src" / "meristax" / "_hub_manifest.json").read_bytes()
+        )
 
     assert metadata["Name"] == project["name"]
     assert metadata["Version"] == project["version"]

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import meristax.audio.models as audio_models
+import meristax.multimodal.models as multimodal_models
 import meristax.tabular.models as tabular_models
 import meristax.vision.models as vision_models
 from meristax.language import sam31_text, tips_vits14_hr_text
@@ -76,6 +77,13 @@ PRETRAINED_PATH_CASES = (
         "dinov3_convnext_tiny_pretrain_lvd1689m",
         vision_models.dinov3_convnext_tiny_pretrain_lvd1689m,
         "dinov3_convnext_tiny_reference.npz",
+    ),
+    PretrainedPathCase(
+        "embeddinggemma2",
+        "huggingface-multimodal",
+        "embeddinggemma2_text",
+        multimodal_models.embeddinggemma2,
+        "embeddinggemma2_reference.npz",
     ),
     PretrainedPathCase(
         "eupe",
@@ -163,6 +171,7 @@ PRETRAINED_FAMILY_PREFIXES = {
     "convnextv2": "convnextv2_",
     "dinov2": "dinov2_",
     "dinov3": "dinov3_",
+    "embeddinggemma2": "embeddinggemma2_",
     "eupe": "eupe_",
     "lingbot": "lingbot_",
     "sam31": "sam31_",

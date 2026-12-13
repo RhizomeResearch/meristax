@@ -152,13 +152,8 @@ assert post_mrl.shape == (2, 4)
 
 ## Selective Modality Loading and Prompts
 
-The current manifest does not yet include EmbeddingGemma 2. The examples using `pretrained=True` or the default
-`EmbeddingGemma2Tokenizer()` require publication of the converted components and tokenizer. For local preprocessing,
-pass `EmbeddingGemma2Tokenizer(path=...)` with the upstream `google/embeddinggemma-2` tokenizer JSON. The
-[conversion script](../models/embeddinggemma2.py) pins the source revision and SHA-256 digests.
-
-Once published, `mxmm.embeddinggemma2(pretrained=True, modalities=...)` downloads the requested component subfolders
-from `RhizomeResearch/embeddinggemma-2` (native `bfloat16`, each subfolder `< 1 GiB`):
+`mxmm.embeddinggemma2(pretrained=True, modalities=...)` downloads the requested component subfolders from
+`RhizomeResearch/embeddinggemma-2` (native `bfloat16`, each subfolder `< 1 GiB`):
 
 - `modalities=("text",)`: loads the text model (~517 MiB). The tokenizer loads `text/tokenizer.json` (30.7 MiB)
   separately.

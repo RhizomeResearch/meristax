@@ -93,6 +93,8 @@ UPSTREAM_ERRORS = (
 
 
 def _modality(variant: str) -> str:
+    if variant.startswith("embeddinggemma2_"):
+        return "multimodal"
     if variant.endswith("_text"):
         return "language"
     family = variant.split("_")[0]
@@ -146,14 +148,18 @@ def _stage_tiny(staging: Path, variant: str, provenance: dict, **options) -> Non
 @pytest.fixture(scope="module")
 def staging(tmp_path_factory):
     """Stage a tiny checkpoint for every published variant, recording the
-    provenance published checkpoints carry, plus the TIPS tokenizer and the test-fixture dataset."""
+    provenance published checkpoints carry, plus both tokenizers and the test-fixture dataset."""
 
     directory = tmp_path_factory.mktemp("staged")
     for repository in CATALOG.repositories.values():
         provenance = STAGED_PROVENANCE | {"upstream_repo": repository.base_model}
         for variant in repository.components.values():
             _stage_tiny(directory, variant, provenance)
-    (directory / "tips_vitb14_hr_text" / "sentencepiece.model").write_bytes(b"spm")
+    for tokenizer in CATALOG.tokenizers.values():
+        subfolder, filename = tokenizer.file.split("/")
+        variant = CATALOG.repositories[tokenizer.repository].components[subfolder]
+        (directory / variant / filename).write_bytes(b"{}")
+    (directory / "tips_vitb14_hr_text" / "sentencepiece.model").write_bytes(b"legacy")
     fixture = directory / "meristax-test-fixtures" / "sam31" / "reference.safetensors"
     fixture.parent.mkdir(parents=True)
     fixture.write_bytes(b"fixture")
@@ -306,13 +312,14 @@ def test_manifest_pins_every_variant_in_its_published_repository():
     } == expected_tokenizers
 
 
-def test_repositories_publish_each_of_the_136_variants_once():
+def test_repositories_publish_each_of_the_139_variants_once():
     repositories = CATALOG.repositories.values()
     variants = [v for r in repositories for v in r.components.values()]
 
-    assert len(CATALOG.repositories) == 129
-    assert len(variants) == len(set(variants)) == 136
+    assert len(CATALOG.repositories) == 130
+    assert len(variants) == len(set(variants)) == 139
     assert {r.name for r in repositories if None not in r.components} == {
+        "embeddinggemma-2",
         "sam3.1",
         *(f"tips-{size}-hr" for size in ("vits14", "vitb14", "vitl14", "vitso400m14")),
         "tips-vitg14-hr",
@@ -444,7 +451,7 @@ def _staged_with_another_variant(staging: Path, target: Path) -> None:
 
 def _staged_without_tokenizer(staging: Path, target: Path) -> None:
     _stage(staging, target, "tips_vitb14_hr", "tips_vitb14_hr_text")
-    (target / "tips_vitb14_hr_text" / "sentencepiece.model").unlink()
+    (target / "tips_vitb14_hr_text" / "tokenizer.json").unlink()
 
 
 def _staged_with_a_subdirectory(staging: Path, target: Path) -> None:
@@ -457,7 +464,7 @@ def _staged_with_a_subdirectory(staging: Path, target: Path) -> None:
     [
         ("tips-vitb14-hr", _staged_without_text, "stage every component"),
         ("dinov2-vits14-reg", _staged_with_another_variant, "holds variant"),
-        ("tips-vitb14-hr", _staged_without_tokenizer, "needs text/sentencepiece.model"),
+        ("tips-vitb14-hr", _staged_without_tokenizer, "needs text/tokenizer.json"),
         ("dinov2-vits14-reg", _staged_with_a_subdirectory, "must hold only files"),
     ],
 )
@@ -514,16 +521,23 @@ def test_model_card_states_license_source_usage_and_validation(staging, name):
     for fact in (upstream, CONVERTED, UPSTREAM_ERRORS):
         assert card.text.count(fact) == len(repository.components)
     assert "Inputs" not in card.text
-    snippet = card.text.split("```python\n", 1)[1].split("\n```", 1)[0]
+    snippet, direct = re.findall(r"```python\n(.*?)\n```", card.text, re.DOTALL)
     _snippet_imports_resolve(snippet)
+    _snippet_imports_resolve(direct)
+    assert "meristax.from_pretrained(" not in snippet
+    if repository.composite_factory:
+        module, factory = repository.composite_factory.split(":")
+        assert f"from {module} import {factory}" in snippet
+        assert f"model = {factory}(pretrained=True)" in snippet
     for subfolder, variant in repository.components.items():
         assert f"`{variant}`" in card.text
         argument = f', subfolder="{subfolder}"' if subfolder else ""
         target = subfolder or "model"
         assert (
-            f'{target} = meristax.from_pretrained("{ORG}/{name}"{argument})' in snippet
+            f'{target} = meristax.from_pretrained("{ORG}/{name}"{argument})' in direct
         )
-        assert f"{target} = {variant}(pretrained=True)" in snippet
+        if not repository.composite_factory:
+            assert f"{target} = {variant}(pretrained=True)" in snippet
     if family.usage:
         assert snippet.endswith(family.usage.strip())
     if family.license_note:
@@ -559,6 +573,17 @@ def test_model_card_states_license_source_usage_and_validation(staging, name):
                     "Upstream source: `facebook/sam3.1`, checkpoint with SHA-256 "
                     f"`{'cd' * 32}`."
                 )
+            ],
+        ),
+        (
+            {
+                "upstream_repo": "google/embeddinggemma-2",
+                "upstream_weights_sha256": "ef" * 32,
+                "parity": {"bfloat16": {"image": {"mean_absolute_error": 0.0005}}},
+            },
+            [
+                f"Upstream source: `google/embeddinggemma-2`, checkpoint with SHA-256 `{'ef' * 32}`.",
+                "Outputs compared with the upstream implementation: largest mean absolute error 0.0005.",
             ],
         ),
         (
@@ -720,12 +745,12 @@ def test_publish_pins_the_commit_and_replaces_stale_files_then_skips_reruns(
             entry["total_weight_bytes"]
             == (staging / variant / "model.safetensors").stat().st_size
         )
-    tokenizer = staging / "tips_vitb14_hr_text" / "sentencepiece.model"
+    tokenizer = staging / "tips_vitb14_hr_text" / "tokenizer.json"
     assert published["tokenizers"]["sentencepiece_tips"] == {
         "repo_id": repo_id,
         "subfolder": "text",
         "revision": revision,
-        "files": {"text/sentencepiece.model": _sha256(tokenizer)},
+        "files": {"text/tokenizer.json": _sha256(tokenizer)},
     }
     assert _remote_files(hub, repo_id) == {
         ".gitattributes",
@@ -737,6 +762,7 @@ def test_publish_pins_the_commit_and_replaces_stale_files_then_skips_reruns(
         "text/config.json",
         "text/model.safetensors",
         "text/sentencepiece.model",
+        "text/tokenizer.json",
     }
     assert hub.tokens == ["hf_publisher"]
 
@@ -945,61 +971,39 @@ def test_rate_limits_give_up_after_the_last_attempt(monkeypatch):
     ]
 
 
-def test_composite_factory_and_three_component_model_card_rendering(tmp_path):
-    family = next(iter(CATALOG.repositories.values())).family
-    repo = hub_publish.Repository(
-        name="embeddinggemma-2",
-        family=family,
-        components={
-            "text": "embeddinggemma2_text",
-            "vision": "embeddinggemma2_vision_tower",
-            "audio": "embeddinggemma2_audio_tower",
+def test_embeddinggemma2_publishes_all_towers_and_tokenizer_together(
+    staging, manifest, hub
+):
+    hub_publish.main(_publish_argv(staging, "embeddinggemma2_text"))
+    repo_id = f"{ORG}/embeddinggemma-2"
+    assert _commits(hub) == [repo_id]
+    published = json.loads(manifest.read_text())
+    for subfolder, variant in (
+        ("text", "embeddinggemma2_text"),
+        ("vision", "embeddinggemma2_vision_tower"),
+        ("audio", "embeddinggemma2_audio_tower"),
+    ):
+        entry = published["models"][variant]
+        assert entry["repo_id"] == repo_id and entry["revision"] == REVISION
+        assert entry["subfolder"] == subfolder
+        assert set(entry["files"]) == {
+            f"{subfolder}/config.json",
+            f"{subfolder}/model.safetensors",
+        }
+    assert published["tokenizers"]["embeddinggemma2"] == {
+        "repo_id": repo_id,
+        "revision": REVISION,
+        "subfolder": "text",
+        "files": {
+            "text/tokenizer.json": _sha256(
+                staging / "embeddinggemma2_text" / "tokenizer.json"
+            )
         },
-        base_model="google/embeddinggemma-2",
-        pipeline_tag="feature-extraction",
-        composite_factory="meristax.multimodal.models:embeddinggemma2",
+    }
+    upload = hub_publish.plan_repository(
+        CATALOG.repositories["embeddinggemma-2"], CATALOG, staging, ORG
     )
-
-    def _stub_component(subfolder: str, variant: str) -> hub_publish.Component:
-        info = SimpleNamespace(
-            architecture=variant,
-            modality="multimodal",
-            total_weight_bytes=1024,
-            tensor_count=10,
-            dtypes=("bfloat16",),
-            input_spec={},
-            provenance={},
-        )
-        return hub_publish.Component(
-            subfolder=subfolder,
-            variant=variant,
-            checkpoint=info,
-            files=(),
-        )
-
-    components = [
-        _stub_component("text", "embeddinggemma2_text"),
-        _stub_component("vision", "embeddinggemma2_vision_tower"),
-        _stub_component("audio", "embeddinggemma2_audio_tower"),
-    ]
-    card = hub_publish.render_model_card(repo, components, f"{ORG}/embeddinggemma-2")
     assert (
         "`embeddinggemma2_text` in `text/`, `embeddinggemma2_vision_tower` in `vision/`, "
         "and `embeddinggemma2_audio_tower` in `audio/`"
-    ) in card
-    snippet = card.split("```python\n", 1)[1].split("\n```", 1)[0]
-    _snippet_imports_resolve(snippet)
-    assert "from meristax.multimodal.models import embeddinggemma2" in snippet
-    assert "model = embeddinggemma2(pretrained=True)" in snippet
-    assert (
-        'text = meristax.from_pretrained("RhizomeResearch/embeddinggemma-2", subfolder="text")'
-        in snippet
-    )
-    assert (
-        'vision = meristax.from_pretrained("RhizomeResearch/embeddinggemma-2", subfolder="vision")'
-        in snippet
-    )
-    assert (
-        'audio = meristax.from_pretrained("RhizomeResearch/embeddinggemma-2", subfolder="audio")'
-        in snippet
-    )
+    ) in upload.card

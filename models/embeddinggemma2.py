@@ -591,7 +591,7 @@ def _write_reference_npz(
         payload[f"bf16_{key}"] = np.asarray(value, dtype=np.float32)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(output_path, **payload)
+    np.savez_compressed(output_path, **payload)
     print(f"Wrote parity reference fixture to {output_path}", flush=True)
 
 

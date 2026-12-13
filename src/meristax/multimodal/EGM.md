@@ -70,8 +70,8 @@ initializing JAX, Equinox, or `meristax.multimodal.models`. Pure-JAX multimodal 
 - `preprocess_image` lazily imports `PIL.Image`, raising an `ImportError` pointing to the `multimodal` extra when
   missing [preprocessing.py:\_require_pillow].
 - `prepare_input` caches a default `EmbeddingGemma2Tokenizer()` via `functools.lru_cache(maxsize=1)` when
-  `tokenizer is None`. This requires a published `embeddinggemma2` tokenizer entry. Pass an explicit tokenizer for local
-  JSON files [preprocessing.py:\_default_tokenizer].
+  `tokenizer is None`. The `embeddinggemma2` tokenizer entry pins `text/tokenizer.json` in
+  `RhizomeResearch/embeddinggemma-2` independently of checkpoint downloads [preprocessing.py:\_default_tokenizer].
 - `load_audio_wav` reads local PCM16 WAV files from disk [preprocessing.py:load_audio_wav].
 
 ## Verification

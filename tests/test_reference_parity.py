@@ -100,6 +100,7 @@ def test_reference_matrix_tracks_every_available_pretrained_path_fixture():
         "convnextv2",
         "dinov2",
         "dinov3",
+        "embeddinggemma2",
         "eupe",
         "sam31",
         "siglip2",

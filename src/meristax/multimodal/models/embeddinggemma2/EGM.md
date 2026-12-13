@@ -76,10 +76,14 @@ with `O(M)` masked soft-token compaction and prefix-sum splicing, and a single s
 
 - Importing `model.py`, `vision.py`, or `audio.py` registers `"embeddinggemma2"`, `"embeddinggemma2_vision_tower"`, and
   `"embeddinggemma2_audio_tower"` in `meristax.registry._MODEL_REGISTRY`.
-- `embeddinggemma2(pretrained=True, ...)` requires published manifest entries for every requested component before
-  fetching checkpoints through `meristax.serialization._load_built_components`.
+- `embeddinggemma2(pretrained=True, ...)` fetches only the requested components from `RhizomeResearch/embeddinggemma-2`
+  through `meristax.serialization._load_built_components`. The `text/`, `vision/` and `audio/` checkpoints and
+  `text/tokenizer.json` share one pinned commit.
 
 ## Verification
 
 - Run:
   `devenv shell -- uv run pytest tests/multimodal/test_embeddinggemma2.py tests/interop/test_onnx_export.py -k embeddinggemma2 -q`
+- After prefetching all three variants with `models/prefetch_reference_checkpoints.py`, run
+  `MERISTAX_REQUIRE_REFERENCE_CACHE=1 devenv shell -- uv run pytest -n 0 -m reference_parity tests/test_reference_parity.py -k embeddinggemma2 -q`
+  to compare native bfloat16 embeddings with the pinned Transformers fixture.

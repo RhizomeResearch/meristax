@@ -1,9 +1,9 @@
 # Pretrained Models
 
-Meristax publishes converted weights for vision, language, audio, tabular, and time-series models. This page lists every
-published checkpoint identifier with the factory that loads it and its license, then explains how loading works: the
-Hugging Face repositories, commit and digest pinning, the cache, tokenizer files, and the experimental model catalog.
-Use it to find the right factory for a checkpoint, or to load weights that have no factory.
+Meristax publishes converted weights for vision, language, audio, multimodal, tabular, and time-series models. This page
+lists every published checkpoint identifier with the factory that loads it and its license, then explains how loading
+works: the Hugging Face repositories, commit and digest pinning, the cache, tokenizer files, and the experimental model
+catalog. Use it to find the right factory for a checkpoint, or to load weights that have no factory.
 
 ## Licenses
 
@@ -16,7 +16,8 @@ or pull request.
 
 ## Load a Checkpoint
 
-Every identifier below has a factory function of the same name. Pass `pretrained=True`:
+Most identifiers have a factory of the same name. EmbeddingGemma 2 uses one factory for three component checkpoints.
+Pass `pretrained=True` to load the pinned weights.
 
 ```python docs-test:network
 import meristax.vision.models as mxvm
@@ -32,9 +33,9 @@ With `pretrained=True` a factory traces its model with `eqx.filter_eval_shape`, 
 loads the checkpoint files this release pins. Keyword overrides are applied first, so overrides that keep parameter
 shapes (for example `dynamic_img_size=True` on a ViT) work as is, while overrides that change shapes fail when the
 checkpoint is matched against the model, unless the changed leaves are a head and you pass
-`ignore_mismatched_head=True`. The SAM 3.1, `sam31_text`, and T0 factories reject every override when `pretrained=True`.
-`pretrained=True` on a variant without published weights raises `ValueError` before the model is built or anything is
-downloaded:
+`ignore_mismatched_head=True`. The SAM 3.1, `sam31_text`, T0, and EmbeddingGemma 2 factories reject every override when
+`pretrained=True`. `pretrained=True` on a variant without published weights raises `ValueError` before the model is
+built or anything is downloaded:
 
 ```text
 ValueError: Pretrained weights for 'convnext_tiny' are not published in this release of Meristax 3.0.0. ...
@@ -42,7 +43,7 @@ ValueError: Pretrained weights for 'convnext_tiny' are not published in this rel
 
 Every pretrained factory also takes the loading options of `load_weights` ([checkpoints](checkpoints.md)): `dtype=`
 (floating leaves are cast while they stream in), `device=` (a device or a sharding), `verify=`, `revision=`, `limits=`
-and `ignore_mismatched_head=`. They are valid only with `pretrained=True`.
+and, except for EmbeddingGemma 2, `ignore_mismatched_head=`. They are valid only with `pretrained=True`.
 
 ```python docs-test:network
 import jax
@@ -63,12 +64,24 @@ factory to keep training defaults for layers that read their own `inference` fie
 call argument.
 
 The modality guides show each family in use: [vision](vision.md), [SAM 3.1](sam3.md), [language](language.md),
-[audio](audio.md), [tabular](tabular.md), [time series](timeseries.md).
+[audio](audio.md), [multimodal](multimodal.md), [tabular](tabular.md), [time series](timeseries.md).
 
 ## Checkpoint Identifiers
 
-Each table lists the identifiers of one family. The factory has the same name as the identifier and lives in the
-namespace given above the table.
+### EmbeddingGemma 2
+
+The [EmbeddingGemma 2](https://huggingface.co/RhizomeResearch/embeddinggemma-2) components share one
+[Apache 2.0](../LICENSES/pretrained/embeddinggemma2-Apache-2.0.txt) repository. Select the towers with
+`meristax.multimodal.models.embeddinggemma2(pretrained=True, modalities=...)`. The text backbone is required. Video uses
+the vision tower and optionally the audio tower. See [multimodal inputs and prompts](multimodal.md).
+
+| Identifier                     | Subfolder | Modality   |
+| ------------------------------ | --------- | ---------- |
+| `embeddinggemma2_text`         | `text/`   | `"text"`   |
+| `embeddinggemma2_vision_tower` | `vision/` | `"vision"` |
+| `embeddinggemma2_audio_tower`  | `audio/`  | `"audio"`  |
+
+For the families below, each identifier names a factory in the namespace given above its table.
 
 ### DINOv2
 
@@ -303,8 +316,9 @@ Checkpoints are published under the Hugging Face organization
 case (`dinov2_vits14_reg` is
 [`RhizomeResearch/dinov2-vits14-reg`](https://huggingface.co/RhizomeResearch/dinov2-vits14-reg)). SAM 3.1
 (`RhizomeResearch/sam3.1`) and each TIPS model (`RhizomeResearch/tips-vits14-hr`, ...) keep their components in
-subfolders: `multiplex/` and `text/` for SAM 3.1, `vision/` and `text/` for TIPS. Each repository carries the upstream
-`LICENSE`, a `NOTICE`, and a model card linking the upstream model.
+subfolders: `multiplex/` and `text/` for SAM 3.1, `vision/` and `text/` for TIPS. EmbeddingGemma 2 uses the three
+subfolders listed above. Each repository carries the upstream `LICENSE`, a `NOTICE`, and a model card linking the
+upstream model.
 
 The installed package pins every published checkpoint in `meristax/_hub_manifest.json`: its repository, subfolder, a
 40-character commit, and the SHA-256 of each file. An identifier, or its repository without `revision=`, therefore
@@ -319,9 +333,9 @@ cached under `~/.cache/meristax/` and `~/.cache/equimo/` are no longer read and 
 
 ## Tokenizer Files
 
-Install `meristax[tokenizers]` for both text tokenizers. `ClipBpeTokenizer` uses the packaged vocabulary offline.
-`SentencePieceTokenizer` requires a Rust `tokenizers` JSON file. The pinned TIPS file is still a binary SentencePiece
-model. Follow the [TIPS conversion instructions](language.md#sentencepiecetokenizer-tips) to load it locally.
+Install `meristax[tokenizers]` for text tokenization. `ClipBpeTokenizer` uses the packaged vocabulary offline.
+`SentencePieceTokenizer(identifier="sentencepiece_tips")` and `EmbeddingGemma2Tokenizer()` fetch their respective
+`text/tokenizer.json` files at the revisions and SHA-256 digests pinned in the manifest.
 
 ## Experimental Model Catalog
 
