@@ -29,6 +29,21 @@ import meristax.quantize as mxq
 from meristax.core.layers import Attention, with_attention_implementation
 from meristax.finetune.peft.lora import LoRAConfig, apply_lora
 
+_QDQ_PRIMITIVES = ("lignax.dequantize_linear", "lignax.quantize_dequantize_linear")
+
+
+def _jax2onnx_lowers_qdq() -> bool:
+    from jax2onnx.plugins import plugin_system
+
+    plugin_system.import_all_plugins()
+    return all(name in plugin_system.PLUGIN_REGISTRY for name in _QDQ_PRIMITIVES)
+
+
+requires_qdq_plugins = pytest.mark.skipif(
+    not _jax2onnx_lowers_qdq(),
+    reason="the installed jax2onnx has no lignax Q/DQ plugins",
+)
+
 
 class _TinyLinearBlock(eqx.Module):
     fc1: eqx.nn.Linear
@@ -41,6 +56,27 @@ class _TinyLinearBlock(eqx.Module):
 
     def __call__(self, x: jax.Array) -> jax.Array:
         return self.fc2(jax.nn.gelu(self.fc1(x)))
+
+
+def _w8a8(model: eqx.Module, fn: Any, cal_x: jax.Array, *, min_in_features: int) -> Any:
+    """Quantize weights per output channel and activations with static 8-bit scales."""
+    w8_spec = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.IntFormat(bits=8, signed=True),
+            scales=(lignax.ScaleLevel(lignax.Channel((-1,)), "float32", True),),
+        ),
+        range=lignax.absmax,
+    )
+    q_model = lignax.convert(
+        lignax.prepare(
+            model, mxq.weight_plan(model, w8_spec, min_in_features=min_in_features)
+        )
+    )
+    a_plan = mxq.activation_plan(
+        q_model, lignax.presets.a8_static_per_tensor, asymmetry="auto"
+    )
+    w8a8, _ = mxq.calibrate_activations(q_model, a_plan, fn, [(cal_x,)], mode="static")
+    return w8a8
 
 
 def test_onnx_lazy_import_firewall_and_pure_float_lignax_isolation():
@@ -264,30 +300,26 @@ def test_validate_onnx_profile_matrix_and_allow_unconverted():
 
 
 def test_export_onnx_auto_fallback_metadata_external_data_and_plain_quantized_parity(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     model = _TinyLinearBlock(jr.PRNGKey(5))
-    w8_spec = lignax.QSpec(
-        encoding=lignax.Encoding(
-            format=lignax.IntFormat(bits=8, signed=True),
-            scales=(lignax.ScaleLevel(lignax.Channel((-1,)), "float32", True),),
-        ),
-        range=lignax.absmax,
-    )
-    q_model = lignax.convert(
-        lignax.prepare(model, mxq.weight_plan(model, w8_spec, min_in_features=8))
-    )
-    a_plan = mxq.activation_plan(
-        q_model, lignax.presets.a8_static_per_tensor, asymmetry="auto"
-    )
-    cal_x = jr.normal(jr.PRNGKey(6), (4, 16))
-    w8a8, _ = mxq.calibrate_activations(
-        q_model, a_plan, lambda m, inp: jax.vmap(m)(inp), [(cal_x,)], mode="static"
+    w8a8 = _w8a8(
+        model,
+        lambda m, inp: jax.vmap(m)(inp),
+        jr.normal(jr.PRNGKey(6), (4, 16)),
+        min_in_features=8,
     )
 
-    # Without lignax Q/DQ plugins in jax2onnx 0.19.0:
+    # A jax2onnx without the lignax Q/DQ plugins (before 0.20.1), which a newer
+    # one imitates once its registrations are removed:
     # - profile="auto" falls back cleanly to "plain_onnx"
     # - explicit profile="onnx_qdq" / "ort_cpu" fails closed with RuntimeError
+    from jax2onnx.plugins import plugin_system
+
+    plugin_system.import_all_plugins()
+    for primitive in _QDQ_PRIMITIVES:
+        monkeypatch.delitem(plugin_system.PLUGIN_REGISTRY, primitive, raising=False)
+
     with pytest.raises(RuntimeError, match="lignax.dequantize_linear"):
         mxonnx.export_onnx(
             w8a8,
@@ -382,6 +414,105 @@ def test_export_onnx_auto_fallback_metadata_external_data_and_plain_quantized_pa
         external_data_threshold=10_000_000,
     )
     assert not data_path.exists()
+
+
+@requires_qdq_plugins
+def test_export_onnx_auto_resolves_to_qdq_and_runs_on_integer_kernels():
+    def forward(m: Any, x: jax.Array) -> jax.Array:
+        return jax.vmap(m)(x)
+
+    w8a8 = _w8a8(
+        _TinyLinearBlock(jr.PRNGKey(5)),
+        forward,
+        jr.normal(jr.PRNGKey(6), (4, 16)),
+        min_in_features=8,
+    )
+
+    proto = mxonnx.export_onnx(
+        w8a8,
+        forward,
+        inputs=[jax.ShapeDtypeStruct(("B", 16), jnp.float32)],
+        profile="auto",
+        opset=21,
+        input_names=["x"],
+        output_names=["y"],
+    )
+
+    meta = {p.key: p.value for p in proto.metadata_props}
+    assert meta["meristax.onnx.profile"] == "onnx_qdq"
+    assert meta["meristax.onnx.lowering_mode"] == "qdq"
+    # Both kernels stay integer codes; neither is folded into a float constant.
+    assert [
+        (init.data_type, tuple(init.dims))
+        for init in proto.graph.initializer
+        if init.name.startswith("mx_q_")
+    ] == [(TensorProto.INT8, (16, 16)), (TensorProto.INT8, (8, 16))]
+
+    batches = [
+        (np.asarray(jr.normal(jr.PRNGKey(seed), (rows, 16)), dtype=np.float32),)
+        for seed, rows in ((7, 2), (8, 3))
+    ]
+    report = mxonnx.verify_onnx(proto, w8a8, forward, batches, require_qdq_fusion=True)
+    assert report.profile == "onnx_qdq"
+    assert report.opt_off_vs_jax[0].max_abs_diff < 1e-4
+    # One integer kernel per quantized layer, in a default-configured session.
+    assert report.fused_quant_ops == {"QGemm": 2}
+
+
+@jax2onnx.onnx_function
+class _FunctionProjection(eqx.Module):
+    fc: eqx.nn.Linear
+
+    def __call__(self, h: jax.Array) -> jax.Array:
+        return jax.vmap(self.fc)(h)
+
+
+class _BlockWithFunctionBody(eqx.Module):
+    fc1: eqx.nn.Linear
+    proj: _FunctionProjection
+
+    def __init__(self, key: jax.Array):
+        k1, k2 = jr.split(key)
+        self.fc1 = eqx.nn.Linear(32, 16, key=k1)
+        self.proj = _FunctionProjection(eqx.nn.Linear(16, 8, key=k2))
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        return self.proj(jax.nn.gelu(jax.vmap(self.fc1)(x)))
+
+
+@requires_qdq_plugins
+def test_export_onnx_lowers_quantizers_inside_onnx_function_bodies():
+    def forward(m: Any, x: jax.Array) -> jax.Array:
+        return m(x)
+
+    # Only fc1 is wide enough for quantized weights: an @onnx_function module
+    # cannot read StateInput-lifted codes, but its input quantizer is static.
+    w8a8 = _w8a8(
+        _BlockWithFunctionBody(jr.PRNGKey(5)),
+        forward,
+        jr.normal(jr.PRNGKey(6), (4, 32)),
+        min_in_features=32,
+    )
+
+    proto = mxonnx.export_onnx(
+        w8a8,
+        forward,
+        inputs=[jax.ShapeDtypeStruct((2, 32), jnp.float32)],
+        profile="onnx_qdq",
+        opset=21,
+    )
+
+    # jax2onnx traces the body after forward() has returned. Outside the lowering
+    # context the quantizer would decompose into Div, Round, and Where there.
+    (function,) = proto.functions
+    body_ops = [node.op_type for node in function.node]
+    assert body_ops.count("QuantizeLinear") == 1
+    assert body_ops.count("DequantizeLinear") == 1
+    assert "Round" not in body_ops
+
+    sample = np.asarray(jr.normal(jr.PRNGKey(7), (2, 32)), dtype=np.float32)
+    report = mxonnx.verify_onnx(proto, w8a8, forward, [(sample,)])
+    assert report.opt_off_vs_jax[0].max_abs_diff < 1e-4
 
 
 def test_qdq_closed_jaxpr_contract_with_state_input_symbolic_batch_and_vmap():

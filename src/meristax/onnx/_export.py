@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.metadata
 import os
 import tempfile
@@ -198,6 +199,7 @@ def export_onnx(
     if output_names is not None:
         trace_kwargs["output_names"] = list(output_names)
 
+    lowering: contextlib.AbstractContextManager[Any] = contextlib.nullcontext()
     if not quantized:
         traced_fn: Any = jtu.Partial(fn, model)
         state_inputs: list[Any] | None = None
@@ -214,21 +216,23 @@ def export_onnx(
             trace_kwargs["allow_unused_state"] = True
 
         def _traced_entry(m: Any, *xs: Any) -> Any:
-            with lignax.export_ops.lowering_context(mode=lowering_mode):
-                resolved_m = resolve_unwrapped(m)
-                return fn(resolved_m, *xs)
+            return fn(resolve_unwrapped(m), *xs)
 
         traced_fn = jtu.Partial(_traced_entry, model)
+        # jax2onnx traces @onnx_function bodies while it lowers the graph, after
+        # the entry point has returned, so the context has to span the conversion.
+        lowering = lignax.export_ops.lowering_context(mode=lowering_mode)
 
     try:
-        ir_model = jax2onnx.to_onnx(
-            traced_fn,
-            inputs=list(inputs),
-            opset=opset,
-            model_name=model_name or type(model).__name__,
-            return_mode="ir",
-            **trace_kwargs,
-        )
+        with lowering:
+            ir_model = jax2onnx.to_onnx(
+                traced_fn,
+                inputs=list(inputs),
+                opset=opset,
+                model_name=model_name or type(model).__name__,
+                return_mode="ir",
+                **trace_kwargs,
+            )
     except (TypeError, ValueError, RuntimeError) as exc:
         msg = str(exc)
         if any(tok in msg.lower() for tok in ("key", "prng", "dropout")):
