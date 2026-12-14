@@ -44,8 +44,7 @@ plus multimodal compositions):
   without modifying model definitions.
 
 A direct deliverable of this design is locking and verifying the `lignax.export_ops` primitive contract on Meristax
-`ClosedJaxpr` graphs so an upstream pull request adding `Q/DQ` primitive plugins and opset-aligned ONNX IR version
-selection (opset 23 or higher) can be submitted to `jax2onnx`.
+`ClosedJaxpr` graphs so an upstream pull request adding `Q/DQ` primitive plugins can be submitted to `jax2onnx`.
 
 The architecture spans five connected surfaces:
 
@@ -125,13 +124,12 @@ activation quantization and ONNX deployment:
   1. `lignax.export_ops` exposes plain Python functions without `jax.vmap` batching rules to shift `axis` when unbatched
      modules are vmapped over a batch axis.
   1. `onnx_lowering_params` permits narrow-integer and `Block` static activations and single-level `float8_e4m3fn`
-     scales that ONNX `QuantizeLinear` cannot represent, under-caps `float8_e8m0fnu` scales at opset 21 instead of 23,
+     scales that ONNX `QuantizeLinear` cannot represent, under-caps `float8_e8m0fnu` scales at opset 21 instead of 24,
      and falls back silently to float ops instead of failing closed under `Q/DQ` export.
-  1. Omitting `output_dtype` on `DequantizeLinear-23` with `float8_e8m0fnu` scales produces an invalid ONNX graph,
-     omitting `y_zero_point` at opsets 18–20 defaults `QuantizeLinear` output to `uint8`, and mismatched
-     `QArray.compute_dtype` inserts fusion-breaking `Cast`/`CastLike` nodes before `Gemm`/`Conv`/`MatMul`.
-  1. `jax2onnx 0.19.0` hardcodes ONNX IR version 10, blocking opset 23 (`float4_e2m1fn`, `float8_e8m0fnu`, IR >= 11) and
-     opset 25 (`int2`/`uint2`, IR >= 13).
+  1. Omitting `output_dtype` on `DequantizeLinear-24` with `float8_e8m0fnu` scales produces an invalid ONNX graph,
+     omitting `y_zero_point` defaults `QuantizeLinear` output to `uint8` at opsets 18–20 and keeps ONNX Runtime from
+     fusing the node into integer kernels at every opset, and mismatched `QArray.compute_dtype` inserts fusion-breaking
+     `Cast`/`CastLike` nodes before `Gemm`/`Conv`/`MatMul`.
 - **Split float ONNX export scripts, >2 GiB protobuf limits, and unverified ORT fusion:** Float ONNX export currently
   spans `docs/export.md` snippets and `models/export_embeddinggemma2_onnx.py`, which rejects quantized checkpoints and
   builds in-memory `ModelProto` objects before checking protobuf's 2 GiB cap. On quantized graphs, ONNX Runtime's
@@ -473,12 +471,12 @@ converted model (QArray + StaticQuantizer)
   │
   ├── 2. Wrap jax.tree_util.Partial(_traced_entry, model):
   │        _traced_entry(m, *xs):
-  │          with lignax.export_ops.lowering_context(mode=lowering_mode):
-  │            resolved = lignax.resolve(m)     # outside jax.vmap: QArray.values is a Tracer -> binds dequantize_linear_p
-  │            return fn(resolved, *xs)         # fn runs jax.vmap over batch ("B"): primitives shift axis via batcher
+  │          resolved = lignax.resolve(m)       # outside jax.vmap: QArray.values is a Tracer -> binds dequantize_linear_p
+  │          return fn(resolved, *xs)           # fn runs jax.vmap over batch ("B"): primitives shift axis via batcher
   │
-  ├── 3. jax2onnx.to_onnx(partial_entry, inputs=inputs, state=state_inputs,
-  │                       allow_unused_state=True, opset=opset, return_mode="ir")
+  ├── 3. with lignax.export_ops.lowering_context(mode=lowering_mode):  # around the call: jax2onnx traces
+  │        jax2onnx.to_onnx(partial_entry, inputs=inputs, state=state_inputs,  # @onnx_function bodies later
+  │                         allow_unused_state=True, opset=opset, return_mode="ir")
   │        ├── mode="plain_onnx": float32 arithmetic avoiding lax.bitcast_convert_type (ONNX BitCast requires opset 26)
   │        └── mode="qdq":
   │              lignax.dequantize_linear           ─► PrimitiveLeafPlugin ─► ONNX DequantizeLinear
@@ -533,7 +531,7 @@ Consolidating Auxinax Spec `02`'s partitioned `hygiene.py` / `roles.py` updates 
     keepdims `Channel` scale of rank `s_ndim <= ndim` (`len(reduce_axes) == s_ndim - 1`, leaving one negative axis
     `neg_kept` in `[-s_ndim, -1]`) resolves `axis = ndim + neg_kept` and squeezes `s_ndim - 1` singleton axes to 1D
     `(C,)` both offline (from `scale.ndim` / `base_scale.ndim`) and at trace time.
-  - Require `scale_dtype in {"float32", "float8_e8m0fnu"}` (`min_opset >= 23` for `float8_e8m0fnu`), and when
+  - Require `scale_dtype in {"float32", "float8_e8m0fnu"}` (`min_opset >= 24` for `float8_e8m0fnu`), and when
     `is_activation=True` reject narrow integer formats and `Block` / `Block2D` granularities.
   - Add zero-inclusive `StaticQuantizer.from_range(r_min, r_max, spec)` and
     `LearnedQuantizer.from_range(r_min, r_max, spec)` (clamping `r_min <= 0 <= r_max` when `not symmetric`), and extend
@@ -542,34 +540,52 @@ Consolidating Auxinax Spec `02`'s partitioned `hygiene.py` / `roles.py` updates 
 
 ONNX `Q/DQ` format, granularity, and opset eligibility matrix:
 
-| Format / Scale Feature                      | `is_activation=False` (`DQ` weight)   | `is_activation=True` (`Q/DQ` act)     | Min ONNX Opset | Min ONNX IR | Notes                                                                                     |
-| :------------------------------------------ | :------------------------------------ | :------------------------------------ | :------------- | :---------- | :---------------------------------------------------------------------------------------- |
-| `int8` / `uint8` (full-range), FP32 scale   | Eligible (`Tensor`, `Channel`)        | Eligible (`Tensor`, static `Channel`) | 18             | 10          | Opset 18–20 materializes zero `zero_point` initializer when `zero_point is None`.         |
-| `int8_narrow` / `int4_narrow`               | Eligible (codes already clamped)      | Ineligible (`ValueError` in `qdq`)    | 18 / 21        | 10          | ONNX `QuantizeLinear` lacks `qmin`/`qmax`; inserting `Clip` breaks `Q/DQ` fusion.         |
-| `float8_e4m3fn` / `float8_e5m2`, FP32 scale | Eligible                              | Eligible (`Tensor`, static `Channel`) | 19             | 10          | Single-level `float8_e4m3fn` scale rejected; FP32 or `e8m0` scale required.               |
-| `int4` / `uint4` (full-range), FP32 scale   | Eligible (`Tensor`/`Channel`/`Block`) | Eligible (`Tensor`, static `Channel`) | 21             | 10          | Static `Block` activations remain ineligible; weight `Block` fuses to ORT `MatMulNBits`.  |
-| `bfloat16` `Conv` / `ConvTranspose`         | N/A (dequantized input)               | N/A                                   | 22             | 10          | `Conv-22` added `bfloat16`; opsets 18–21 reject `bfloat16` `Conv` in ORT.                 |
-| `float4_e2m1fn` / `float8_e8m0fnu` scale    | Eligible (`Tensor`/`Channel`/`Block`) | Eligible (`Tensor`, static `Channel`) | 23             | 11          | Mandatory `output_dtype` on `DequantizeLinear-23` when `scale` is `e8m0` or `bf16`/`f16`. |
-| `int2` / `uint2` (full-range), FP32 scale   | Eligible (`Tensor`/`Channel`/`Block`) | Eligible (`Tensor`, static `Channel`) | 25             | 13          | Requires upstream `jax2onnx` dynamic `ir_version = max(10, min_ir_for_opset(opset))`.     |
+| Format / Scale Feature                      | `is_activation=False` (`DQ` weight)   | `is_activation=True` (`Q/DQ` act)     | Min ONNX Opset | Notes                                                                                             |
+| :------------------------------------------ | :------------------------------------ | :------------------------------------ | :------------- | :------------------------------------------------------------------------------------------------ |
+| `int8` / `uint8` (full-range), FP32 scale   | Eligible (`Tensor`, `Channel`)        | Eligible (`Tensor`, static `Channel`) | 18             | Symmetric encodings carry an explicit zero `zero_point` initializer at every opset.               |
+| `int8_narrow` / `int4_narrow`               | Eligible (codes already clamped)      | Ineligible (`ValueError` in `qdq`)    | 18 / 21        | ONNX `QuantizeLinear` lacks `qmin`/`qmax`; inserting `Clip` breaks `Q/DQ` fusion.                 |
+| `float8_e4m3fn` / `float8_e5m2`, FP32 scale | Eligible                              | Eligible (`Tensor`, static `Channel`) | 19             | Single-level `float8_e4m3fn` scale rejected; FP32 or `e8m0` scale required.                       |
+| `int4` / `uint4` (full-range), FP32 scale   | Eligible (`Tensor`/`Channel`/`Block`) | Eligible (`Tensor`, static `Channel`) | 21             | Static `Block` activations remain ineligible; weight `Block` fuses to ORT `MatMulNBits`.          |
+| `bfloat16` `Conv` / `ConvTranspose`         | N/A (dequantized input)               | N/A                                   | 22             | `Conv-22` added `bfloat16`; opsets 18–21 reject `bfloat16` `Conv` in ORT.                         |
+| `float4_e2m1fn`                             | Eligible (`Tensor`/`Channel`/`Block`) | Eligible (`Tensor`, static `Channel`) | 23             | Valid ONNX without an ORT CPU kernel; checked structurally with `onnx.checker`.                   |
+| `float8_e8m0fnu` scale                      | Eligible (`Tensor`/`Channel`/`Block`) | Eligible (`Tensor`, static `Channel`) | 24             | Mandatory float32 `output_dtype` on `DequantizeLinear-24` and `precision` on `QuantizeLinear-24`. |
+| `int2` / `uint2` (full-range), FP32 scale   | Eligible (`Tensor`/`Channel`/`Block`) | Eligible (`Tensor`, static `Channel`) | 25             | Exports at ONNX IR version 10 like every other row.                                               |
 
 #### 1.2 Upstream `jax2onnx` Pull Request Contract
 
 Because `lignax.export_ops` owns `dequantize_linear_p` and `quantize_dequantize_linear_p` directly, upstream `jax2onnx`
-registers two standard `PrimitiveLeafPlugin` lowerings with `binding_specs() -> []` (zero monkey-patching and zero
-behavioral change to default `jax2onnx.to_onnx` calls outside `lowering_context("qdq")`):
+registers two lowerings by primitive name, without binding specs (zero monkey-patching and zero behavioral change to
+default `jax2onnx.to_onnx` calls outside `lowering_context("qdq")`):
 
 - **`QuantizeLinear` / `DequantizeLinear` emission rules:**
   - `compute_float_dtype = "float32" if scale.dtype == float8_e8m0fnu else scale.dtype`; emit
     `Cast(x -> compute_float_dtype)` before `QuantizeLinear` only when `x.dtype != compute_float_dtype`.
-  - When `zero_point is None`: materialize a typed zero initializer matching `scale.shape` at `opset < 21` (preventing
-    default `uint8` output), or set `output_dtype = code_dtype` on `QuantizeLinear` at `opset >= 21`.
-  - On `DequantizeLinear`: set `output_dtype = out_dtype` whenever `scale.dtype == float8_e8m0fnu` (required by ONNX
-    `DequantizeLinear-23` so output type inference does not yield invalid `float8e8m0`) and at `opset >= 23` whenever
-    `out_dtype in {"float16", "bfloat16"}` (emitting target float precision directly without a trailing `Cast`). At
-    `opset < 23`, emit `Cast(dequantized -> out_dtype)` only if `compute_float_dtype != out_dtype`.
+  - When `zero_point is None`: materialize a typed zero initializer matching `scale.shape` and pass it to both
+    `QuantizeLinear` and `DequantizeLinear` at every opset; never set `output_dtype` on `QuantizeLinear`. ONNX Runtime
+    fuses `QuantizeLinear` into integer kernels only with an explicit `y_zero_point`, and before ORT 1.28 a
+    `DequantizeLinear` without `x_zero_point` returns wrong results or fails to load when a `Transpose` or `Reshape`
+    follows it.
+  - On `DequantizeLinear`: set `output_dtype = float32` (and `precision = float32` on `QuantizeLinear`) only when
+    `scale.dtype == float8_e8m0fnu` (required by ONNX `DequantizeLinear-24` so output type inference does not yield
+    invalid `float8e8m0`). At every opset, dequantize in `compute_float_dtype` and emit `Cast(dequantized -> out_dtype)`
+    only if `compute_float_dtype != out_dtype`: `output_dtype` also sets the precision of the multiplication, whereas
+    `lignax` multiplies in the scale's precision before casting, and ORT CPU has no `bfloat16` `DequantizeLinear`
+    kernel.
   - Forward `axis` (when not `None`) and `block_size` (when not `None`, `opset >= 21`) as ONNX attributes.
-- **Dynamic ONNX IR version:** Replace hardcoded `_ORT_SAFE_IR_VERSION = 10` in `jax2onnx` with
-  `max(10, min_ir_for_opset(opset))` (IR >= 11 for opset 23, IR >= 13 for opset 25).
+- **Graph placement for integer kernels (no Meristax-side rewrites):** ORT runs a product on integers only when both
+  operands come straight from `DequantizeLinear`, so `jax2onnx` restores that adjacency during export:
+  - A two-operand `jnp.einsum` with one contracted axis (the attention equations, alone or under `jax.vmap`) and a
+    batched `lax.dot_general` lower to `MatMul` instead of `Einsum`, which ORT does not fuse.
+  - `Transpose`, `Reshape`, `Squeeze`, `Unsqueeze`, `Slice`, and `Gather` move above a per-tensor
+    `QuantizeLinear -> DequantizeLinear` pair, or onto the codes of a weight; a per-channel scale follows its axis
+    through `Transpose` only.
+  - An activation quantized before `jax.lax.map` / `jax.lax.scan` is quantized again inside the `Loop` body when the
+    body passes it on unchanged. This is exact for one constant `float32` scale per tensor and keeps the chunk bodies
+    of `chunked_attention` and `_block_local_sliding_attention` on integer kernels. Weights closed over by a body stay
+    float there.
+- **ONNX IR version:** `jax2onnx` keeps ONNX IR version 10. `onnx.checker.check_model(full_check=True)` and ONNX Runtime
+  accept IR 10 with `int4`, `int2`, and `float4_e2m1fn` tensors at opsets 21–25, so no opset-dependent IR version is
+  required.
 - **Decoupled plugin detection in `meristax.onnx`:** After calling
   `jax2onnx.plugins.plugin_system.import_all_plugins()`, `meristax.onnx` checks
   `{"lignax.dequantize_linear", "lignax.quantize_dequantize_linear"}.issubset(PLUGIN_REGISTRY)`, remaining independent
@@ -743,7 +759,8 @@ v (pre-padding in sliding attn) ─► [act_quant.v] ─┴──► einsum(prob
   in `chunked_attention`, which normalizes 3D/4D inputs to carry an explicit leading `batch` axis, and
   `(q_heads * seq_len * win_len) // raw_scale.size` in unbatched 3D `_block_local_sliding_attention`, raising
   `ValueError` on symbolic `_DimExpr`), and reject `DynamicQuantizer(Tensor())` or query-axis-varying static/learned
-  scales on `probs`.
+  scales on `probs`. Quantizing once outside `jax.lax.map` costs no ONNX fusion: `jax2onnx` repeats per-tensor
+  `float32` pairs inside the `Loop` body (§1.2), so neither site moves quantizers into its chunk body.
 - **Fail-fast `cudnn` guard:** Both `with_attention_implementation(model, "cudnn")` and forward execution raise
   `ValueError` naming `with_attention_implementation(model, "xla")` when `act_quant` is non-`None`.
 
@@ -929,7 +946,7 @@ Invariants:
 | Profile        | Lowering Mode  | Min Opset | Guarantees & Constraints                                                                                                                                                                                                                        |
 | :------------- | :------------- | :-------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `"plain_onnx"` | `"plain_onnx"` | 18        | Portable float & fake-quant arithmetic (supports float models, `DynamicQuantizer`, `NF4`, `NVFP4`, and all `QArray`/`StaticQuantizer` formats on `jax2onnx 0.19.0`).                                                                            |
-| `"onnx_qdq"`   | `"qdq"`        | 18        | Official ONNX `QuantizeLinear` / `DequantizeLinear` compliance up to opset 25 (`onnx_lowering_params` + opset table; rejects `bf16`/`f16` `compute_dtype` < 23).                                                                                |
+| `"onnx_qdq"`   | `"qdq"`        | 18        | Official ONNX `QuantizeLinear` / `DequantizeLinear` compliance up to opset 25 (`onnx_lowering_params` + opset table; `bf16`/`f16` `compute_dtype` exports as `DequantizeLinear` in the scale dtype plus `Cast`).                                |
 | `"ort_cpu"`    | `"qdq"`        | 18        | ORT CPU executable/fusable subset: `int8`/`uint8`/`int8_narrow` `Tensor`/`Channel` weights, `int4`/`uint4` `Linear` weights (`opset >= 21`), `Tensor()` `int8`/`uint8` static activations, FP32 compute (rejects `fp4_e2m1fn`, `e8m0`, `bf16`). |
 
 ```python
@@ -977,12 +994,13 @@ def export_onnx(
    values enforce `validate_onnx_profile(..., allow_unconverted=False).raise_for_issues()` and raise `RuntimeError` if
    `mode == "qdq"` and `PLUGIN_REGISTRY` lacks the `Q/DQ` primitives.
 1. **Tracing (`fn(model, *inputs)`):** Pure-float models trace `jax.tree_util.Partial(fn, model)` directly without
-   importing `lignax`. Quantized models trace `jax.tree_util.Partial(_traced_entry, model)` inside
-   `lignax.export_ops.lowering_context(mode=lowering_mode)`, lifting deduplicated non-empty `QArray.values` via
-   `StateInput(name=f"mx_q_{idx}", metadata={"meristax.path": path}, overridable=False)` with `allow_unused_state=True`
-   strictly under `lowering_mode == "qdq"` (so `jax2onnx` `StateInputs` finds all `StateInput` arrays as PyTree leaves
-   without raising `StateCaptureError`), and trace with `return_mode="ir"`. Missing-PRNG-key errors append an
-   `inference=True` hint.
+   importing `lignax`. Quantized models call `jax2onnx.to_onnx` on `jax.tree_util.Partial(_traced_entry, model)` inside
+   `with lignax.export_ops.lowering_context(mode=lowering_mode)` (entered around the export call rather than inside
+   `_traced_entry`, because `jax2onnx` traces `@onnx_function` bodies after the outer trace returns), lifting
+   deduplicated non-empty `QArray.values` via `StateInput(name=f"mx_q_{idx}", metadata={"meristax.path": path},
+   overridable=False)` with `allow_unused_state=True` strictly under `lowering_mode == "qdq"` (so `jax2onnx`
+   `StateInputs` finds all `StateInput` arrays as PyTree leaves without raising `StateCaptureError`), and trace with
+   `return_mode="ir"`. Missing-PRNG-key errors append an `inference=True` hint.
 1. **Canonical provenance `metadata_props`:** Stamp `meristax.version`, `meristax.jax2onnx_version`,
    `meristax.model_class`, `meristax.onnx.profile` (resolved name), `meristax.onnx.lowering_mode`,
    `meristax.onnx.opset`, and—when quantized—`meristax.lignax_version` and `meristax.quantization.fingerprint`
@@ -1144,11 +1162,21 @@ def verify_onnx(
   `profile="auto"` resolves cleanly to `"plain_onnx"` until the primitives are registered, and Meristax CI verifies the
   `ClosedJaxpr` primitive equations and synthetic `onnx.helper` ORT `Q/DQ` graphs offline.
 - **ONNX Runtime CPU kernel coverage limits (`bfloat16`, `float4_e2m1fn`, `QLinearConv`):** ORT CPU lacks `FLOAT4E2M1`
-  kernels, rejects `bfloat16` `Conv` below opset 22, and only fuses `Conv` into `QLinearConv` when output
-  `QuantizeLinear` is also present (whereas `W8A8` `MatMul` fuses to `MatMulIntegerToFloat`). *Mitigation:* `"ort_cpu"`
-  rejects `fp4_e2m1fn`, `float8_e8m0fnu`, and `bfloat16` offline in `validate_onnx_profile`; `DequantizeLinear-23` sets
-  `output_dtype` for `"onnx_qdq"` `e8m0`/`bfloat16` exports; and `verify_onnx` counts `MatMulIntegerToFloat` alongside
-  `QLinearMatMul`, `QLinearConv`, and `MatMulNBits`.
+  kernels and `DequantizeLinear` kernels for `float8_e8m0fnu` scales or `bfloat16` output, rejects `bfloat16` `Conv`
+  below opset 22, and only fuses `Conv` into `QLinearConv` when output `QuantizeLinear` is also present (whereas `W8A8`
+  `MatMul` fuses to `MatMulIntegerToFloat` and `Gemm` to `QGemm`). *Mitigation:* `"ort_cpu"` rejects `fp4_e2m1fn`,
+  `float8_e8m0fnu`, and `bfloat16` offline in `validate_onnx_profile`; `DequantizeLinear-24` sets a float32
+  `output_dtype` for `"onnx_qdq"` `e8m0` exports and `bfloat16` results follow a float32 `DequantizeLinear` with `Cast`;
+  and `verify_onnx` counts `MatMulIntegerToFloat` and `QGemm` alongside `QLinearMatMul`, `QLinearConv`, and
+  `MatMulNBits`.
+- **ORT 1.27–1.32 rejects signed 8-bit activations ahead of layout operators at `opset >= 21`:** ORT rewrites adjacent
+  INT8 `QuantizeLinear -> DequantizeLinear` pairs to UINT8 without updating the `output_dtype` it adds itself when it
+  moves a `DequantizeLinear` across `Transpose`, `Reshape`, `Squeeze`, `Unsqueeze`, `Slice`, or `MaxPool`, and session
+  creation fails with `output_dtype INT8 does not match y_zero_point type UINT8` (`microsoft/onnxruntime#34457`); ORT
+  1.24–1.26 load the same file. Every attention site splits heads right after a quantizer, so signed `W8A8` exports
+  would hit it. *Mitigation:* the `jax2onnx` placement rules in §1.2 leave ORT nothing to move for the first five
+  operators, so `verify_onnx` Pass B runs with default session options (no `session.qdqisint8allowed`); no Meristax
+  model feeds a quantized activation into `MaxPool`, the one remaining trigger, for which `opset=20` is the fallback.
 - **Per-example vs. per-batch `LSQ` gradient scaling under `jax.vmap`:** Evaluating an unbatched Meristax module inside
   `jax.vmap(model)(batch)` computes `n_group` per example rather than across `B * n_group`, scaling `LSQ`'s
   $1/\sqrt{N \cdot q_{\max}}$ step-size gradient multiplier by $\sqrt{B}$ relative to weight `LSQ`. *Mitigation:*
@@ -1229,7 +1257,7 @@ ______________________________________________________________________
   `auxinax` `docs/designs/01-quantization-routing-and-steps.md`, and `auxinax`
   `docs/designs/02-qat-recipes-cautious-adamw-and-dynamic-projection.md`.
 - ONNX operator and runtime references:
-  - ONNX `QuantizeLinear` and `DequantizeLinear` (opsets 18, 19, 21, 23, 25: `float8_e8m0fnu` scale with mandatory
+  - ONNX `QuantizeLinear` and `DequantizeLinear` (opsets 18, 19, 21, 23, 24, 25: `float8_e8m0fnu` scale with mandatory
     `output_dtype`, `block_size`, `float4_e2m1fn`, `int2`/`uint2`) and ONNX `Conv` / `ConvTranspose` opset 22
     (`bfloat16`).
   - ONNX Runtime `QDQ` fusions (`MatMulIntegerToFloat`, `QLinearMatMul`, `QLinearConv`, `MatMulNBits`), execution
@@ -1251,7 +1279,6 @@ ______________________________________________________________________
 - **Low-precision hardware compute wrappers (`06-low-precision-compute.md`, planned):** Reuses
   `meristax.core.layers._apply._call_batched`, introduces backward stochastic rounding on hardware `FP8`, `MXFP8`, and
   `NVFP4`/`MXFP4` `dot_general` wrappers, and populates the reserved `"compute"` key in `config.json["quantization"]`.
-- **Live upstream `jax2onnx` `Q/DQ` CI coverage:** Once upstream `jax2onnx` merges the `lignax.*` `PrimitiveLeafPlugin`
-  lowerings and dynamic ONNX IR version selection, upgrade `jax2onnx` in `uv.lock` and enable live end-to-end
-  `profile="onnx_qdq"` and `profile="ort_cpu"` export tests alongside the offline `ClosedJaxpr` and synthetic
-  `onnx.helper` tests.
+- **Live upstream `jax2onnx` `Q/DQ` CI coverage:** Once upstream `jax2onnx` merges the `lignax.*` lowerings, upgrade
+  `jax2onnx` in `uv.lock` and enable live end-to-end `profile="onnx_qdq"` and `profile="ort_cpu"` export tests alongside
+  the offline `ClosedJaxpr` and synthetic `onnx.helper` tests.
