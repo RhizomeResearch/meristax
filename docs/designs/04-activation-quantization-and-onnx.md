@@ -945,11 +945,11 @@ Invariants:
 
 `OnnxProfileName = Literal["plain_onnx", "onnx_qdq", "ort_cpu"]`:
 
-| Profile        | Lowering Mode  | Min Opset | Guarantees & Constraints                                                                                                                                                                                                                        |
-| :------------- | :------------- | :-------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `"plain_onnx"` | `"plain_onnx"` | 18        | Portable float & fake-quant arithmetic (supports float models, `DynamicQuantizer`, `NF4`, `NVFP4`, and all `QArray`/`StaticQuantizer` formats on `jax2onnx 0.19.0`).                                                                            |
-| `"onnx_qdq"`   | `"qdq"`        | 18        | Official ONNX `QuantizeLinear` / `DequantizeLinear` compliance up to opset 25 (`onnx_lowering_params` + opset table; `bf16`/`f16` `compute_dtype` exports as `DequantizeLinear` in the scale dtype plus `Cast`).                                |
-| `"ort_cpu"`    | `"qdq"`        | 18        | ORT CPU executable/fusable subset: `int8`/`uint8`/`int8_narrow` `Tensor`/`Channel` weights, `int4`/`uint4` `Linear` weights (`opset >= 21`), `Tensor()` `int8`/`uint8` static activations, FP32 compute (rejects `fp4_e2m1fn`, `e8m0`, `bf16`). |
+| Profile        | Lowering Mode  | Min Opset | Guarantees & Constraints                                                                                                                                                                                                                                              |
+| :------------- | :------------- | :-------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `"plain_onnx"` | `"plain_onnx"` | 18        | Portable float & fake-quant arithmetic (supports float models, `DynamicQuantizer`, `NF4`, `NVFP4`, and all `QArray`/`StaticQuantizer` formats on `jax2onnx 0.19.0`).                                                                                                  |
+| `"onnx_qdq"`   | `"qdq"`        | 18        | Official ONNX `QuantizeLinear` / `DequantizeLinear` compliance up to opset 25 (`onnx_lowering_params` + opset table; `bf16`/`f16` `compute_dtype` exports as `DequantizeLinear` in the scale dtype plus `Cast`).                                                      |
+| `"ort_cpu"`    | `"qdq"`        | 18        | ORT CPU executable/fusable subset: `int8`/`uint8`/`int8_narrow` `Tensor`/`Channel` weights, `int4`/`uint4` `Linear` weights (`opset >= 21`), `Tensor()` `int8`/`uint8` static activations (exported as `uint8`), FP32 compute (rejects `fp4_e2m1fn`, `e8m0`, `bf16`). |
 
 ```python
 def validate_onnx_profile(
@@ -1003,7 +1003,11 @@ def export_onnx(
    `StateInput(name=f"mx_q_{idx}", metadata={"meristax.path": path}, overridable=False)` with `allow_unused_state=True`
    strictly under `lowering_mode == "qdq"` (so `jax2onnx` `StateInputs` finds all `StateInput` arrays as PyTree leaves
    without raising `StateCaptureError`), and trace with `return_mode="ir"`. Missing-PRNG-key errors append an
-   `inference=True` hint.
+   `inference=True` hint. Under `"ort_cpu"`, the traced model is a copy in which every signed full-range 8-bit
+   `StaticQuantizer` (scale `s`, zero point `z`) is replaced by the unsigned asymmetric one with scale `s` and zero
+   point `z + 128`: the same grid, so results do not change, and a pair that ONNX Runtime fuses whatever reads it (a
+   default session fuses a signed pair only while one operator reads it). `"onnx_qdq"` keeps signed codes for engines
+   that expect symmetric `int8`. The fingerprint below still describes the caller's model.
 1. **Canonical provenance `metadata_props`:** Stamp `meristax.version`, `meristax.jax2onnx_version`,
    `meristax.model_class`, `meristax.onnx.profile` (resolved name), `meristax.onnx.lowering_mode`,
    `meristax.onnx.opset`, and—when quantized—`meristax.lignax_version` and `meristax.quantization.fingerprint`

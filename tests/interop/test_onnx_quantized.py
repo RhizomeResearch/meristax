@@ -27,6 +27,7 @@ import meristax.finetune as mxft
 import meristax.onnx as mxonnx
 import meristax.quantize as mxq
 from meristax.core.layers import Attention, with_attention_implementation
+from meristax.core.layers._quantize import ActQuantized
 from meristax.finetune.peft.lora import LoRAConfig, apply_lora
 
 _QDQ_PRIMITIVES = ("lignax.dequantize_linear", "lignax.quantize_dequantize_linear")
@@ -466,6 +467,94 @@ def test_export_onnx_auto_resolves_to_qdq_and_runs_on_integer_kernels():
     assert report.opt_off_vs_jax[0].max_abs_diff < 1e-4
     # One integer kernel per quantized layer, in a default-configured session.
     assert report.fused_quant_ops == {"QGemm": 2}
+
+
+class _TwoReaders(eqx.Module):
+    left: eqx.nn.Linear
+    right: eqx.nn.Linear
+
+    def __init__(self, key: jax.Array):
+        k1, k2 = jr.split(key)
+        self.left = eqx.nn.Linear(16, 8, use_bias=False, key=k1)
+        self.right = eqx.nn.Linear(16, 8, use_bias=False, key=k2)
+
+    def __call__(self, tokens: jax.Array) -> jax.Array:
+        # A token matrix makes both products MatMul. ONNX Runtime fuses a signed
+        # activation into MatMulIntegerToFloat only while one operator reads it.
+        return jnp.concatenate(
+            [jax.vmap(self.left)(tokens), jax.vmap(self.right)(tokens)], axis=-1
+        )
+
+
+def _activation_zero_points(proto: Any) -> list[np.ndarray]:
+    initializers = {init.name: init for init in proto.graph.initializer}
+    constants = {
+        node.output[0]: node.attribute[0].t
+        for node in proto.graph.node
+        if node.op_type == "Constant"
+    }
+    return [
+        onnx.numpy_helper.to_array(
+            initializers.get(node.input[2]) or constants[node.input[2]]
+        )
+        for node in proto.graph.node
+        if node.op_type == "QuantizeLinear"
+    ]
+
+
+@requires_qdq_plugins
+def test_ort_cpu_profile_exports_unsigned_activation_codes_on_the_same_grid():
+    def forward(m: Any, x: jax.Array) -> jax.Array:
+        return jax.vmap(m)(x)
+
+    w8 = lignax.convert(
+        lignax.prepare(
+            _TwoReaders(jr.PRNGKey(21)),
+            mxq.weight_plan(
+                _TwoReaders(jr.PRNGKey(21)),
+                lignax.presets.w8_per_channel,
+                min_in_features=8,
+            ),
+        )
+    )
+    # One signed, symmetric quantizer whose result both products read.
+    shared = lignax.StaticQuantizer.from_range(
+        jnp.float32(-2.0), jnp.float32(2.0), lignax.presets.a8_static_per_tensor
+    )
+    assert shared.spec.encoding.format.signed and shared.zero_point is None
+    model = ActQuantized(w8, shared)
+
+    def export(profile: str) -> Any:
+        return mxonnx.export_onnx(
+            model,
+            forward,
+            inputs=[jax.ShapeDtypeStruct(("B", 3, 16), jnp.float32)],
+            profile=profile,
+            opset=21,
+        )
+
+    (signed_zero_point,) = _activation_zero_points(export("onnx_qdq"))
+    assert signed_zero_point.dtype == np.int8 and signed_zero_point == 0
+
+    proto = export("ort_cpu")
+    (zero_point,) = _activation_zero_points(proto)
+    assert zero_point.dtype == np.uint8 and zero_point == 128
+
+    # Inputs beyond the calibrated range saturate at both ends of the code range.
+    batches = [
+        (
+            np.asarray(
+                3.0 * jr.normal(jr.PRNGKey(seed), (rows, 3, 16)), dtype=np.float32
+            ),
+        )
+        for seed, rows in ((22, 2), (23, 5))
+    ]
+    assert all(batch.min() < -2.0 and batch.max() > 2.0 for (batch,) in batches)
+    report = mxonnx.verify_onnx(proto, model, forward, batches, require_qdq_fusion=True)
+    # The reference is the caller's signed model, so parity shows the grid is unchanged.
+    assert report.opt_off_vs_jax[0].max_abs_diff < 1e-4
+    assert sum(report.fused_quant_ops.values()) == 2
+    assert report.float_kernel_ops == {}
 
 
 @jax2onnx.onnx_function

@@ -125,7 +125,9 @@ assert embed_report.opt_off_vs_jax[0].max_abs_diff < 1e-4
 Use `mxonnx.validate_onnx_profile(..., allow_unconverted=True)` *before* running QAT to verify that your target weight
 and activation `QSpec`s will lower cleanly after `lignax.convert()`. During export, `profile="auto"` selects
 `"onnx_qdq"` when quantized nodes pass validation and `jax2onnx` registers the `lignax.*` `Q/DQ` plugins, falling back
-to `"plain_onnx"` otherwise. Explicit `profile="onnx_qdq"` or `"ort_cpu"` fails closed. On `Q/DQ` graphs,
+to `"plain_onnx"` otherwise. Explicit `profile="onnx_qdq"` or `"ort_cpu"` fails closed. `"ort_cpu"` writes signed 8-bit
+activation quantizers with unsigned codes on the same grid (zero point + 128), because a default ONNX Runtime session
+fuses a signed activation only while a single operator reads it; results do not change. On `Q/DQ` graphs,
 `verify_onnx(..., require_qdq_fusion=True)` parses ORT's execution profile JSON to confirm fused quantized operators
 (`MatMulIntegerToFloat`, `QLinearMatMul`, `QLinearConv`, `MatMulNBits`) while pinning
 `session.qdq_matmulnbits_accuracy_level="0"`. The check passes as soon as one operator is fused, so read the report's

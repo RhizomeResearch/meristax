@@ -27,11 +27,13 @@ Public exports (lazily resolved via PEP 562 `__getattr__` in [`__init__.py`](./_
   validation, and both `"lignax.dequantize_linear"` and `"lignax.quantize_dequantize_linear"` are registered in
   `jax2onnx.plugins.plugin_system.PLUGIN_REGISTRY` after `import_all_plugins()`, otherwise `"plain_onnx"`. Traces
   `fn(model, *inputs)` via `jax.tree_util.Partial`, lifting deduplicated non-empty `QArray.values` via
-  `jax2onnx.StateInput(..., overridable=False)` with `allow_unused_state=True` strictly under `mode="qdq"`, stamps
-  canonical `meristax.*` provenance on `ir_model.metadata_props`, recursively sums constant tensor bytes across
-  initializers, attributes, subgraphs, and functions, and writes either a single file via `meristax._io.atomic_file` or
-  a crash-ordered external-data pair (`<name>.onnx.data` replaced before `<name>.onnx`, emitting
-  `meristax.onnx.external_data_file` only when the external payload is non-empty) via `onnx_ir.save`.
+  `jax2onnx.StateInput(..., overridable=False)` with `allow_unused_state=True` strictly under `mode="qdq"`, exports
+  signed full-range 8-bit `StaticQuantizer` activations as `uint8` on the same grid (zero point + 128) under
+  `profile="ort_cpu"` so that ONNX Runtime fuses them whatever reads them, stamps canonical `meristax.*` provenance on
+  `ir_model.metadata_props`, recursively sums constant tensor bytes across initializers, attributes, subgraphs, and
+  functions, and writes either a single file via `meristax._io.atomic_file` or a crash-ordered external-data pair
+  (`<name>.onnx.data` replaced before `<name>.onnx`, emitting `meristax.onnx.external_data_file` only when the external
+  payload is non-empty) via `onnx_ir.save`.
 - `OutputDiffStats(output_name, max_abs_diff, max_rel_diff, mean_abs_diff, rmse, cosine_similarity)` and
   `OnnxVerificationReport(profile, opset, batches_tested, raw_qdq_ops, fused_quant_ops, float_kernel_ops, remaining_qdq_ops, opt_off_vs_jax, opt_on_vs_opt_off)`
   `[_verify.py:OutputDiffStats]` `[_verify.py:OnnxVerificationReport]`.

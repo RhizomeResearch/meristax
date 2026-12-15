@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import importlib.metadata
 import os
 import tempfile
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import equinox as eqx
+import jax.numpy as jnp
 import jax.tree_util as jtu
 
 from meristax import __version__
@@ -19,6 +21,7 @@ from meristax.core._quantize import (
     extract_quantization_fingerprint,
     has_quantized_nodes,
     is_qarray,
+    is_static_quantizer,
     resolve_unwrapped,
 )
 from meristax.core.paths import tensor_name
@@ -114,6 +117,48 @@ def _collect_qarray_state_inputs(model: eqx.Module, jax2onnx: Any) -> list[Any]:
     return state_inputs
 
 
+def _unsigned_activation_codes[M: eqx.Module](model: M) -> M:
+    """Give signed 8-bit static activation quantizers unsigned codes on the same grid.
+
+    ONNX Runtime keeps a signed activation in floating point as soon as two
+    operators read it, and fuses an unsigned one. Shifting the codes and the
+    zero point by 128 leaves every dequantized value unchanged.
+    """
+    import lignax
+
+    def to_unsigned(node: Any) -> Any:
+        if not is_static_quantizer(node):
+            return node
+        encoding = node.spec.encoding
+        fmt = encoding.format
+        if not (
+            isinstance(fmt, lignax.IntFormat)
+            and fmt.bits == 8
+            and fmt.signed
+            and not fmt.narrow
+        ):
+            return node
+        signed_zero_point = (
+            jnp.zeros(node.scale.shape, jnp.int16)
+            if node.zero_point is None
+            else node.zero_point.astype(jnp.int16)
+        )
+        level = dataclasses.replace(encoding.scales[0], symmetric=False)
+        spec = dataclasses.replace(
+            node.spec,
+            encoding=dataclasses.replace(
+                encoding,
+                format=dataclasses.replace(fmt, signed=False),
+                scales=(level, *encoding.scales[1:]),
+            ),
+        )
+        return lignax.StaticQuantizer.from_parts(
+            node.scale, spec, zero_point=(signed_zero_point + 128).astype(jnp.uint8)
+        )
+
+    return jtu.tree_map(to_unsigned, model, is_leaf=is_static_quantizer)
+
+
 def export_onnx(
     model: eqx.Module,
     fn: Callable[..., Any],
@@ -134,6 +179,8 @@ def export_onnx(
     ``mode="qdq"`` lift deduplicated non-empty ``QArray.values`` via
     ``jax2onnx.StateInput(..., overridable=False)`` so scales fold into 0D/1D
     constants while weights remain un-folded ``DequantizeLinear`` inputs.
+    ``profile="ort_cpu"`` exports signed 8-bit static activations with unsigned
+    codes on the same grid, which ONNX Runtime fuses whatever reads them.
     """
     if profile not in ("auto", "plain_onnx", "onnx_qdq", "ort_cpu"):
         raise ValueError(
@@ -206,8 +253,13 @@ def export_onnx(
     else:
         import lignax
 
+        traced_model = (
+            _unsigned_activation_codes(model)
+            if resolved_profile == "ort_cpu"
+            else model
+        )
         state_inputs = (
-            _collect_qarray_state_inputs(model, jax2onnx)
+            _collect_qarray_state_inputs(traced_model, jax2onnx)
             if lowering_mode == "qdq"
             else None
         )
@@ -218,7 +270,7 @@ def export_onnx(
         def _traced_entry(m: Any, *xs: Any) -> Any:
             return fn(resolve_unwrapped(m), *xs)
 
-        traced_fn = jtu.Partial(_traced_entry, model)
+        traced_fn = jtu.Partial(_traced_entry, traced_model)
         # jax2onnx traces @onnx_function bodies while it lowers the graph, after
         # the entry point has returned, so the context has to span the conversion.
         lowering = lignax.export_ops.lowering_context(mode=lowering_mode)
