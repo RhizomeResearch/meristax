@@ -24,10 +24,10 @@ Background conventions inherited from Designs `03` and `04`:
   (`jax.vmap` supplies batch axes externally); deep equilibrium (`DEQBlock`) layers run fixed-point `while_loop`
   iterations inside `banax.solver.Picard` (`banax` is Meristax's companion implicit-differentiation fixed-point solver
   library).
-- **Activation containers and weight rematerialization:** Projection-input quantization uses
-  `ActQuantized(layer, quantizer)` and attention operands use `AttentionActQuant(q, k, v, probs)` (both `lignax`-free in
-  `meristax.core.layers`). Weight-quantized models execute through `mxq.call_resolved` (`_ResolvedLayer` per-layer
-  rematerialization when `checkpoint=True`).
+- **Activation containers and weight rematerialization:** Projection-input (and optional convolution-result)
+  quantization uses `ActQuantized(layer, quantizer, output_quantizer=None)` and attention operands use
+  `AttentionActQuant(q, k, v, probs)` (both `lignax`-free in `meristax.core.layers`). Weight-quantized models execute
+  through `mxq.call_resolved` (`_ResolvedLayer` per-layer rematerialization when `checkpoint=True`).
 - **Packed `safetensors` checkpoints:** `meristax.serialization` stores quantized weights and static/dynamic activation
   manifests in `config.json["quantization"]` under a closed `schema_version = 1` schema (omitted on float checkpoints),
   preserving exact `model_signature` (array leaf names and shapes) and `FineTuneBundle` lineage hashes.

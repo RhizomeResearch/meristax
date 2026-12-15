@@ -44,8 +44,9 @@ Public exports (lazily resolved via PEP 562 `__getattr__` in [`__init__.py`](./_
   Pass B (`ORT_ENABLE_ALL` pinning `session.qdq_matmulnbits_accuracy_level="0"` vs. Pass A, default `1e-4` float or
   `rtol=1e-2, atol=1e-2, min_cosine_similarity=0.999` quantized), and collects ORT execution-profiler fusion telemetry
   (`fused_quant_ops`, `float_kernel_ops` for the `Conv`/`MatMul`/`Gemm`/`Einsum` kernels that stayed in floating point
-  and their `Fused*` forms, and `remaining_qdq_ops`, bounded to the first `Session/model_run` window) into a temporary
-  JSON file removed in `finally`.
+  and their `Fused*` forms, and `remaining_qdq_ops`, bounded to the first `Session/model_run` window; all three stay
+  `{}` when the graph has no `Q/DQ` node and `require_qdq_fusion=False`, because the profiler does not run) into a
+  temporary JSON file removed in `finally`.
 
 ## Invariants
 

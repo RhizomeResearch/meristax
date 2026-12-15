@@ -204,9 +204,10 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
   query-key product and the attention weights after the softmax (`ConvAttention`: softmax or sigmoid), before dropout.
   `SHSA` and `SHMA` operands are channels-first (`(head_dim, tokens)`, `(heads, head_dim, tokens)`), so a quantizer
   whose scale varies along the last axis varies per token there. `MMSA`'s `probs` slot holds the head-mixed weights
-  after `attn_proj2`, which can leave `[0, 1]`. `LinearAttention`, `LinearAngularAttention` and `RFAttention` have no
-  such products and no slot. `[attention.py:WindowedAttention]`, `[attention.py:SHSA]`, `[attention.py:SHMA]`,
-  `[attention.py:MMSA]`, `[attention.py:SQA]`, `[attention.py:ConvAttention]`
+  after `attn_proj2`, which can leave `[0, 1]`. `LinearAttention` and `RFAttention` have no such products;
+  `LinearAngularAttention` has them only in its optional `sparse_reg=True` softmax term. None of the three has a slot,
+  so that term stays in floating point. `[attention.py:WindowedAttention]`, `[attention.py:SHSA]`,
+  `[attention.py:SHMA]`, `[attention.py:MMSA]`, `[attention.py:SQA]`, `[attention.py:ConvAttention]`
 - Modules are unbatched. Token modules take `[seqlen, dim]`; convolutional modules take channel-first `[C, H, W]`; batch
   with `jax.vmap`. `[convolution.py:SingleConvBlock]`, `[attention.py:WindowedAttention]`
 - Registration lowercases names, raises `ValueError` on a duplicate name unless `force=True`, and raises `TypeError` for

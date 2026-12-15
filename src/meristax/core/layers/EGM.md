@@ -66,7 +66,9 @@ names that are not re-exported there.
 - `[_quantize.py:_quantize_attention_operands]`, `[_quantize.py:_quantize_attention_probs]` (not re-exported): apply
   `act_quant.{q,k,v}` and `act_quant.probs` (with an optional `valid_mask`) and return their inputs unchanged when
   `act_quant is None`. Attention layers with their own bodies (`meristax.vision.layers`, `meristax.tabular.layers`,
-  `EmbeddingGemma2` audio) call them immediately before the query-key product and after the softmax.
+  `EmbeddingGemma2` audio) call them immediately before the query-key product and on the weights that multiply the
+  values (after the softmax; after the sigmoid option in `ConvAttention` and after the head-mixing `attn_proj2` in
+  `MMSA`).
 - `[_quantize.py:_apply_act_quant]` (not re-exported): dispatches calibration probes (`_is_calibration_probe`, passing
   `valid_mask`), `LearnedQuantizer` (passing `n_group` when given without importing `lignax`), and standard quantizers.
 

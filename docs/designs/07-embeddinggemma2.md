@@ -9,7 +9,8 @@ ______________________________________________________________________
 ## Overview
 
 This specification covers two linked deliverables for `meristax` (building on implemented
-[03-core-qat-and-qlora.md](03-core-qat-and-qlora.md), with designs `04`–`06` reserved for follow-up quantization specs):
+[03-core-qat-and-qlora.md](03-core-qat-and-qlora.md), with designs `04` and `05` covering the follow-up quantization
+specs):
 
 - **Pre-3.0.0 zero-framework runtime helper unification:** Because `meristax 3.0.0` is unreleased and public optional
   extras are not yet frozen under semantic versioning ([stability.md](../stability.md)), runtime preprocessing and
@@ -140,8 +141,7 @@ Users wanting multimodal embeddings, fine-tuning, weight quantization, multi-GPU
   ONNX tensor-naming schemas; the multi-file exporter CLI lives in `models/export_embeddinggemma2_onnx.py` alongside a
   recipe in [export.md](../export.md).
 - **`float16` execution, quantized ONNX Q/DQ export, and `jax2onnx` workarounds:** `float16` fails fast; quantized ONNX
-  Q/DQ export belongs to reserved Design 04 (`04-activation-quantization-and-onnx.md`); any `jax2onnx` bug is fixed
-  upstream.
+  Q/DQ export belongs to Design 04 (`04-activation-quantization-and-onnx.md`); any `jax2onnx` bug is fixed upstream.
 
 ## Open Questions
 
@@ -219,8 +219,8 @@ Empirical feasibility probes against live `google/embeddinggemma-2` (`f9972ac22e
   `encode_audio`, and `encode_with_embeds` (or `encode_text` for text-only) via `jax2onnx.to_onnx(..., opset=18)` or
   `models/export_embeddinggemma2_onnx.py`.
 - **Then:** Every modular graph stays under protobuf's 2 GiB limit, emits zero `remat2` ops, passes
-  `onnx.checker.check_model`, and matches JAX outputs on ORT CPU (`atol <= 1e-4`), while `"cudnn"` attention or
-  quantized leaves fail fast with actionable `ValueError`s.
+  `onnx.checker.check_model`, and matches JAX outputs on ORT CPU (`atol <= 1e-4`), while `"cudnn"` attention, or
+  quantized leaves under `profile="plain_onnx"`, fail fast with actionable `ValueError`s.
 
 ### CUJ 5: Unified Zero-Framework Helpers Across AST, SAM 3.1, and TIPS on Python 3.12–3.14
 
@@ -387,8 +387,9 @@ Unbatched EmbeddingGemma2 Execution & Modular ONNX Seams
   `google/embeddinggemma-2@f9972ac22e696a105c482202646979e33e4b5a1e`, writes `EmbeddingGemma2PreprocessingSpec` to
   `text/config.json["input_spec"]`, and verifies float32 and bfloat16 upstream parity plus selective-load bit-identity.
   `models/export_embeddinggemma2_onnx.py` exports `< 2 GiB` opset-18 `float32` modular graphs (`vision_encoder.onnx`,
-  `audio_encoder.onnx`, `text_fusion.onnx`, or `text_model.onnx`), fails fast on `"cudnn"` or quantized leaves, and
-  verifies ORT CPU parity (`atol = 1e-4, rtol = 0`).
+  `audio_encoder.onnx`, `text_fusion.onnx`, or `text_model.onnx`), fails fast on `"cudnn"` attention and on quantized
+  leaves under `profile="plain_onnx"` (the `Q/DQ` profiles of Design 04 export quantized checkpoints), and verifies ORT
+  CPU parity (`atol = 1e-4, rtol = 0`).
 
 ### 4. Measured Live Parity and ONNX Verification
 
@@ -578,7 +579,5 @@ ______________________________________________________________________
 
 - **Native `xylax` EmbeddingGemma 2 preset:** Consume `RhizomeResearch/embeddinggemma-2/text/tokenizer.json` and certify
   parity against `EmbeddingGemma2PreprocessingSpec` golden fixtures.
-- **Quantized ONNX Q/DQ export:** Add INT8/INT4 Q/DQ ONNX export once reserved Design 04
-  (`04-activation-quantization-and-onnx.md`) lands.
 - **Hardware-accelerated kernels for `head_dim = 256/512`:** Integrate Pallas / FlashAttention kernels when JAX adds
   portable wide-head bidirectional sliding-window support without changing PyTrees or checkpoints.

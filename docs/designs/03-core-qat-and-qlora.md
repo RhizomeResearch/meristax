@@ -604,14 +604,15 @@ LOAD / INSPECT: from_pretrained / from_pretrained_with_state / load_weights / in
 `meristax.quantize` exports `weight_plan`, `call_resolved`, and `apply_loftq`:
 
 - **`weight_plan`:** Rejects already-quantized models (`ValueError`, directing multi-rule callers to compose
-  `lignax.QuantPlan(rules=...)`). Targets `eqx.nn.Linear.weight` (plus `groups == 1` `eqx.nn.Conv.weight` when
-  `allow_conv=True`), excluding `ConvTranspose`, `WeightNormLinear`, modules under `_is_peft_wrapper` ancestors, leaves
-  tagged `"norm"`, `"bias"`, `"ssm"`, `"block.layer_scale"`, `"buffer"`, `"quant.frozen"`, PEFT tags, `"head"` (unless
-  `include_head=True`), and `"embedding"` / `"embedding.*"` (unless `include_embeddings=True`). On `ndim > 2` `Conv`,
-  automatically adapts linear `Channel((-1,))` to `Channel(tuple(range(-(ndim - 1), 0)))` and skips spatial
-  `Block`/`Block2D` scales. Escapes literal glob metacharacters, enforces `min_in_features` and layout validity,
-  intersects optional `TargetSpec`, groups paths by adapted `QSpec` into compact rules (~1–4 rules per model), and
-  raises `ValueError` summarizing filter reasons on empty matches.
+  `lignax.QuantPlan(rules=...)`). Targets `eqx.nn.Linear.weight` (plus `eqx.nn.Conv.weight`, grouped and depthwise
+  convolutions included, when `allow_conv=True`), excluding `ConvTranspose`, `WeightNormLinear`, modules under
+  `_is_peft_wrapper` ancestors, leaves tagged `"norm"`, `"bias"`, `"ssm"`, `"block.layer_scale"`, `"buffer"`,
+  `"quant.frozen"`, PEFT tags, `"head"` (unless `include_head=True`), and `"embedding"` / `"embedding.*"` (unless
+  `include_embeddings=True`). On `ndim > 2` `Conv`, automatically adapts linear `Channel((-1,))` to
+  `Channel(tuple(range(-(ndim - 1), 0)))` and skips spatial `Block`/`Block2D` scales. Escapes literal glob
+  metacharacters, enforces `min_in_features` and layout validity, intersects optional `TargetSpec`, groups paths by
+  adapted `QSpec` into compact rules (~1–4 rules per model), and raises `ValueError` summarizing filter reasons on empty
+  matches.
 
 #### Consolidated Public API Surface Across Packages
 

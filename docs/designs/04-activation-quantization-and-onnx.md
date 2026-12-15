@@ -58,9 +58,10 @@ The architecture spans five connected surfaces:
 - **In-place `meristax.core` activation containers and scoped unfused XLA attention consolidation:** Adds `lignax`-free
   `ActQuantized(layer, quantizer, output_quantizer=None)` and `AttentionActQuant(q, k, v, probs)` containers, a
   batched-tensor dispatch hook (`_call_batched`) in `meristax.core.layers`, one shared unfused XLA scaled dot-product
-  attention (`SDPA`) helper for non-chunked attention plus direct site wiring in `chunked_attention` and
-  `EmbeddingGemma2` sliding attention, an inversion-of-control one-sided activation protocol (`asymmetry="auto"`), and
-  full fine-tuning, PEFT, accounting, and digest integration.
+  attention (`SDPA`) helper for non-chunked attention plus direct site wiring in `chunked_attention`, `EmbeddingGemma2`
+  sliding attention, and the vision, tabular and audio attention layers that keep their own bodies, an
+  inversion-of-control one-sided activation protocol (`asymmetry="auto"`), and full fine-tuning, PEFT, accounting, and
+  digest integration.
 - **Streaming O(1)-memory activation calibration (`mxq.calibrate_activations`):** Unifies static PTQ calibration and
   `LSQ`/`LSQ+` QAT range warm-start over an `Iterable` of batches via a batch-reducing `DebugEffect` primitive built
   solely on public JAX APIs (16 bytes transferred per per-tensor site per batch), composing through `jax.jit`, nested
@@ -151,8 +152,10 @@ activation quantization and ONNX deployment:
 - **Scoped XLA attention consolidation and `meristax.core` activation containers:**
   - Share `_unfused_dot_product_attention` across `core.Attention`, `core.CrossAttention`, and
     `finetune.peft.prefix.PrefixAttention`, wire `_apply_act_quant` directly at the four sites in `chunked_attention`
-    and `EmbeddingGemma2` `_block_local_sliding_attention`, preserve string-identical lowered StableHLO when
-    `act_quant is None`, and fail fast with `ValueError` when `implementation="cudnn"` meets active `act_quant`.
+    and `EmbeddingGemma2` `_block_local_sliding_attention` (the vision, tabular and audio attention layers with their
+    own bodies use `_quantize_attention_operands` / `_quantize_attention_probs`), preserve string-identical lowered
+    StableHLO when `act_quant is None`, and fail fast with `ValueError` when `implementation="cudnn"` meets active
+    `act_quant`.
   - Add 3-field `ActQuantized(layer, quantizer, output_quantizer=None)` and 4-field `AttentionActQuant(q, k, v, probs)`
     in `meristax.core.layers` (rejecting forward `rounding == "stochastic"` until `06-low-precision-compute.md`), add
     `_call_batched` in `core/layers/_apply.py`, preserve QLoRA/QDoRA `_ResolvedLayer` placement and bidirectional
@@ -190,10 +193,12 @@ activation quantization and ONNX deployment:
   low-precision compute (`06-low-precision-compute.md`).
 - **Consolidating non-standard attention variants:** `tabular._scaled_dot_product_attention`, `vision.SQA`,
   `WindowedAttention`, `MMSA`, `SHSA`, `SHMA`, `ConvAttention`, and `EmbeddingGemma2` Conformer `AudioAttention` retain
-  their own bodies and apply `act_quant` at their own four sites (§2.1). Kernel attention without a query-key or a
-  probability-value product (`LinearAttention`, `LinearAngularAttention`, `RFAttention`), the tabular
-  `AttentionDecoder`, and `AttentionPoolingClassifierHead` get no attention sites: their `Linear`/`Conv` projections
-  still receive `ActQuantized`, and `explain_activations` reports the skipped attention modules.
+  their own bodies and apply `act_quant` at their own four sites (§2.1). Kernel attention (`LinearAttention`,
+  `RFAttention`, and `LinearAngularAttention`, whose optional `sparse_reg=True` softmax term stays in floating point),
+  the tabular `AttentionDecoder`, `AttentionPool`, and `AttentionPoolingClassifierHead` get no attention sites: their
+  `Linear`/`Conv` projections still receive `ActQuantized`, and `explain_activations` reports as `unsupported_attention`
+  every module whose class name contains `attention` and that declares no `act_quant` field, containers of attention
+  layers included.
 - **Outlier-resistant PTQ calibrators and cross-layer folding:** Histogram, percentile, and MSE range calibrators,
   `SmoothQuant`, `AWQ`, `RepQ-ViT`, `GPTQ`, `QEP`/`GPTAQ`, `MagR`, `AdaRound`/`FIMA-Q`, `CLoQ`, and mixed-precision
   allocation belong to `lignax` `02-calibration-and-ptq.md` and Meristax `05-calibration-and-ptq.md`.
@@ -249,10 +254,10 @@ All five architectural questions were resolved prior to implementation:
   `a_plan = mxq.activation_plan(q_model, lignax.presets.a8_dynamic_per_token)`, inspects matched and skipped sites with
   `mxq.explain_activations(q_model, a_plan)`, and applies `w8a8 = mxq.prepare_activations(q_model, a_plan)`.
 - **Then:**
-  - `explain_activations` lists every targeted `Linear` and `Conv` projection and consolidated attention site, its
-    adapted `QSpec` (channel-axis reduction `Channel(reduce_axes=(-ndim,))` on channels-first `Conv`, unsigned
-    asymmetric `uint8` with `MinMax` range on `probs` and one-sided post-activation projections), and any skipped
-    non-standard attention modules.
+  - `explain_activations` lists every targeted `Linear` and `Conv` projection and attention site, its adapted `QSpec`
+    (channel-axis reduction `Channel(reduce_axes=(-ndim,))` on channels-first `Conv`, unsigned asymmetric `uint8` with
+    `MinMax` range on `probs` and one-sided post-activation projections), and any attention module without an
+    `act_quant` slot (`unsupported_attention`).
   - `ActQuantized._call_batched` hands `DynamicQuantizer` the full multi-dimensional token matrix rather than a 1D
     vector, preserving per-token (`Channel(reduce_axes=(-1,))`) or per-example (`Tensor()`) scaling.
   - Evaluating `mxq.call_resolved(w8a8, lambda m: jax.vmap(lambda x: m.features(x, inference=True))(images))` executes
@@ -380,9 +385,10 @@ module invariants implementing this design. This specification does not repeat t
   activation quantizer predicates, `ActQuantized` path stripping, standalone quantizer accounting, and structural/ value
   hashing (`core._quantize`).
 - [src/meristax/core/layers/EGM.md](../../src/meristax/core/layers/EGM.md): `lignax`-free `ActQuantized` and
-  `AttentionActQuant` containers (`_quantize.py`), `_call_batched` dispatch (`_apply.py`), `is_one_sided_activation`
-  (`activation.py`), `Mlp._one_sided_input_children` (`ffn.py`), and `_unfused_dot_product_attention`,
-  `chunked_attention`, and cuDNN guards (`attention.py`).
+  `AttentionActQuant` containers and the `_quantize_attention_operands` / `_quantize_attention_probs` helpers
+  (`_quantize.py`), `_call_batched` dispatch (`_apply.py`), `is_one_sided_activation` (`activation.py`),
+  `Mlp._one_sided_input_children` (`ffn.py`), and `_unfused_dot_product_attention`, `chunked_attention`, and cuDNN
+  guards (`attention.py`).
 - [src/meristax/quantize/EGM.md](../../src/meristax/quantize/EGM.md): `activation_plan`, `explain_activations`,
   `prepare_activations`, `strip_activations`, streaming O(1)-memory `calibrate_activations` (`_calibration_emit_p`),
   `_ResolvedLayer._call_batched` and `ActQuantized` recursion in `call_resolved`, and `apply_loftq` guards.
@@ -398,8 +404,13 @@ module invariants implementing this design. This specification does not repeat t
   [src/meristax/vision/layers/EGM.md](../../src/meristax/vision/layers/EGM.md), and
   [src/meristax/multimodal/models/embeddinggemma2/EGM.md](../../src/meristax/multimodal/models/embeddinggemma2/EGM.md):
   `encoder_array_digest`, `MaskedKeyAttention` zero-probe stripping, `ConvNeXtBlock` / `AudioFeedForward` /
-  `AudioLightConv1d` `_one_sided_input_children`, `ClippableLinear` `_call_batched`, and `EmbeddingGemma2`
+  `AudioLightConv1d` `_one_sided_input_children`, `ClippableLinear` `_call_batched`, the one-sided declarations and
+  `act_quant` slots of the vision layers, `AudioSubsampleConvStem` and `AudioAttention`, and `EmbeddingGemma2`
   `TextAttention` / `VisionAttention` / `_block_local_sliding_attention` activation sites.
+- [src/meristax/tabular/layers/EGM.md](../../src/meristax/tabular/layers/EGM.md) and
+  [src/meristax/vision/models/sam3/EGM.md](../../src/meristax/vision/models/sam3/EGM.md): `act_quant` slots of the
+  tabular attention layers, SAM 3 packed-memory attention forwarding with its cuDNN guard, and
+  `SegmentationHead._one_sided_input_children`.
 
 Because Meristax `v3.0.0` is unreleased (and `lignax` is pre-1.0), this design makes direct cleanups where needed
 (removing unused callable hook arguments from `lignax.export_ops.lowering_context`, splitting weight vs. activation
@@ -682,8 +693,9 @@ PRNG subkeys via `site_key`):
    `batched(x, key=key, inference=inference, site=site, flatten_leading=...)` (`False` from `_apply_linear`, `True` from
    `_apply_module_last_dim`) when active and leaving the unquantized float path untouched otherwise.
 1. `ActQuantized._call_batched` quantizes the full `(..., in_features)` tensor once (`x_q = _apply_act_quant(...)`) and
-   dispatches `self.layer` through `_apply_module_last_dim` when `flatten_leading=True` else `_apply_linear`. Direct
-   `ActQuantized.__call__` handles unmapped callers (`eqx.nn.Conv` on `(C, *spatial)` or 1D vectors).
+   dispatches `self.layer` through `_apply_module_last_dim` when `flatten_leading=True` else `_apply_linear`, then
+   applies `output_quantizer` to the full result. Direct `ActQuantized.__call__` handles unmapped callers (`eqx.nn.Conv`
+   on `(C, *spatial)` or 1D vectors) with the same result quantization.
 1. `_ResolvedLayer`, `ClippableLinear` (`EmbeddingGemma2` audio, which also declares `_act_quant_target_attr = "linear"`
    so `activation_plan` wraps `ClippableLinear.linear` after input clipping), and a shared field-free
    `_BatchedQuantHeadMixin` on the seven non-identity vector readout heads and `DenseFeatureAdapter` in
@@ -701,24 +713,24 @@ first, `weight_plan` is built afterward on the activation-prepared model, and `a
 `activation_plan` / `prepare_activations` / `calibrate_activations` is bidirectionally order-invariant with both weight
 quantization (`W <-> A`) and all 15 first-stage PEFT `apply_*` methods (`PEFT <-> A`):
 
-| Subsystem / Call Site                          | Behavior Under `ActQuantized` & `AttentionActQuant`                                                                                                                                                                |
-| :--------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `core._quantize` predicates                    | `has_quantized_weights` (`QArray`, `FakeQuantized`, `_FixedCodes`), `has_quantized_activations` (`ActQuantized`, `AttentionActQuant`, standalone quantizers), `has_quantized_nodes` (union).                       |
-| Taggers, `TargetSpec`, & PEFT target discovery | Strip `_is_act_quant_wrapper`'s `"layer"` segment in `evaluate_tagger` (including float weights), `selectors`, `apply_eva_lora`, `apply_adalora`, and `adapters._block_path`; skip quantizers in target scans.     |
-| `activation_plan` after PEFT                   | Descends through block/attention/root PEFT wrappers (`PromptedModel`, `PrefixAttention`, `*AdapterBlock`), skips adapter internals via PEFT tags, and wraps only projection-level PEFT wrappers (`Linear`/`Conv`). |
-| `MaskedKeyAttention` (`vision/layers`)         | Evaluates `qkv(0)` to strip additive key bias on masked tokens: strips **only** `is_act_quant_wrapper` before the zero-probe (keeping `_ResolvedLayer` around `DoRALinear` on `QDoRA + A`).                        |
-| `PrefixAttention`, `prompts`, `surgery`        | Unwrap through `core.layers._apply._unwrap_layer` (traversing `.base` and `.layer`) and collapse `head.layer.*` / `head.quantizer.*` paths to the enclosing `head` slot during `replace_head`.                     |
-| `feature_extraction` & `AttentionPoolingProbe` | Guard on `has_unwrapped_quantized_weights` so float-weight activation-quantized models run directly without `mxq.call_resolved`.                                                                                   |
-| `mxq.strip_activations(model)`                 | Unwraps all `ActQuantized` modules to `.layer` and resets `act_quant = None` on all attention modules.                                                                                                             |
+| Subsystem / Call Site                          | Behavior Under `ActQuantized` & `AttentionActQuant`                                                                                                                                                                        |
+| :--------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `core._quantize` predicates                    | `has_quantized_weights` (`QArray`, `FakeQuantized`, `_FixedCodes`), `has_quantized_activations` (`ActQuantized`, `AttentionActQuant`, standalone quantizers), `has_quantized_nodes` (union).                               |
+| Taggers, `TargetSpec`, & PEFT target discovery | Strip `_is_act_quant_wrapper`'s `"layer"` segment in `evaluate_tagger` (including float weights), `selectors`, `apply_eva_lora`, `apply_adalora`, and `adapters._block_path`; skip quantizers in target scans.             |
+| `activation_plan` after PEFT                   | Descends through block/attention/root PEFT wrappers (`PromptedModel`, `PrefixAttention`, `*AdapterBlock`), skips adapter internals via PEFT tags, and wraps only projection-level PEFT wrappers (`Linear`/`Conv`).         |
+| `MaskedKeyAttention` (`vision/layers`)         | Evaluates `qkv(0)` to strip additive key bias on masked tokens: strips **only** `is_act_quant_wrapper` before the zero-probe (keeping `_ResolvedLayer` around `DoRALinear` on `QDoRA + A`).                                |
+| `PrefixAttention`, `prompts`, `surgery`        | Unwrap through `core.layers._apply._unwrap_layer` (traversing `.base` and `.layer`) and collapse `head.layer.*` / `head.quantizer.*` / `head.output_quantizer.*` paths to the enclosing `head` slot during `replace_head`. |
+| `feature_extraction` & `AttentionPoolingProbe` | Guard on `has_unwrapped_quantized_weights` so float-weight activation-quantized models run directly without `mxq.call_resolved`.                                                                                           |
+| `mxq.strip_activations(model)`                 | Unwraps all `ActQuantized` modules to `.layer` and resets `act_quant = None` on all attention modules.                                                                                                                     |
 
 #### 2.4 Tags, Optimizer Labels, Regularizers, Accounting, and Lineage Digests
 
 - **Canonical tags (`meristax.core.tags.CANONICAL_TAGS`):** Register `"quant.activation"` and
-  `"quant.activation.{input,q,k,v,probs}"`. On any leaf inside a standalone activation quantizer
-  (`ActQuantized.quantizer.*` or `AttentionActQuant.*`), strip `"weight"`, `"bias"`, and projection-slot tags
-  (`"attention.*"`, `"block.attention.*"`, `"mlp.*"`, `"block.mlp.*"`) so structural projection tags stay exclusively on
-  projection weights while preserving block-depth (`"block"`, `"block.<N>"`), `"head"`, `"multimodal.*"`, and
-  `"quant.*"` tags.
+  `"quant.activation.{input,output,q,k,v,probs}"`. On any leaf inside a standalone activation quantizer
+  (`ActQuantized.quantizer.*`, `ActQuantized.output_quantizer.*`, or `AttentionActQuant.*`), strip `"weight"`, `"bias"`,
+  and projection-slot tags (`"attention.*"`, `"block.attention.*"`, `"mlp.*"`, `"block.mlp.*"`) so structural projection
+  tags stay exclusively on projection weights while preserving block-depth (`"block"`, `"block.<N>"`), `"head"`,
+  `"multimodal.*"`, and `"quant.*"` tags.
 - **Disjoint LLRD-safe optimizer labels (`meristax.finetune.labels`):** Because Meristax's optimizer-group builder
   intersects `GroupSpec.tags` across leaves sharing a label, activation quantizer leaves receive dedicated label bases
   so `"quant.activation"` survives tag intersection on joint weight-and-activation QAT models:
@@ -821,7 +833,7 @@ symmetric `int8` on post-Softmax and post-GELU/SiLU/ReLU distributions (halving 
 
 | Site / Enclosing Module                                                                                        | `_one_sided_input_children()` / Condition                                                                                                                           | `"auto"` Effective Format & Range                            | Rationale                                                                                                                           |
 | :------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :----------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------- |
-| Consolidated attention `probs`                                                                                 | `include_attention_probs=True`                                                                                                                                      | `IntFormat(bits, signed=False)`, `symmetric=False`, `MinMax` | Non-negative `[0, 1]` post-Softmax probabilities.                                                                                   |
+| Attention `probs` (every `act_quant` slot)                                                                     | `include_attention_probs=True`                                                                                                                                      | `IntFormat(bits, signed=False)`, `symmetric=False`, `MinMax` | Post-Softmax or sigmoid weights; `MMSA`'s head-mixed weights can leave `[0, 1]` and rely on the calibrated range.                   |
 | `Mlp` (`core/layers/ffn.py`)                                                                                   | Returns `("fc2",)` iff `isinstance(norm, Identity)` & one-sided                                                                                                     | `IntFormat(bits, signed=False)`, `symmetric=False`, `MinMax` | Post-GELU/SiLU/ReLU/ELU/HardSwish/Sigmoid; returns `()` on NormFormer.                                                              |
 | `ConvNeXtBlock` (`vision/layers/convolution.py`)                                                               | Returns `("pwconv2",)` iff `isinstance(grn, Identity)` & 1-side                                                                                                     | `IntFormat(bits, signed=False)`, `symmetric=False`, `MinMax` | ConvNeXt V1 has no GRN; ConvNeXt V2 GRN adds signed bias so returns `()`.                                                           |
 | `AudioFeedForward`, `AudioLightConv1d` (`embeddinggemma2/audio.py`)                                            | Returns `("fc2",)` / `("linear_end",)` (`ClippableLinear` unwrap)                                                                                                   | `IntFormat(bits, signed=False)`, `symmetric=False`, `MinMax` | Post-SiLU / post-GLU-gate after `ClippableLinear` input clipping.                                                                   |
@@ -950,7 +962,7 @@ Invariants:
      Under `ignore_mismatched_head=True`, compares `checkpoint.tensors` shapes against template shapes across both
      top-level and composite head children (`head.linear`, `head.layers.*`, `head.fc*`): `from_pretrained` skips
      wrapping mismatched head projections, while `load_weights` unwraps `ActQuantized -> node.layer` before marking
-     orphaned `head...layer.*` / `head...quantizer.*` keys as pruned.
+     orphaned `head...layer.*` / `head...quantizer.*` / `head...output_quantizer.*` keys as pruned.
   1. **Pass B (Weights) & Host Streaming:** Applies `PlanManifest` over activation-wrapped paths, registers
      `StaticQuantizer` leaves in both `skip_dtype_cast` and `exact_dtype_names` (keeping exact wire dtypes under
      `dtype=` loads while updating `QArray.compute_dtype` and casting unquantized float leaves), and bounds-checks
@@ -992,6 +1004,10 @@ def validate_onnx_profile(
 `validate_onnx_profile` collects all violations in one offline pass (returning
 `OnnxProfileReport(ok, profile, opset, required_opset, issues)` with `.raise_for_issues()` raising `ValueError`):
 
+- Derives `required_opset` from lignax's `MIN_ONNX_OPSET` for the code format, the scale dtype and `block_size`, raised
+  to 24 for `float8_e8m0fnu` scales (the first opset whose `Q/DQ` schemas accept that scale type);
+  `QArray.compute_dtype` adds no floor, because a half-precision result is a `Cast` after a `DequantizeLinear` in the
+  scale dtype.
 - Rejects `implementation == "cudnn"` on any attention module and `bfloat16` `eqx.nn.Conv` / `ConvTranspose`
   (`logical_weight_dtype(conv.weight) == jnp.bfloat16`) when `opset < 22`.
 - Rejects `_FixedCodes`, `QArray(packed=True)`, unmerged `_is_peft_wrapper` on quantized models, and non-addressable
@@ -1154,9 +1170,10 @@ def verify_onnx(
 ### Alternative F: Storing Separate `"attention_sites"` and `"projection_wrappers"` Lists or Splitting `ActivationManifest` Across Repositories
 
 - **Pros:** Lists wrapped containers explicitly in `config.json` and exposes `ActivationManifest` in `lignax.plan`.
-- **Cons:** Duplicate container lists can drift from manifest entry paths (`<P>.quantizer`, `<A>.act_quant.<site>`), and
-  placing `ActivationManifest` data classes in `lignax.plan` while keeping the Equinox extractor in
-  `meristax.serialization` splits one concern across two repositories even though `lignax` has no activation containers.
+- **Cons:** Duplicate container lists can drift from manifest entry paths (`<P>.quantizer`, `<P>.output_quantizer`,
+  `<A>.act_quant.<site>`), and placing `ActivationManifest` data classes in `lignax.plan` while keeping the Equinox
+  extractor in `meristax.serialization` splits one concern across two repositories even though `lignax` has no
+  activation containers.
 - **Reason for Rejection:** Owning `"activations"` manifest extraction and reconstruction directly in
   `meristax.serialization` (reusing `lignax.QSpec.to_dict()` / `from_dict()`) eliminates cross-repo duplication and
   secondary drift surfaces.
@@ -1217,9 +1234,10 @@ def verify_onnx(
   moves a `DequantizeLinear` across `Transpose`, `Reshape`, `Squeeze`, `Unsqueeze`, `Slice`, or `MaxPool`, and session
   creation fails with `output_dtype INT8 does not match y_zero_point type UINT8` (`microsoft/onnxruntime#34457`); ORT
   1.24–1.26 load the same file. Every attention site splits heads right after a quantizer, so signed `W8A8` exports
-  would hit it. *Mitigation:* the `jax2onnx` placement rules in §1.2 leave ORT nothing to move for the first five
-  operators, so `verify_onnx` Pass B runs with default session options (no `session.qdqisint8allowed`); no Meristax
-  model feeds a quantized activation into `MaxPool`, the one remaining trigger, for which `opset=20` is the fallback.
+  (`"onnx_qdq"`; `"ort_cpu"` writes unsigned codes) would hit it. *Mitigation:* the `jax2onnx` placement rules in §1.2
+  leave ORT nothing to move for the first five operators, so `verify_onnx` Pass B runs with default session options (no
+  `session.qdqisint8allowed`); no Meristax model feeds a quantized activation into `MaxPool`, the one remaining trigger,
+  for which `opset=20` is the fallback.
 - **Per-example vs. per-batch `LSQ` gradient scaling under `jax.vmap`:** Evaluating an unbatched Meristax module inside
   `jax.vmap(model)(batch)` computes `n_group` per example rather than across `B * n_group`, scaling `LSQ`'s
   $1/\sqrt{N \cdot q_{\max}}$ step-size gradient multiplier by $\sqrt{B}$ relative to weight `LSQ`. *Mitigation:*
