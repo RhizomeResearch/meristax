@@ -128,7 +128,9 @@ and activation `QSpec`s will lower cleanly after `lignax.convert()`. During expo
 to `"plain_onnx"` otherwise. Explicit `profile="onnx_qdq"` or `"ort_cpu"` fails closed. On `Q/DQ` graphs,
 `verify_onnx(..., require_qdq_fusion=True)` parses ORT's execution profile JSON to confirm fused quantized operators
 (`MatMulIntegerToFloat`, `QLinearMatMul`, `QLinearConv`, `MatMulNBits`) while pinning
-`session.qdq_matmulnbits_accuracy_level="0"`:
+`session.qdq_matmulnbits_accuracy_level="0"`. The check passes as soon as one operator is fused, so read the report's
+`fused_quant_ops` and `float_kernel_ops` to see how much of the graph runs on integers: the second counts the `Conv`,
+`MatMul`, `Gemm` and `Einsum` kernels (and their `Fused*` forms) that still ran in floating point:
 
 ```python docs-test:requires=jax2onnx,onnx,onnx_ir,onnxruntime
 import lignax

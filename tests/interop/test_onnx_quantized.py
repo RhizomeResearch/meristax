@@ -652,6 +652,40 @@ def test_verify_onnx_synthetic_qdq_fusion_telemetry_and_hygiene(tmp_path: Path):
         require_qdq_fusion=True,
     )
     assert rep_ok.batches_tested == 2
+    assert rep_ok.float_kernel_ops == {}
+
+    # A product with a float operand beside the quantized one is reported as a float kernel
+    mixed_graph = helper.make_graph(
+        nodes=[
+            *w8a8_graph.node,
+            helper.make_node("DequantizeLinear", ["w_q", "w_scale", "w_zp"], ["w_ref"]),
+            helper.make_node("MatMul", ["x", "w_ref"], ["y_float"]),
+        ],
+        name="synthetic_mixed_kernels",
+        inputs=list(w8a8_graph.input),
+        outputs=[
+            *w8a8_graph.output,
+            helper.make_tensor_value_info("y_float", TensorProto.FLOAT, ["B", 8]),
+        ],
+        initializer=list(w8a8_graph.initializer),
+    )
+    mixed_model = helper.make_model(
+        mixed_graph, opset_imports=[helper.make_opsetid("", 21)]
+    )
+    mixed_model.ir_version = 10
+
+    def ref_mixed(_m: Any, x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return ref_w8a8(_m, x), x @ (jnp.asarray(w_q, dtype=jnp.float32) * w_scale)
+
+    rep_mixed = mxonnx.verify_onnx(
+        mixed_model,
+        dummy,
+        ref_mixed,
+        [(x_val,), (x_val[:1],)],
+        require_qdq_fusion=True,
+    )
+    assert sum(rep_mixed.fused_quant_ops.values()) == 1
+    assert rep_mixed.float_kernel_ops == {"MatMul": 1}
 
     # 2. Synthetic W4A32 block-wise MatMul (opset 21) -> MatMulNBits fusion on ORT CPU
     # K=32, N=16, block_size=16 -> W_int4 shape (32, 16), scale shape (2, 16) with axis=0, block_size=16

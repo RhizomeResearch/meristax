@@ -33,7 +33,7 @@ Public exports (lazily resolved via PEP 562 `__getattr__` in [`__init__.py`](./_
   a crash-ordered external-data pair (`<name>.onnx.data` replaced before `<name>.onnx`, emitting
   `meristax.onnx.external_data_file` only when the external payload is non-empty) via `onnx_ir.save`.
 - `OutputDiffStats(output_name, max_abs_diff, max_rel_diff, mean_abs_diff, rmse, cosine_similarity)` and
-  `OnnxVerificationReport(profile, opset, batches_tested, raw_qdq_ops, fused_quant_ops, remaining_qdq_ops, opt_off_vs_jax, opt_on_vs_opt_off)`
+  `OnnxVerificationReport(profile, opset, batches_tested, raw_qdq_ops, fused_quant_ops, float_kernel_ops, remaining_qdq_ops, opt_off_vs_jax, opt_on_vs_opt_off)`
   `[_verify.py:OutputDiffStats]` `[_verify.py:OnnxVerificationReport]`.
 - `verify_onnx(onnx_model_or_path, model, fn, sample_batches, *, providers=("CPUExecutionProvider",), rtol=None, atol=None, min_cosine_similarity=None, require_qdq_fusion=False) -> OnnxVerificationReport`
   `[_verify.py:verify_onnx]`: validates structure via path-based `onnx.checker.check_model`, warns (`UserWarning`) when
@@ -41,8 +41,9 @@ Public exports (lazily resolved via PEP 562 `__getattr__` in [`__init__.py`](./_
   (`ORT_DISABLE_ALL` vs. `eqx.filter_jit(fn)(resolve_unwrapped(model), *batch)`, default `rtol=1e-4, atol=1e-4`) and
   Pass B (`ORT_ENABLE_ALL` pinning `session.qdq_matmulnbits_accuracy_level="0"` vs. Pass A, default `1e-4` float or
   `rtol=1e-2, atol=1e-2, min_cosine_similarity=0.999` quantized), and collects ORT execution-profiler fusion telemetry
-  (`fused_quant_ops`, `remaining_qdq_ops`, bounded to the first `Session/model_run` window) into a temporary JSON file
-  removed in `finally`.
+  (`fused_quant_ops`, `float_kernel_ops` for the `Conv`/`MatMul`/`Gemm`/`Einsum` kernels that stayed in floating point
+  and their `Fused*` forms, and `remaining_qdq_ops`, bounded to the first `Session/model_run` window) into a temporary
+  JSON file removed in `finally`.
 
 ## Invariants
 

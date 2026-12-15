@@ -32,6 +32,9 @@ _FUSED_QUANT_OPS = frozenset(
         "QGemm",
     }
 )
+_FLOAT_KERNEL_OPS = frozenset(
+    {"Conv", "FusedConv", "MatMul", "FusedMatMul", "Gemm", "FusedGemm", "Einsum"}
+)
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,7 @@ class OnnxVerificationReport:
     batches_tested: int
     raw_qdq_ops: dict[str, int]
     fused_quant_ops: dict[str, int]
+    float_kernel_ops: dict[str, int]
     remaining_qdq_ops: dict[str, int]
     opt_off_vs_jax: tuple[OutputDiffStats, ...]
     opt_on_vs_opt_off: tuple[OutputDiffStats, ...]
@@ -221,11 +225,14 @@ def _check_batch_tolerances(
         )
 
 
-def _parse_ort_profile(profile_path: str) -> tuple[dict[str, int], dict[str, int]]:
+def _parse_ort_profile(
+    profile_path: str,
+) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
     with Path(profile_path).open("r", encoding="utf-8") as handle:
         events = json.load(handle)
 
     fused: Counter[str] = Counter()
+    float_kernels: Counter[str] = Counter()
     remaining_qdq: Counter[str] = Counter()
 
     # Count only the first executed run (bounded by Session/model_run) so unnamed
@@ -245,10 +252,16 @@ def _parse_ort_profile(profile_path: str) -> tuple[dict[str, int], dict[str, int
             continue
         if op_name in _FUSED_QUANT_OPS:
             fused[op_name] += 1
+        elif op_name in _FLOAT_KERNEL_OPS:
+            float_kernels[op_name] += 1
         elif op_name in _QDQ_OPS:
             remaining_qdq[op_name] += 1
 
-    return dict(sorted(fused.items())), dict(sorted(remaining_qdq.items()))
+    return (
+        dict(sorted(fused.items())),
+        dict(sorted(float_kernels.items())),
+        dict(sorted(remaining_qdq.items())),
+    )
 
 
 def verify_onnx(
@@ -391,6 +404,7 @@ def verify_onnx(
 
     run_profiler = bool(raw_qdq_ops) or require_qdq_fusion
     fused_quant_ops: dict[str, int] = {}
+    float_kernel_ops: dict[str, int] = {}
     remaining_qdq_ops: dict[str, int] = {}
     pass_b_by_out: list[list[np.ndarray]] = [[] for _ in output_names]
 
@@ -416,8 +430,8 @@ def verify_onnx(
                 profile_file = sess_b.end_profiling()
                 try:
                     if profile_file and Path(profile_file).is_file():
-                        fused_quant_ops, remaining_qdq_ops = _parse_ort_profile(
-                            profile_file
+                        fused_quant_ops, float_kernel_ops, remaining_qdq_ops = (
+                            _parse_ort_profile(profile_file)
                         )
                 finally:
                     if profile_file:
@@ -427,6 +441,7 @@ def verify_onnx(
         raise ValueError(
             "ONNX Runtime fused 0 quantized operators under ORT_ENABLE_ALL "
             f"(require_qdq_fusion=True; raw_qdq_ops={raw_qdq_ops}, "
+            f"float_kernel_ops={float_kernel_ops}, "
             f"remaining_qdq_ops={remaining_qdq_ops})."
         )
 
@@ -458,6 +473,7 @@ def verify_onnx(
         batches_tested=len(normalized_batches),
         raw_qdq_ops=raw_qdq_ops,
         fused_quant_ops=fused_quant_ops,
+        float_kernel_ops=float_kernel_ops,
         remaining_qdq_ops=remaining_qdq_ops,
         opt_off_vs_jax=opt_off_vs_jax,
         opt_on_vs_opt_off=opt_on_vs_opt_off,

@@ -1049,8 +1049,10 @@ def verify_onnx(
   `sess_options.enable_profiling = True` into a temporary file (unlinked in `finally`), parse `"cat": "Node"`
   `args["op_name"]` entries from `sess.end_profiling()` (~KB JSON regardless of model size), record `fused_quant_ops`
   across
-  `{"MatMulIntegerToFloat", "QLinearMatMul", "MatMulInteger", "QLinearConv", "ConvInteger", "MatMulNBits", "QAttention", "QGemm"}`
-  and `remaining_qdq_ops` (`QuantizeLinear` / `DequantizeLinear`, where boundary `QuantizeLinear` ops feeding
+  `{"MatMulIntegerToFloat", "QLinearMatMul", "MatMulInteger", "QLinearConv", "ConvInteger", "MatMulNBits", "QAttention", "QGemm"}`,
+  `float_kernel_ops` across `{"Conv", "FusedConv", "MatMul", "FusedMatMul", "Gemm", "FusedGemm", "Einsum"}` (the
+  products and convolutions that still run in floating point, so a test can pin integer coverage), and
+  `remaining_qdq_ops` (`QuantizeLinear` / `DequantizeLinear`, where boundary `QuantizeLinear` ops feeding
   `MatMulIntegerToFloat` remain by design), and raise `ValueError` if `require_qdq_fusion=True` and
   `sum(fused_quant_ops.values()) == 0`.
 
