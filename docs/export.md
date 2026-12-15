@@ -270,6 +270,8 @@ Some operators stay in floating point whatever the plan:
   convolution as a convolution over its input with zeros inserted between neighbours (none with a stride of one), which
   gives the same values and runs as `QLinearConv`;
 - products that export as `Einsum`;
+- a product whose result goes through `jnp.clip` or `jax.nn.relu` and then another floating-point operator: ONNX Runtime
+  1.28 keeps that `MatMul` in floating point, and runs it on integers when `jnp.maximum` clamps the result instead;
 - quantized layers that a solver loop evaluates, as in `DEQ`: their scales, kernels and biases reach the loop body as
   loop inputs, and ONNX Runtime only fuses a convolution whose scales and bias are constants.
 

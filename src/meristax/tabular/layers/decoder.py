@@ -215,7 +215,9 @@ class AttentionDecoder(eqx.Module):
         attn = softmax(scores / jnp.sqrt(self.head_dim), axis=-1)
         weights = _quantize_attention_probs(self.act_quant, attn.mean(axis=0))
         probs = weights @ one_hot
-        return jnp.log(jnp.clip(probs, min=1e-5) + 3e-5).astype(out_dtype)
+        # `maximum`, not `clip`: ONNX Runtime takes a `Clip` after a quantized product for
+        # the clamp of a quantizer and, finding none, keeps the product in floating point.
+        return jnp.log(jnp.maximum(probs, 1e-5) + 3e-5).astype(out_dtype)
 
 
 @register_decoder()

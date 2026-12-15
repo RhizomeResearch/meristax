@@ -38,6 +38,7 @@ from meristax.multimodal.models.embeddinggemma2.audio import (
 from meristax.onnx._export import _insert_zeros, _integer_transposed_convolutions
 from meristax.onnx._rounding import shift_rounding_boundaries
 from meristax.tabular.layers.attention import InContextAttention
+from meristax.tabular.layers.decoder import AttentionDecoder
 from meristax.vision.layers.attention import (
     MMSA,
     SHMA,
@@ -858,6 +859,11 @@ _ATTENTION_EXPORT_CASES = {
     "tabular_in_context": (
         lambda key: InContextAttention(16, 4, num_kv_heads_test=2, key=key),
         lambda m, x: m(x, 4, inference=True),
+        (6, 16),
+    ),
+    "tabular_decoder": (
+        lambda key: AttentionDecoder(3, 16, head_dim=8, num_heads=2, key=key),
+        lambda m, x: m(x[:4], x[4:], jnp.array([0, 1, 2, 1]), 4, inference=True),
         (6, 16),
     ),
     "audio": (
