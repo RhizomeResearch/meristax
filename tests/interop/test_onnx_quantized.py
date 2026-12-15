@@ -27,6 +27,7 @@ from onnx import TensorProto, helper
 import meristax.finetune as mxft
 import meristax.onnx as mxonnx
 import meristax.quantize as mxq
+from meristax.core._quantize import resolve_unwrapped
 from meristax.core.layers import Attention, with_attention_implementation
 from meristax.core.layers._quantize import ActQuantized
 from meristax.finetune.peft.lora import LoRAConfig, apply_lora
@@ -34,6 +35,7 @@ from meristax.multimodal.models.embeddinggemma2.audio import (
     AudioAttention,
     AudioRelPositionalEncoding,
 )
+from meristax.onnx._export import _insert_zeros, _integer_transposed_convolutions
 from meristax.tabular.layers.attention import InContextAttention
 from meristax.vision.layers.attention import (
     MMSA,
@@ -651,6 +653,132 @@ def test_one_sided_input_after_relu_lets_the_convolution_before_it_fuse():
     # that reads it has its zero point at the lowest code, which the unsigned site gives.
     assert integer_convs("auto") == 1
     assert integer_convs("symmetric_only") == 0
+
+
+class _Upsampler(eqx.Module):
+    stem: eqx.nn.Conv2d
+    up: eqx.nn.ConvTranspose2d
+    out: eqx.nn.Conv2d
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        return self.out(jax.nn.relu(self.up(jax.nn.relu(self.stem(x)))))
+
+
+def _upsample_batch(m: Any, x: jax.Array) -> jax.Array:
+    return jax.vmap(m)(x)
+
+
+def _quantized_upsampler(**transposed: Any) -> Any:
+    """Quantize every kernel, input and convolution result of a small upsampler."""
+    model = _Upsampler(
+        eqx.nn.Conv2d(3, 8, 3, padding=1, key=jr.PRNGKey(51)),
+        eqx.nn.ConvTranspose2d(8, 8, key=jr.PRNGKey(52), **transposed),
+        eqx.nn.Conv2d(8, 4, 3, padding=1, key=jr.PRNGKey(53)),
+    )
+    w8 = lignax.convert(
+        lignax.prepare(
+            model,
+            mxq.weight_plan(
+                model, lignax.presets.w8_per_channel, min_in_features=1, allow_conv=True
+            ),
+        )
+    )
+    assert isinstance(w8.up.weight, lignax.QArray)
+    plan = mxq.activation_plan(
+        w8, lignax.presets.a8_static_per_tensor, include_conv_outputs=True
+    )
+    assert {"up.quantizer", "up.output_quantizer"} <= {s.path for s in plan.sites}
+    cal_x = jr.normal(jr.PRNGKey(54), (4, 3, 8, 8))
+    w8a8, _ = mxq.calibrate_activations(
+        w8, plan, _upsample_batch, [(cal_x,)], mode="static"
+    )
+    return w8a8
+
+
+_TRANSPOSED_CASES: dict[str, dict[str, Any]] = {
+    "even_kernel": {"kernel_size": 4, "stride": 2, "padding": 1},
+    "output_padding": {
+        "kernel_size": 3,
+        "stride": 2,
+        "padding": 1,
+        "output_padding": 1,
+    },
+    "grouped_dilated": {
+        "kernel_size": 3,
+        "stride": (2, 3),
+        "padding": ((0, 1), (2, 0)),
+        "dilation": 2,
+        "groups": 4,
+    },
+    "unit_stride": {"kernel_size": 3, "stride": 1, "padding": 1},
+}
+
+
+def test_zero_insertion_matches_interior_padding():
+    x = jr.normal(jr.PRNGKey(55), (3, 4, 5))
+    expected = jax.lax.pad(x, 0.0, [(0, 0, 0), (0, 0, 1), (0, 0, 2)])
+    assert jnp.array_equal(_insert_zeros(x, (2, 3)), expected)
+    assert _insert_zeros(x, (1, 1)) is x
+
+
+@pytest.mark.parametrize("case", sorted(_TRANSPOSED_CASES))
+def test_ort_cpu_form_of_a_transposed_convolution_keeps_its_values(case: str):
+    w8a8 = _quantized_upsampler(**_TRANSPOSED_CASES[case])
+    rewritten = _integer_transposed_convolutions(w8a8)
+    assert isinstance(w8a8.up.layer, eqx.nn.ConvTranspose)
+    assert isinstance(rewritten.up.layer, eqx.nn.Conv)
+    assert jnp.array_equal(
+        rewritten.up.layer.weight.values, w8a8.up.layer.weight.values
+    )
+    x = jr.normal(jr.PRNGKey(56), (2, 3, 8, 8))
+    expected = _upsample_batch(resolve_unwrapped(w8a8), x)
+    actual = _upsample_batch(resolve_unwrapped(rewritten), x)
+    assert actual.shape == expected.shape
+    assert jnp.allclose(actual, expected, rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "kept",
+    [
+        {"kernel_size": 2, "stride": 2, "padding": "SAME"},
+        {"kernel_size": 2, "stride": 2, "padding": 2},
+    ],
+    ids=["same_padding", "cropping_padding"],
+)
+def test_ort_cpu_form_leaves_other_transposed_convolutions_alone(kept: dict[str, Any]):
+    w8a8 = _quantized_upsampler(**kept)
+    assert _integer_transposed_convolutions(w8a8).up is w8a8.up
+
+
+@requires_qdq_plugins
+@pytest.mark.parametrize("case", sorted(_TRANSPOSED_CASES))
+def test_transposed_convolution_runs_on_an_integer_kernel_in_the_ort_cpu_profile(
+    case: str,
+):
+    w8a8 = _quantized_upsampler(**_TRANSPOSED_CASES[case])
+    batches = [
+        (np.asarray(jr.normal(jr.PRNGKey(seed), (rows, 3, 8, 8)), dtype=np.float32),)
+        for seed, rows in ((57, 2), (58, 3))
+    ]
+
+    def kernels(profile: str) -> tuple[dict[str, int], dict[str, int]]:
+        proto = mxonnx.export_onnx(
+            w8a8,
+            _upsample_batch,
+            inputs=[jax.ShapeDtypeStruct(("B", 3, 8, 8), jnp.float32)],
+            profile=profile,
+            opset=21,
+        )
+        # An integer convolution rounds on its own grid, so its result can move by one code.
+        report = mxonnx.verify_onnx(proto, w8a8, _upsample_batch, batches, atol=5e-2)
+        return report.fused_quant_ops, report.float_kernel_ops
+
+    # ONNX Runtime has no integer ConvTranspose, so only the convolution form fuses. With a
+    # stride of one the layer already exports as a Conv, which fuses under neither profile
+    # unless it is written as one.
+    float_form = "Conv" if case == "unit_stride" else "ConvTranspose"
+    assert kernels("ort_cpu") == ({"QLinearConv": 3}, {})
+    assert kernels("onnx_qdq") == ({"QLinearConv": 2}, {float_form: 1})
 
 
 def _audio_attention(attn: AudioAttention, x: jax.Array) -> jax.Array:

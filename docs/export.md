@@ -132,7 +132,7 @@ fuses a signed activation only while a single operator reads it; results do not 
 (`MatMulIntegerToFloat`, `QLinearMatMul`, `QLinearConv`, `MatMulNBits`) while pinning
 `session.qdq_matmulnbits_accuracy_level="0"`. The check passes as soon as one operator is fused, so read the report's
 `fused_quant_ops` and `float_kernel_ops` to see how much of the graph runs on integers: the second counts the `Conv`,
-`MatMul`, `Gemm` and `Einsum` kernels (and their `Fused*` forms) that still ran in floating point:
+`ConvTranspose`, `MatMul`, `Gemm` and `Einsum` kernels (and their `Fused*` forms) that still ran in floating point:
 
 ```python docs-test:requires=jax2onnx,onnx,onnx_ir,onnxruntime
 import lignax
@@ -239,7 +239,11 @@ assert set(full_report.fused_quant_ops) == {"MatMulIntegerToFloat", "QLinearConv
 Some operators stay in floating point whatever the plan:
 
 - attention layers without quantizer slots, which `explain_activations` lists as `unsupported_attention`;
-- `ConvTranspose` and `WeightNormLinear` layers, which it lists as `unsupported_module`;
+- `WeightNormLinear` layers, which it lists as `unsupported_module`;
+- transposed convolutions outside `profile="ort_cpu"`, and under it those with `"SAME"` or circular padding, or with a
+  padding wider than the kernel reaches: ONNX Runtime has no integer `ConvTranspose`, so `ort_cpu` exports a transposed
+  convolution as a convolution over its input with zeros inserted between neighbours (none with a stride of one), which
+  gives the same values and runs as `QLinearConv`;
 - products that export as `Einsum`;
 - quantized layers that a solver loop evaluates, as in `DEQ`: their scales, kernels and biases reach the loop body as
   loop inputs, and ONNX Runtime only fuses a convolution whose scales and bias are constants.

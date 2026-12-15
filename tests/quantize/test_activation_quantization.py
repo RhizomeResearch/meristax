@@ -1246,7 +1246,7 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
         stripped(img, inference=True), vit(img, inference=True), atol=1e-6
     )
 
-    # 4. Conv granularity adaptation, grouped conv, ConvTranspose/WeightNormLinear/non-consolidated attn.
+    # 4. Conv granularity adaptation, grouped and transposed conv, WeightNormLinear/non-consolidated attn.
     class _MixedMod(eqx.Module):
         conv2d: eqx.nn.Conv2d
         dwconv: eqx.nn.Conv2d
@@ -1297,7 +1297,7 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
     m_report = mxq.explain_activations(mixed, mixed_plan)
     m_skipped = dict(m_report.skipped)
     assert "dwconv.quantizer" not in m_skipped
-    assert m_skipped["deconv.quantizer"] == "unsupported_module"
+    assert "deconv.quantizer" in m_by_path and "deconv.quantizer" not in m_skipped
 
     # Convolution result sites are opt-in and exist exactly where the conv input is selected.
     assert all(site.kind != "output" for site in mixed_plan.sites)
@@ -1311,16 +1311,16 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
         for path, site in o_by_path.items()
         if site.kind == "input"
         and isinstance(
-            functools.reduce(getattr, path.split(".")[:-1], mixed), eqx.nn.Conv
+            functools.reduce(getattr, path.split(".")[:-1], mixed),
+            (eqx.nn.Conv, eqx.nn.ConvTranspose),
         )
     }
-    assert {"conv2d.", "dwconv."} <= conv_inputs
+    assert {"conv2d.", "dwconv.", "deconv."} <= conv_inputs
     assert {
         path.removesuffix("output_quantizer")
         for path, site in o_by_path.items()
         if site.kind == "output"
     } == conv_inputs
-    assert "deconv.output_quantizer" not in o_by_path
     # The result of a conv is two-sided even when its input follows a one-sided activation.
     out_site = o_by_path["conv2d.output_quantizer"]
     assert out_site.asymmetry_reason == "two_sided"
@@ -1342,6 +1342,11 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
     site_q = lignax.DynamicQuantizer(spec=out_site.spec)
     assert jnp.allclose(
         out_prepared.conv2d(feat), site_q(mixed.conv2d(site_q(feat))), atol=1e-6
+    )
+    deconv_q = lignax.DynamicQuantizer(spec=o_by_path["deconv.quantizer"].spec)
+    assert o_by_path["deconv.output_quantizer"].spec == deconv_q.spec
+    assert jnp.allclose(
+        out_prepared.deconv(feat), deconv_q(mixed.deconv(deconv_q(feat))), atol=1e-6
     )
     out_report = mxq.explain_activations(out_prepared, out_plan)
     assert {s.path for s in out_report.matched} == set(o_by_path)

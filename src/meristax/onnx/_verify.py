@@ -33,7 +33,16 @@ _FUSED_QUANT_OPS = frozenset(
     }
 )
 _FLOAT_KERNEL_OPS = frozenset(
-    {"Conv", "FusedConv", "MatMul", "FusedMatMul", "Gemm", "FusedGemm", "Einsum"}
+    {
+        "Conv",
+        "FusedConv",
+        "ConvTranspose",
+        "MatMul",
+        "FusedMatMul",
+        "Gemm",
+        "FusedGemm",
+        "Einsum",
+    }
 )
 
 

@@ -158,10 +158,11 @@ def weight_plan(
 ) -> lignax.QuantPlan:
     """Build a modality-agnostic ``lignax.QuantPlan`` selecting safe projection weights.
 
-    Matches ``eqx.nn.Linear.weight`` (plus ``eqx.nn.Conv.weight``, grouped or not, when
-    ``allow_conv=True``), excluding norms, biases, SSM dynamics, layer scales, buffers,
-    PEFT adapters, ``ConvTranspose``, ``WeightNormLinear``, and (by default) heads and
-    embeddings. Paths are grouped by adapted ``QSpec`` into compact JSON-serializable rules.
+    Matches ``eqx.nn.Linear.weight`` (plus ``eqx.nn.Conv.weight`` and
+    ``eqx.nn.ConvTranspose.weight``, grouped or not, when ``allow_conv=True``), excluding
+    norms, biases, SSM dynamics, layer scales, buffers, PEFT adapters, ``WeightNormLinear``,
+    and (by default) heads and embeddings. Paths are grouped by adapted ``QSpec`` into
+    compact JSON-serializable rules.
 
     Raises:
         ValueError: If *min_in_features* is not a positive integer, *model* already holds
@@ -215,14 +216,14 @@ def weight_plan(
             continue
 
         owner = ancestors[-1]
-        if isinstance(owner, (eqx.nn.ConvTranspose, WeightNormLinear)):
+        if isinstance(owner, WeightNormLinear):
             reasons["unsupported_module"] += 1
             continue
 
         if isinstance(owner, eqx.nn.Linear):
             in_features = int(owner.in_features)
             is_conv = False
-        elif isinstance(owner, eqx.nn.Conv):
+        elif isinstance(owner, (eqx.nn.Conv, eqx.nn.ConvTranspose)):
             if not allow_conv:
                 reasons["conv_disabled"] += 1
                 continue

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import jax.tree_util as jtu
 
@@ -20,10 +21,12 @@ from meristax._io import atomic_file
 from meristax.core._quantize import (
     extract_quantization_fingerprint,
     has_quantized_nodes,
+    is_act_quant_wrapper,
     is_qarray,
     is_static_quantizer,
     resolve_unwrapped,
 )
+from meristax.core.layers._quantize import ActQuantized
 from meristax.core.paths import tensor_name
 
 from ._profiles import OnnxProfileName, validate_onnx_profile
@@ -159,6 +162,115 @@ def _unsigned_activation_codes[M: eqx.Module](model: M) -> M:
     return jtu.tree_map(to_unsigned, model, is_leaf=is_static_quantizer)
 
 
+def _insert_zeros(x: jax.Array, stride: tuple[int, ...]) -> jax.Array:
+    """Put ``stride - 1`` zeros between neighbours along each spatial axis of ``x``."""
+    for axis, step in enumerate(stride, start=1):
+        if step == 1:
+            continue
+        size = x.shape[axis]
+        widths = [(0, 0)] * (x.ndim + 1)
+        widths[axis + 1] = (0, step - 1)
+        spread = jnp.pad(jnp.expand_dims(x, axis + 1), widths)
+        spread = spread.reshape(*x.shape[:axis], size * step, *x.shape[axis + 1 :])
+        x = jax.lax.slice_in_dim(spread, 0, (size - 1) * step + 1, axis=axis)
+    return x
+
+
+class _ZeroInserted(ActQuantized):
+    """Quantize and convolve an input after putting zeros between its neighbours."""
+
+    stride: tuple[int, ...] = eqx.field(static=True)
+
+    def __init__(
+        self,
+        layer: eqx.nn.Conv,
+        quantizer: Any,
+        output_quantizer: Any,
+        stride: tuple[int, ...],
+    ) -> None:
+        super().__init__(layer, quantizer, output_quantizer)
+        self.stride = stride
+
+    def __call__(self, x: jax.Array, *args: Any, **kwargs: Any) -> Any:
+        return super().__call__(_insert_zeros(x, self.stride), *args, **kwargs)
+
+
+def _as_convolution(layer: eqx.nn.ConvTranspose) -> eqx.nn.Conv | None:
+    """Return the convolution that ``layer`` applies to its zero-filled input.
+
+    ``"SAME"`` padding depends on the stride and circular padding wraps the
+    input, so those layers have no such convolution here; neither has one whose
+    padding crops the zero-filled input.
+    """
+    if layer.padding_mode != "ZEROS":
+        return None
+    if isinstance(layer.padding, str):
+        if layer.padding != "VALID":
+            return None
+        edges: Sequence[tuple[int, int]] = ((0, 0),) * layer.num_spatial_dims
+    else:
+        edges = layer.padding
+    # Relationship 14 of https://arxiv.org/abs/1603.07285, as in equinox.
+    padding = tuple(
+        (dilation * (size - 1) - low, dilation * (size - 1) - high + extra)
+        for dilation, size, extra, (low, high) in zip(
+            layer.dilation, layer.kernel_size, layer.output_padding, edges, strict=True
+        )
+    )
+    if any(amount < 0 for pair in padding for amount in pair):
+        return None
+    conv = eqx.nn.Conv(
+        layer.num_spatial_dims,
+        layer.in_channels,
+        layer.out_channels,
+        layer.kernel_size,
+        padding=padding,
+        dilation=layer.dilation,
+        groups=layer.groups,
+        use_bias=layer.use_bias,
+        key=jax.random.key(0),
+    )
+    replaced = (
+        (lambda c: (c.weight, c.bias)) if layer.use_bias else (lambda c: (c.weight,))
+    )
+    values = (layer.weight, layer.bias) if layer.use_bias else (layer.weight,)
+    return eqx.tree_at(replaced, conv, values)
+
+
+def _integer_transposed_convolutions[M: eqx.Module](model: M) -> M:
+    """Give transposed convolutions the form ONNX Runtime runs on integers.
+
+    ONNX Runtime has no integer kernel for ``ConvTranspose``. A transposed
+    convolution is a convolution over its input with zeros between neighbours,
+    and a quantizer maps zero to zero, so quantizing after the zeros are
+    inserted gives the same values and leaves a plain ``Conv`` between two
+    quantizers, which fuses into ``QLinearConv``. With a stride of one there
+    are no zeros to insert and the layer is that convolution. Only a layer with
+    quantized input, kernel and result can use the integer kernel; the others
+    keep their own lowering.
+    """
+
+    def rewrite(node: Any) -> Any:
+        if type(node) is not ActQuantized:
+            return node
+        layer = node.layer
+        if not (
+            isinstance(layer, eqx.nn.ConvTranspose)
+            and is_qarray(layer.weight)
+            and is_static_quantizer(node.quantizer)
+            and is_static_quantizer(node.output_quantizer)
+        ):
+            return node
+        conv = _as_convolution(layer)
+        if conv is None:
+            return node
+        if all(step == 1 for step in layer.stride):
+            return ActQuantized(conv, node.quantizer, node.output_quantizer)
+        return _ZeroInserted(conv, node.quantizer, node.output_quantizer, layer.stride)
+
+    return jtu.tree_map(rewrite, model, is_leaf=is_act_quant_wrapper)
+
+
 def export_onnx(
     model: eqx.Module,
     fn: Callable[..., Any],
@@ -254,7 +366,7 @@ def export_onnx(
         import lignax
 
         traced_model = (
-            _unsigned_activation_codes(model)
+            _integer_transposed_convolutions(_unsigned_activation_codes(model))
             if resolved_profile == "ort_cpu"
             else model
         )

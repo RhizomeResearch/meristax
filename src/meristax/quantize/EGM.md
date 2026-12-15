@@ -11,27 +11,27 @@ or `lignax`.
 ## Interface
 
 - `weight_plan(model, spec, *, target=None, min_in_features=64, allow_conv=False, include_head=False, include_embeddings=False, tagger=None) -> lignax.QuantPlan`
-  `[_plan.py:weight_plan]`: selects safe `eqx.nn.Linear.weight` leaves (plus `eqx.nn.Conv.weight` leaves, grouped or
-  not, when `allow_conv=True`), adapts per-output-channel `Channel((-1,))` specs to
-  `Channel(tuple(range(-(ndim - 1), 0)))` on `ndim > 2` convolutions while skipping spatial `Block`/`Block2D` scales,
-  escapes literal glob metacharacters in Lignax canonical paths, and groups matched paths by adapted `QSpec` into
-  compact JSON-serializable `lignax.Rule` entries. Guards on `has_quantized_weights(model)` so it can run after
-  `prepare_activations` (bidirectional `W <-> A` order-invariance).
+  `[_plan.py:weight_plan]`: selects safe `eqx.nn.Linear.weight` leaves (plus `eqx.nn.Conv.weight` and
+  `eqx.nn.ConvTranspose.weight` leaves, grouped or not, when `allow_conv=True`; both store `(out, in / groups, *k)`),
+  adapts per-output-channel `Channel((-1,))` specs to `Channel(tuple(range(-(ndim - 1), 0)))` on `ndim > 2` convolutions
+  while skipping spatial `Block`/`Block2D` scales, escapes literal glob metacharacters in Lignax canonical paths, and
+  groups matched paths by adapted `QSpec` into compact JSON-serializable `lignax.Rule` entries. Guards on
+  `has_quantized_weights(model)` so it can run after `prepare_activations` (bidirectional `W <-> A` order-invariance).
 - `ActivationSite(path, kind, spec, asymmetry_reason)`, `ActivationPlan(sites, asymmetry)`, and
   `ActivationPlanReport(matched, skipped)` `[_act_plan.py]`: frozen dataclasses describing planned activation sites.
   `kind` is `"input"`, `"output"`, `"q"`, `"k"`, `"v"` or `"probs"`, with paths `<module>.quantizer`,
   `<module>.output_quantizer` and `<attention>.act_quant.<site>`.
 - `activation_plan(model, spec, *, target=None, allow_conv=True, include_head=False, include_embeddings=False, include_attention_probs=True, include_qkv_inputs=False, include_conv_outputs=False, asymmetry="auto", min_in_features=1, tagger=None) -> ActivationPlan`
-  `[_act_plan.py:activation_plan]`: targets `eqx.nn.Linear` / `eqx.nn.Conv` projection inputs (unwrapping
-  `_act_quant_target_attr` such as `ClippableLinear.linear` and wrapping projection-level PEFT wrappers while descending
-  through block/attention/root PEFT wrappers) and attention `act_quant.{q,k,v,probs}` sites on every module with an
-  `act_quant` field; with `include_conv_outputs=True` also the result of every `eqx.nn.Conv` whose input site is
-  selected (`<module>.output_quantizer`, kept two-sided), and with `include_qkv_inputs=True` the result of every
-  projection that its parent names in `_product_operand_children()` (`AudioAttention.relative_k_proj`, same path, skip
-  reasons `qkv_inputs_disabled` / `qkv_inputs_excluded`); adapts channels-first `Conv` specs; rewrites integer symmetry
-  and `spec.range` (`AbsMax <-> MinMax`, `Learned(init="absmax" | None) <-> Learned(init="minmax")`) via
-  `_one_sided_input_children()` when `asymmetry="auto"`; and raises `ValueError` summarizing filter reasons on 0
-  matches.
+  `[_act_plan.py:activation_plan]`: targets `eqx.nn.Linear` / `eqx.nn.Conv` / `eqx.nn.ConvTranspose` projection inputs
+  (unwrapping `_act_quant_target_attr` such as `ClippableLinear.linear` and wrapping projection-level PEFT wrappers
+  while descending through block/attention/root PEFT wrappers) and attention `act_quant.{q,k,v,probs}` sites on every
+  module with an `act_quant` field; with `include_conv_outputs=True` also the result of every `eqx.nn.Conv` /
+  `eqx.nn.ConvTranspose` whose input site is selected (`<module>.output_quantizer`, kept two-sided), and with
+  `include_qkv_inputs=True` the result of every projection that its parent names in `_product_operand_children()`
+  (`AudioAttention.relative_k_proj`, same path, skip reasons `qkv_inputs_disabled` / `qkv_inputs_excluded`); adapts
+  channels-first `Conv` specs; rewrites integer symmetry and `spec.range` (`AbsMax <-> MinMax`,
+  `Learned(init="absmax" | None) <-> Learned(init="minmax")`) via `_one_sided_input_children()` when `asymmetry="auto"`;
+  and raises `ValueError` summarizing filter reasons on 0 matches.
 - `explain_activations(model, plan, *, tagger=None) -> ActivationPlanReport` (skip reasons include
   `conv_outputs_excluded` for an unselected convolution result and `unsupported_attention` for a module whose class name
   contains `attention`, that declares no `act_quant` field and that contains no other module named so),

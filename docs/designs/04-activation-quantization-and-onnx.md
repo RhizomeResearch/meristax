@@ -812,17 +812,18 @@ v (pre-padding in sliding attn) ─► [act_quant.v] ─┴──► einsum(prob
     `include_qkv_inputs=False` (avoiding redundant quantization after `qkv` projection unless post-RoPE quantization is
     requested), and raises `ValueError` summarizing filter reasons on 0 matches.
   - `include_conv_outputs=True` adds an `"output"` site (`<module>.output_quantizer`) on the result of every
-    `eqx.nn.Conv` whose input site is selected: the same filters apply to both, so a result site never exists without
-    its input site. The result is two-sided whatever produced the input, so `"auto"` keeps the caller's symmetric `spec`
-    there. The switch defaults to `False` because the extra quantizer costs accuracy and only pays off for runtimes that
-    need both sides quantized (ONNX Runtime's `QLinearConv`).
+    `eqx.nn.Conv` / `eqx.nn.ConvTranspose` whose input site is selected: the same filters apply to both, so a result
+    site never exists without its input site. The result is two-sided whatever produced the input, so `"auto"` keeps the
+    caller's symmetric `spec` there. The switch defaults to `False` because the extra quantizer costs accuracy and only
+    pays off for runtimes that need both sides quantized (ONNX Runtime's `QLinearConv`).
   - `include_qkv_inputs=True` adds the same `"output"` site on a projection that its parent names in
     `_product_operand_children(self) -> tuple[str, ...]`: the result is an operand of a product, like `q`, `k` and `v`,
     and is reported as `qkv_inputs_disabled` / `qkv_inputs_excluded` otherwise.
-  - Adapts channels-first `eqx.nn.Conv` `(C, *spatial)` (`ndim = num_spatial_dims + 1`): maps dynamic `per_token()`
-    (`Channel(reduce_axes=(-1,))`) to per-spatial-position channel reduction `Channel(reduce_axes=(-ndim,))`, keeps
-    `Tensor()`, accepts static/learned per-channel `Channel(reduce_axes=tuple(range(-(ndim - 1), 0)))`, and skips
-    incompatible `Block`/`Block2D`/`Channel` specs with recorded filter reasons.
+  - Adapts channels-first `eqx.nn.Conv` / `eqx.nn.ConvTranspose` `(C, *spatial)` (`ndim = num_spatial_dims + 1`): maps
+    dynamic `per_token()` (`Channel(reduce_axes=(-1,))`) to per-spatial-position channel reduction
+    `Channel(reduce_axes=(-ndim,))`, keeps `Tensor()`, accepts static/learned per-channel
+    `Channel(reduce_axes=tuple(range(-(ndim - 1), 0)))`, and skips incompatible `Block`/`Block2D`/`Channel` specs with
+    recorded filter reasons.
   - Rewrites `spec.range` deterministically whenever `asymmetry` flips `symmetric` (across dynamic, static, and learned
     presets): `AbsMax <-> MinMax`, `Learned(init="absmax" | None) <-> Learned(init="minmax")` (resolving `init=None`
     explicitly to `"minmax"` or `"absmax"` on symmetry flips), `Fixed` unchanged, raising `ValueError` on incompatible
@@ -1058,7 +1059,13 @@ def export_onnx(
    `StaticQuantizer` (scale `s`, zero point `z`) is replaced by the unsigned asymmetric one with scale `s` and zero
    point `z + 128`: the same grid, so results do not change, and a pair that ONNX Runtime fuses whatever reads it (a
    default session fuses a signed pair only while one operator reads it). `"onnx_qdq"` keeps signed codes for engines
-   that expect symmetric `int8`. The fingerprint below still describes the caller's model.
+   that expect symmetric `int8`. Under `"ort_cpu"` too, an `ActQuantized(eqx.nn.ConvTranspose)` whose input, kernel and
+   result are quantized is replaced by the convolution that equals it: zeros are inserted between neighbouring input
+   positions (none with a stride of one), the input quantizer runs after the insertion (it maps zero to zero, so the
+   values are the same), and a stride-1 `eqx.nn.Conv` with the same kernel and padding `d (k - 1) - p` reads the result.
+   ONNX Runtime has no integer `ConvTranspose`; this form fuses into `QLinearConv`. Layers with `"SAME"` or circular
+   padding, or with a padding that would crop the zero-filled input, keep `ConvTranspose`. The fingerprint below still
+   describes the caller's model.
 1. **Canonical provenance `metadata_props`:** Stamp `meristax.version`, `meristax.jax2onnx_version`,
    `meristax.model_class`, `meristax.onnx.profile` (resolved name), `meristax.onnx.lowering_mode`,
    `meristax.onnx.opset`, and—when quantized—`meristax.lignax_version` and `meristax.quantization.fingerprint`
@@ -1105,11 +1112,11 @@ def verify_onnx(
   `args["op_name"]` entries from `sess.end_profiling()` (~KB JSON regardless of model size), record `fused_quant_ops`
   across
   `{"MatMulIntegerToFloat", "QLinearMatMul", "MatMulInteger", "QLinearConv", "ConvInteger", "MatMulNBits", "QAttention", "QGemm"}`,
-  `float_kernel_ops` across `{"Conv", "FusedConv", "MatMul", "FusedMatMul", "Gemm", "FusedGemm", "Einsum"}` (the
-  products and convolutions that still run in floating point, so a test can pin integer coverage), and
-  `remaining_qdq_ops` (`QuantizeLinear` / `DequantizeLinear`, where boundary `QuantizeLinear` ops feeding
-  `MatMulIntegerToFloat` remain by design), and raise `ValueError` if `require_qdq_fusion=True` and
-  `sum(fused_quant_ops.values()) == 0`.
+  `float_kernel_ops` across
+  `{"Conv", "FusedConv", "ConvTranspose", "MatMul", "FusedMatMul", "Gemm", "FusedGemm", "Einsum"}` (the products and
+  convolutions that still run in floating point, so a test can pin integer coverage), and `remaining_qdq_ops`
+  (`QuantizeLinear` / `DequantizeLinear`, where boundary `QuantizeLinear` ops feeding `MatMulIntegerToFloat` remain by
+  design), and raise `ValueError` if `require_qdq_fusion=True` and `sum(fused_quant_ops.values()) == 0`.
 
 ### Consolidated Public API Surface Across Packages
 

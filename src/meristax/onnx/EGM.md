@@ -29,11 +29,15 @@ Public exports (lazily resolved via PEP 562 `__getattr__` in [`__init__.py`](./_
   `fn(model, *inputs)` via `jax.tree_util.Partial`, lifting deduplicated non-empty `QArray.values` via
   `jax2onnx.StateInput(..., overridable=False)` with `allow_unused_state=True` strictly under `mode="qdq"`, exports
   signed full-range 8-bit `StaticQuantizer` activations as `uint8` on the same grid (zero point + 128) under
-  `profile="ort_cpu"` so that ONNX Runtime fuses them whatever reads them, stamps canonical `meristax.*` provenance on
-  `ir_model.metadata_props`, recursively sums constant tensor bytes across initializers, attributes, subgraphs, and
-  functions, and writes either a single file via `meristax._io.atomic_file` or a crash-ordered external-data pair
-  (`<name>.onnx.data` replaced before `<name>.onnx`, emitting `meristax.onnx.external_data_file` only when the external
-  payload is non-empty) via `onnx_ir.save`.
+  `profile="ort_cpu"` so that ONNX Runtime fuses them whatever reads them, under the same profile replaces an
+  `ActQuantized(eqx.nn.ConvTranspose)` whose input, kernel and result are quantized by the equal convolution over the
+  zero-filled input (`_integer_transposed_convolutions`: any stride, zero padding only, not `"SAME"`, no cropping
+  padding; quantizing after the zeros are inserted is exact because a quantizer maps zero to zero) since ONNX Runtime
+  has no integer `ConvTranspose`, stamps canonical `meristax.*` provenance on `ir_model.metadata_props`, recursively
+  sums constant tensor bytes across initializers, attributes, subgraphs, and functions, and writes either a single file
+  via `meristax._io.atomic_file` or a crash-ordered external-data pair (`<name>.onnx.data` replaced before
+  `<name>.onnx`, emitting `meristax.onnx.external_data_file` only when the external payload is non-empty) via
+  `onnx_ir.save`.
 - `OutputDiffStats(output_name, max_abs_diff, max_rel_diff, mean_abs_diff, rmse, cosine_similarity)` and
   `OnnxVerificationReport(profile, opset, batches_tested, raw_qdq_ops, fused_quant_ops, float_kernel_ops, remaining_qdq_ops, opt_off_vs_jax, opt_on_vs_opt_off)`
   `[_verify.py:OutputDiffStats]` `[_verify.py:OnnxVerificationReport]`.
@@ -43,10 +47,10 @@ Public exports (lazily resolved via PEP 562 `__getattr__` in [`__init__.py`](./_
   (`ORT_DISABLE_ALL` vs. `eqx.filter_jit(fn)(resolve_unwrapped(model), *batch)`, default `rtol=1e-4, atol=1e-4`) and
   Pass B (`ORT_ENABLE_ALL` pinning `session.qdq_matmulnbits_accuracy_level="0"` vs. Pass A, default `1e-4` float or
   `rtol=1e-2, atol=1e-2, min_cosine_similarity=0.999` quantized), and collects ORT execution-profiler fusion telemetry
-  (`fused_quant_ops`, `float_kernel_ops` for the `Conv`/`MatMul`/`Gemm`/`Einsum` kernels that stayed in floating point
-  and their `Fused*` forms, and `remaining_qdq_ops`, bounded to the first `Session/model_run` window; all three stay
-  `{}` when the graph has no `Q/DQ` node and `require_qdq_fusion=False`, because the profiler does not run) into a
-  temporary JSON file removed in `finally`.
+  (`fused_quant_ops`, `float_kernel_ops` for the `Conv`/`ConvTranspose`/`MatMul`/`Gemm`/`Einsum` kernels that stayed in
+  floating point and their `Fused*` forms, and `remaining_qdq_ops`, bounded to the first `Session/model_run` window; all
+  three stay `{}` when the graph has no `Q/DQ` node and `require_qdq_fusion=False`, because the profiler does not run)
+  into a temporary JSON file removed in `finally`.
 
 ## Invariants
 

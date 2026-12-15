@@ -53,6 +53,8 @@ _PROJECTION_SLOTS: dict[ActivationSiteKind, str] = {
     "output": "output_quantizer",
 }
 _LEAF_TREEDEF = jtu.tree_structure(0)
+# Both store their kernel as ``(out, in / groups, *spatial)`` and read channels-first inputs.
+_CONV_TYPES = (eqx.nn.Conv, eqx.nn.ConvTranspose)
 
 
 @dataclass(frozen=True)
@@ -148,7 +150,7 @@ def _get_at_path(tree: Any, path: Path) -> Any:
 def _projection_candidates(
     key_path: tuple[Any, ...],
     node: Any,
-    inner: eqx.nn.Linear | eqx.nn.Conv,
+    inner: eqx.nn.Linear | eqx.nn.Conv | eqx.nn.ConvTranspose,
     *,
     one_sided: bool,
     product_operand: bool,
@@ -160,7 +162,7 @@ def _projection_candidates(
     an operand of a product in its parent.
     """
     module_path = key_path_to_path(key_path)
-    is_conv = isinstance(inner, eqx.nn.Conv)
+    is_conv = isinstance(inner, _CONV_TYPES)
     input_site = _Candidate(
         key_path=key_path,
         module_path=module_path,
@@ -212,7 +214,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
         if is_act_quant_wrapper(node):
             module_path = key_path_to_path(key_path)
             inner = _unwrap_layer(node)
-            is_conv = isinstance(inner, eqx.nn.Conv)
+            is_conv = isinstance(inner, _CONV_TYPES)
             has_output_site = is_conv or product_operand
             for kind in ("input", "output") if has_output_site else ("input",):
                 candidates.append(
@@ -250,7 +252,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
 
         if is_peft_wrapper(node):
             inner = _unwrap_layer(node)
-            if isinstance(inner, (eqx.nn.Linear, eqx.nn.Conv)):
+            if isinstance(inner, (eqx.nn.Linear, *_CONV_TYPES)):
                 candidates.extend(
                     _projection_candidates(
                         key_path,
@@ -285,7 +287,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
                 )
             return
 
-        if isinstance(node, (eqx.nn.ConvTranspose, WeightNormLinear)):
+        if isinstance(node, WeightNormLinear):
             module_path = key_path_to_path(key_path)
             candidates.append(
                 _Candidate(
@@ -295,7 +297,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
                     kind="input",
                     node=node,
                     inner=node,
-                    is_conv=isinstance(node, eqx.nn.ConvTranspose),
+                    is_conv=False,
                     conv_ndim=None,
                     in_features=None,
                     one_sided=one_sided,
@@ -304,7 +306,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
             )
             return
 
-        if isinstance(node, (eqx.nn.Linear, eqx.nn.Conv)):
+        if isinstance(node, (eqx.nn.Linear, *_CONV_TYPES)):
             candidates.extend(
                 _projection_candidates(
                     key_path,

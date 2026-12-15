@@ -45,7 +45,7 @@ Importing `meristax` or running pure-float models never imports `lignax`; quanti
 `mxq.weight_plan(model, spec, ...)` bridges Meristax's semantic taggers and `TargetSpec` selectors to a declarative
 `lignax.QuantPlan`. By default it targets 2-D `eqx.nn.Linear` weights while skipping heads, embeddings, norms, biases,
 buffers, `WeightNormLinear`, PEFT wrappers, and narrow layers (`min_in_features=64` by default). Set `allow_conv=True`
-to also include convolutions, depthwise and grouped ones included (automatically adapting per-output-channel
+to also include convolutions, depthwise, grouped and transposed ones included (automatically adapting per-output-channel
 `Channel((-1,))` specs to `Channel(tuple(range(-(ndim - 1), 0)))` on `ndim > 2` kernels while skipping spatial
 `Block`/`Block2D` scales):
 
@@ -132,15 +132,15 @@ Meristax quantizes projection inputs (`ActQuantized`) and XLA attention operands
 
 ### Dynamic W8A8 / W4A8 with `activation_plan`
 
-`mxq.activation_plan(model, spec, ...)` targets `eqx.nn.Linear` and `eqx.nn.Conv` inputs alongside consolidated
-attention `probs` (`include_attention_probs=True`, `include_qkv_inputs=False` by default) while excluding heads,
-embeddings, norms, biases, and PEFT internals.
+`mxq.activation_plan(model, spec, ...)` targets `eqx.nn.Linear`, `eqx.nn.Conv` and `eqx.nn.ConvTranspose` inputs
+alongside consolidated attention `probs` (`include_attention_probs=True`, `include_qkv_inputs=False` by default) while
+excluding heads, embeddings, norms, biases, and PEFT internals.
 
 - **`include_qkv_inputs=True`:** quantizes the operands of the attention products, the `q`, `k` and `v` slots. A layer
   can name a projection whose result is such an operand in `_product_operand_children()`; the audio attention of
   `EmbeddingGemma2` does for its relative position table, which then gets `relative_k_proj.output_quantizer`.
 
-- **`include_conv_outputs=True`:** also quantizes the result of every selected convolution
+- **`include_conv_outputs=True`:** also quantizes the result of every selected convolution, transposed or not
   (`ActQuantized.output_quantizer`). It is off by default because a second quantizer per convolution costs accuracy;
   turn it on when the target runtime only runs a convolution on its integer kernel if both sides are quantized, as ONNX
   Runtime's `QLinearConv` does (see [ONNX export](export.md)).

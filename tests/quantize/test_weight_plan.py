@@ -139,10 +139,10 @@ def test_weight_plan_conv_adaptation_and_spatial_block_skip():
         "conv1d.weight",
         "conv2d.weight",
         "dw_conv.weight",
+        "conv_t.weight",
         "proj.weight",
     }
-    # ConvTranspose2d and WeightNormLinear are excluded
-    assert "conv_t.weight" not in report.matched
+    # WeightNormLinear is excluded
     assert "wn_linear.weight_v" not in report.matched
     # Adapted specs produce valid QArrays via lignax.convert
     q_model = lignax.convert(lignax.prepare(model, plan))
@@ -157,6 +157,11 @@ def test_weight_plan_conv_adaptation_and_spatial_block_skip():
         (-3, -2, -1)
     )
     assert q_model.dw_conv.weight.scale.shape == (32, 1, 1, 1)
+    # A transposed convolution stores its kernel as (out, in, kh, kw) as well
+    assert q_model.conv_t.weight.encoding.scales[0].granularity == lignax.Channel(
+        (-3, -2, -1)
+    )
+    assert q_model.conv_t.weight.scale.shape == (32, 1, 1, 1)
     assert q_model.proj.weight.encoding.scales[0].granularity == lignax.Channel((-1,))
 
     # Block2D (nvfp4_2d) skips Conv weights (spatial axes) while keeping Linear
