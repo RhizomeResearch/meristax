@@ -22,6 +22,7 @@ from meristax.core._quantize import has_quantized_nodes, resolve_unwrapped
 from ._rounding import shift_rounding_boundaries
 
 _QDQ_OPS = frozenset({"QuantizeLinear", "DequantizeLinear"})
+_SUBGRAPH_OPS = frozenset({"Loop", "Scan", "If"})
 _FUSED_QUANT_OPS = frozenset(
     {
         "MatMulIntegerToFloat",
@@ -366,6 +367,11 @@ def _parse_ort_profile(
 
     # Count only the first executed run (bounded by Session/model_run) so unnamed
     # or duplicate-named nodes are counted accurately without multiplying across batches.
+    # Within it a node counts once. A Loop, Scan or If reports the nodes of its body on
+    # every pass, before its own event, and two bodies can hold nodes with the same name
+    # and index, so a node is identified together with the chain of nodes that ran it.
+    seen: set[tuple[tuple[object, object], ...]] = set()
+    open_nodes: list[tuple[int, tuple[object, object], str, list[Any]]] = []
     for event in events:
         if not isinstance(event, dict):
             continue
@@ -379,6 +385,25 @@ def _parse_ort_profile(
         op_name = args.get("op_name")
         if not isinstance(op_name, str):
             continue
+        start = event.get("ts")
+        start = start if isinstance(start, int) else 0
+        body: list[Any] = []
+        if op_name in _SUBGRAPH_OPS:
+            while open_nodes and open_nodes[-1][0] >= start:
+                body.append(open_nodes.pop())
+        identity = (event.get("name"), args.get("node_index"))
+        open_nodes.append((start, identity, op_name, body))
+
+    stack: list[tuple[tuple[tuple[object, object], ...], Any]] = [
+        ((), node) for node in open_nodes
+    ]
+    while stack:
+        parents, (_, identity, op_name, body) = stack.pop()
+        path = (*parents, identity)
+        if path in seen:
+            continue
+        seen.add(path)
+        stack.extend((path, node) for node in body)
         if op_name in _FUSED_QUANT_OPS:
             fused[op_name] += 1
         elif op_name in _FLOAT_KERNEL_OPS:

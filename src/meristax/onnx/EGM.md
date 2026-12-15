@@ -48,13 +48,14 @@ Public exports (lazily resolved via PEP 562 `__getattr__` in [`__init__.py`](./_
   Pass B (`ORT_ENABLE_ALL` pinning `session.qdq_matmulnbits_accuracy_level="0"` vs. Pass A, default `1e-4` float or
   `rtol=1e-2, atol=1e-2, min_cosine_similarity=0.999` quantized), and collects ORT execution-profiler fusion telemetry
   (`fused_quant_ops`, `float_kernel_ops` for the `Conv`/`ConvTranspose`/`MatMul`/`Gemm`/`Einsum` kernels that stayed in
-  floating point and their `Fused*` forms, and `remaining_qdq_ops`, bounded to the first `Session/model_run` window; all
-  three stay `{}` when the graph has no `Q/DQ` node and `require_qdq_fusion=False`, because the profiler does not run)
-  into a temporary JSON file removed in `finally`. A batch that fails a pass on a graph with `QuantizeLinear` nodes
-  still passes when every output differs from its reference by at most twice the rounding envelope (`_RoundingEnvelope`:
-  the L2 distance the Pass A output moves when the unoptimized graph runs with every `QuantizeLinear` boundary shifted
-  by `+rounding_margin` and `-rounding_margin` steps); the report counts those batches per pass, and `rounding_margin=0`
-  disables the envelope.
+  floating point and their `Fused*` forms, and `remaining_qdq_ops`, bounded to the first `Session/model_run` window and
+  counting a node that a `Loop`, `Scan` or `If` body runs several times once (a node is identified with the chain of
+  nodes that ran it, since sibling bodies repeat names and indices); all three stay `{}` when the graph has no `Q/DQ`
+  node and `require_qdq_fusion=False`, because the profiler does not run) into a temporary JSON file removed in
+  `finally`. A batch that fails a pass on a graph with `QuantizeLinear` nodes still passes when every output differs
+  from its reference by at most twice the rounding envelope (`_RoundingEnvelope`: the L2 distance the Pass A output
+  moves when the unoptimized graph runs with every `QuantizeLinear` boundary shifted by `+rounding_margin` and
+  `-rounding_margin` steps); the report counts those batches per pass, and `rounding_margin=0` disables the envelope.
 - `shift_rounding_boundaries(model_proto, steps) -> tuple[ModelProto, int]` `[_rounding.py]` (private): copies the model
   and feeds `x + steps * scale` to every `QuantizeLinear` of the main graph, nested subgraphs and function bodies,
   reshaping a scale along an axis to that axis; returns the number of shifted nodes. Nodes whose input and scale types

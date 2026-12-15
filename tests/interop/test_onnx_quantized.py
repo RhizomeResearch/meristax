@@ -1128,6 +1128,99 @@ def test_qdq_closed_jaxpr_contract_with_state_input_symbolic_batch_and_vmap():
     assert all(e.params["axis"] is None for e in qdq_eqns)
 
 
+def test_verify_onnx_counts_a_kernel_once_when_a_loop_runs_it_several_times():
+    rng = np.random.default_rng(3)
+    x_val = rng.standard_normal((3, 8)).astype(np.float32)
+    w_q = rng.integers(-127, 128, (8, 8)).astype(np.int8)
+    step = rng.standard_normal((8, 8)).astype(np.float32) * 0.3
+    scale = np.float32(0.02)
+
+    def loop_body(prefix: str, nodes: list[Any], result: str) -> Any:
+        return helper.make_graph(
+            nodes=[
+                helper.make_node(
+                    "Identity", [f"{prefix}_keep"], [f"{prefix}_keep_out"], name="keep"
+                ),
+                *nodes,
+            ],
+            name=prefix,
+            inputs=[
+                helper.make_tensor_value_info(f"{prefix}_trip", TensorProto.INT64, []),
+                helper.make_tensor_value_info(f"{prefix}_keep", TensorProto.BOOL, []),
+                helper.make_tensor_value_info(
+                    f"{prefix}_state", TensorProto.FLOAT, ["B", 8]
+                ),
+            ],
+            outputs=[
+                helper.make_tensor_value_info(
+                    f"{prefix}_keep_out", TensorProto.BOOL, []
+                ),
+                helper.make_tensor_value_info(result, TensorProto.FLOAT, ["B", 8]),
+            ],
+        )
+
+    def inner_loop(prefix: str, state: str, result: str) -> Any:
+        # Both inner bodies name their product alike, as bodies traced from one function do.
+        product = helper.make_node(
+            "MatMul", [f"{prefix}_state", "step"], [f"{prefix}_next"], name="product"
+        )
+        return helper.make_node(
+            "Loop",
+            ["inner_trips", "true", state],
+            [result],
+            body=loop_body(prefix, [product], f"{prefix}_next"),
+            name=f"{prefix}_loop",
+        )
+
+    outer = loop_body(
+        "outer",
+        [
+            inner_loop("first", "outer_state", "outer_mid"),
+            inner_loop("second", "outer_mid", "outer_next"),
+        ],
+        "outer_next",
+    )
+    graph = helper.make_graph(
+        nodes=[
+            helper.make_node("QuantizeLinear", ["x", "scale", "zp"], ["x_q"]),
+            helper.make_node("DequantizeLinear", ["x_q", "scale", "zp"], ["x_dq"]),
+            helper.make_node("DequantizeLinear", ["w_q", "scale", "zp"], ["w_dq"]),
+            helper.make_node("MatMul", ["x_dq", "w_dq"], ["h"]),
+            helper.make_node("Loop", ["outer_trips", "true", "h"], ["y"], body=outer),
+        ],
+        name="quantized_product_then_float_loops",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, ["B", 8])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, ["B", 8])],
+        initializer=[
+            helper.make_tensor("scale", TensorProto.FLOAT, [], [float(scale)]),
+            helper.make_tensor("zp", TensorProto.INT8, [], [0]),
+            helper.make_tensor("w_q", TensorProto.INT8, [8, 8], w_q.flatten().tolist()),
+            helper.make_tensor(
+                "step", TensorProto.FLOAT, [8, 8], step.flatten().tolist()
+            ),
+            helper.make_tensor("outer_trips", TensorProto.INT64, [], [2]),
+            helper.make_tensor("inner_trips", TensorProto.INT64, [], [3]),
+            helper.make_tensor("true", TensorProto.BOOL, [], [True]),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
+    model.ir_version = 10
+
+    def reference(_m: Any, x: jax.Array) -> jax.Array:
+        codes = jnp.clip(jnp.rint(x / scale), -128.0, 127.0)
+        h = (codes * scale) @ (jnp.asarray(w_q, dtype=jnp.float32) * scale)
+        for _ in range(2 * 2 * 3):
+            h = h @ step
+        return h
+
+    report = mxonnx.verify_onnx(
+        model, eqx.nn.Identity(), reference, [(x_val,), (x_val[:1],)]
+    )
+    assert sum(report.fused_quant_ops.values()) == 1
+    # Two product nodes, each run six times.
+    assert report.float_kernel_ops == {"MatMul": 2}
+
+
 def test_verify_onnx_synthetic_qdq_fusion_telemetry_and_hygiene(tmp_path: Path):
     # Acceptance check #5B: synthetic onnx.helper Q/DQ W8A8 graph fuses to MatMulIntegerToFloat
     # (or QLinearMatMul), and W4A32 block-wise graph fuses to MatMulNBits on ORT CPU!

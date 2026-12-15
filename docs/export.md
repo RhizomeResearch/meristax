@@ -132,7 +132,8 @@ fuses a signed activation only while a single operator reads it; results do not 
 (`MatMulIntegerToFloat`, `QLinearMatMul`, `QLinearConv`, `MatMulNBits`) while pinning
 `session.qdq_matmulnbits_accuracy_level="0"`. The check passes as soon as one operator is fused, so read the report's
 `fused_quant_ops` and `float_kernel_ops` to see how much of the graph runs on integers: the second counts the `Conv`,
-`ConvTranspose`, `MatMul`, `Gemm` and `Einsum` kernels (and their `Fused*` forms) that still ran in floating point:
+`ConvTranspose`, `MatMul`, `Gemm` and `Einsum` kernels (and their `Fused*` forms) that still ran in floating point. Both
+count nodes, so an operator inside a `Loop` counts once however many iterations run it:
 
 ```python docs-test:requires=jax2onnx,onnx,onnx_ir,onnxruntime
 import lignax
