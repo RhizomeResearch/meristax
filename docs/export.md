@@ -258,7 +258,12 @@ assert set(full_report.fused_quant_ops) == {"MatMulIntegerToFloat", "QLinearConv
 
 Some operators stay in floating point whatever the plan:
 
-- attention layers without quantizer slots, which `explain_activations` lists as `unsupported_attention`;
+- the activation products of attention layers without quantizer slots, which `explain_activations` lists as
+  `unsupported_attention`: only softmax attention has slots, so `LinearAttention` (`Mlla`), `RFAttention`
+  (`ReduceFormer`), `LinearAngularAttention`, `AttentionPool` and `AttentionPoolingClassifierHead` keep float products
+  while their projections run on integer kernels (see
+  [Limitation: only softmax attention has attention sites](quantization.md#limitation-only-softmax-attention-has-attention-sites));
+- the two products of the `VSSD` state-space mixer, which has no quantizer slots either;
 - `WeightNormLinear` layers, which it lists as `unsupported_module`;
 - transposed convolutions outside `profile="ort_cpu"`, and under it those with `"SAME"` or circular padding, or with a
   padding wider than the kernel reaches: ONNX Runtime has no integer `ConvTranspose`, so `ort_cpu` exports a transposed

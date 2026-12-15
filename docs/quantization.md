@@ -162,9 +162,8 @@ excluding heads, embeddings, norms, biases, and PEFT internals.
   `ConvAttention`, and tabular `Attention`, `CrossAttention`, `InContextAttention`, `AttentionDecoder`. `SHSA` and
   `SHMA` keep their operands channels-first, so give them per-tensor specs: a per-token dynamic spec would reduce over
   the token axis. The decoder attends to the one-hot labels: its `v` slot quantizes them and its `probs` slot the
-  head-averaged weights. Kernel attention (`LinearAttention`, `RFAttention`, and `LinearAngularAttention`, optional
-  `sparse_reg=True` softmax term included) and `AttentionPoolingClassifierHead` have no slots; `explain_activations`
-  lists them as `unsupported_attention`.
+  head-averaged weights. Other attention layers have no slots: see
+  [Limitation: only softmax attention has attention sites](#limitation-only-softmax-attention-has-attention-sites).
 
 - **cuDNN attention:** fused cuDNN attention (`implementation="cudnn"`) cannot run with active `act_quant`; switch to
   `with_attention_implementation(model, "xla")` before installing activation quantizers.
@@ -185,6 +184,34 @@ assert dyn_out.shape == (4,) and jnp.all(jnp.isfinite(dyn_out))
 # Strip activation quantizers cleanly back to the weight-only model:
 assert mxq.strip_activations(w4a8_dyn).blocks[0].blocks[0].attn.act_quant is None
 ```
+
+### Limitation: only softmax attention has attention sites
+
+The four attention slots (`q`, `k`, `v`, `probs`) describe one computation: a query-key product, a softmax (or the
+sigmoid of `ConvAttention`), and a product of the resulting weights with the values. Only layers that compute attention
+this way have them. The layers below do not, and `activation_plan` gives them no attention site whatever its switches:
+
+| Layer                                             | Used by          | What it computes instead                                                                   |
+| ------------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------ |
+| `LinearAttention`                                 | `Mlla`           | Kernel attention: `q (kᵀ v)` with a normaliser, no softmax                                 |
+| `RFAttention`                                     | `ReduceFormer`   | ReLU linear attention built from sums over tokens, no query-key product                    |
+| `LinearAngularAttention`                          | no bundled model | Angular kernel `kᵀ v`; its optional `sparse_reg=True` softmax term is not quantized either |
+| `AttentionPool`, `AttentionPoolingClassifierHead` | pooling heads    | Softmax attention over a learned query, written without slots                              |
+
+What this means in practice:
+
+- **The projections are still quantized.** The `Linear` and `Conv` layers inside these modules are ordinary projection
+  sites: their inputs get `ActQuantized`, their weights are selected by `weight_plan`, and they run on integer kernels
+  after export.
+- **The products between activations stay in floating point.** Their operands are not quantized, so in an exported graph
+  they remain `MatMul` or `Einsum` nodes and `verify_onnx` counts them in `float_kernel_ops`. A W8A8 `Mlla` keeps three
+  per `LinearAttention` layer, for example. The state-space mixer of `VSSD` (`Mamba2Mixer`) is in the same situation for
+  its two products, although it is not an attention layer.
+- **The report tells you where.** `mxq.explain_activations(model, plan).skipped` lists each such module once as
+  `unsupported_attention`: the innermost module whose class name contains `attention` and that declares no `act_quant`
+  field. A block that merely contains attention layers is not listed.
+- **Accuracy is unaffected by the missing sites**, since nothing is quantized there; the cost is integer-kernel
+  coverage, not correctness.
 
 ### Streaming O(1)-Memory Static Calibration and Learned QAT Warm-Start
 

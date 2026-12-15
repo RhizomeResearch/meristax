@@ -198,7 +198,11 @@ activation quantization and ONNX deployment:
   `AttentionPool`, and `AttentionPoolingClassifierHead` get no attention sites: their `Linear`/`Conv` projections still
   receive `ActQuantized`, and `explain_activations` reports as `unsupported_attention` every module whose class name
   contains `attention`, that declares no `act_quant` field and that holds no other such module: a block that only
-  contains attention layers is not reported.
+  contains attention layers is not reported. The slots describe softmax attention (query-key product, softmax or
+  sigmoid, weight-value product) and do not map onto kernel attention, whose products involve an intermediate `kᵀ v`
+  state or sums over tokens; at best one of three products per layer would fuse. These products, and the two of the
+  `VSSD` `Mamba2Mixer`, therefore stay `MatMul`/`Einsum` float kernels after export and appear in
+  `verify_onnx(...).float_kernel_ops`. `docs/quantization.md` documents the limitation for users.
 - **Outlier-resistant PTQ calibrators and cross-layer folding:** Histogram, percentile, and MSE range calibrators,
   `SmoothQuant`, `AWQ`, `RepQ-ViT`, `GPTQ`, `QEP`/`GPTAQ`, `MagR`, `AdaRound`/`FIMA-Q`, `CLoQ`, and mixed-precision
   allocation belong to `lignax` `02-calibration-and-ptq.md` and Meristax `05-calibration-and-ptq.md`.
