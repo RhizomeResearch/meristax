@@ -658,8 +658,8 @@ Design 05 extracts the public-API `DebugEffect` primitive mechanics from `_calib
       order) and both conv and wide linear contractions tile over micro-chunks capped at `conv_chunk_bytes`
       (`<= 64 MiB`) inside `jax.lax.scan`, accumulating `X_chunk.T @ X_chunk` with `preferred_element_type=jnp.float32`
       (never materializing a full `float32` `(B*T, d_in)` copy).
-    - `weight_plan(..., allow_conv=True)` continues excluding `groups != 1` convs; when a caller-built custom
-      `QuantPlan` targets `eqx.nn.Conv` layers with `groups > 1` (depthwise/grouped convolutions), they are skipped from
+    - `weight_plan(..., allow_conv=True)` selects `groups > 1` convs (depthwise/grouped convolutions) like any other
+      conv, because ONNX Runtime needs their kernels quantized to run them on `QLinearConv`; they are skipped from
       second-order `InputStats` probing (`skip_reason="grouped_conv"`) and pre-split inside `quantize_weights` to
       `"mse"` (when `config.method == "mse"`) or `"rtn"` (`fallback_reason="grouped_conv"`). `padding_mode != "ZEROS"`
       convs are rejected from `conv_general_dilated_patches` (raising `ValueError` under `GPTQ` or routing per
@@ -887,8 +887,8 @@ flowchart LR
   ```
   - Transiently detaches `ActQuantized` wrappers via `_paths.py` and resolves all matched projections (`eqx.nn.Linear`
     2D via `lignax.ptq.gptq`, 1D/2D/3D `eqx.nn.Conv` with `groups == 1` via
-    `lignax.ptq.quantize_plan(..., conv_out_axis=0)` / `fold_weight_2d`). Any custom-`QuantPlan` `groups > 1` convs
-    (excluded by default in `weight_plan`) are pre-split out of `GPTQ` and routed to `"mse"` (when
+    `lignax.ptq.quantize_plan(..., conv_out_axis=0)` / `fold_weight_2d`). Any `groups > 1` convs (selected by
+    `weight_plan(..., allow_conv=True)`) are pre-split out of `GPTQ` and routed to `"mse"` (when
     `config.method == "mse"`) or `"rtn"` (`fallback_reason="grouped_conv"`); `padding_mode != "ZEROS"` convs under
     `method="gptq"` are pre-split per `unobserved_weights` (`"error"` raises `ValueError`, `"skip"` records in
     `skipped_unobserved_paths`, `"rtn"` quantizes with `fallback_reason="non_zero_padding_conv"`). Passing
@@ -2212,9 +2212,9 @@ executable exit checkpoint before starting the next section.
         health_summary: Mapping[str, Any]
     ```
   - Transiently detach `ActQuantized` wrappers and canonicalize `plan` via `_paths.py:_canonicalize_weight_plan`.
-  - Keep `weight_plan(..., allow_conv=True)` excluding `groups != 1` convs; when a caller supplies a custom `QuantPlan`
-    matching `groups > 1` or `padding_mode != "ZEROS"` convs, pre-split those leaves out of the `GPTQ` plan before
-    calling `lignax.ptq.quantize_plan` or the direct 2D-folded loop:
+  - `weight_plan(..., allow_conv=True)` selects `groups > 1` convs; when the plan matches `groups > 1` or
+    `padding_mode != "ZEROS"` convs, pre-split those leaves out of the `GPTQ` plan before calling
+    `lignax.ptq.quantize_plan` or the direct 2D-folded loop:
     - Route `groups > 1` convs to `"mse"` when `config.method == "mse"` and `"rtn"` otherwise
       (`fallback_reason="grouped_conv"`).
     - Route `padding_mode != "ZEROS"` convs under `method="gptq"` according to `unobserved_weights` (`"error"` raises
@@ -2311,10 +2311,10 @@ executable exit checkpoint before starting the next section.
     - Verify inline reference-equation parity for GPTQ (Frantar et al., `Linear` + `Conv`), `GPTAQ`/`QEP`, and Zhang et
       al. `MagR`, plus conditional direct 2D-folded dispatch (`error_prop_alpha > 0` with `method != "gptq"`
       `ValueError`, `magr=True` with `method="rtn"|"mse"`).
-    - Verify custom-`QuantPlan` pre-splitting of `groups > 1` (`fallback_reason="grouped_conv"`) and
-      `padding_mode != "ZEROS"` (`unobserved_weights` dispatch), `unobserved_weights="skip"`, `bias_correction` (`Conv`
-      `(C_out, 1, 1)` reshape, `MaskedKeyAttention` key-slice zeroing, `"auto"` default `False`, explicit
-      `bias_correction=True` `ValueError` on data-free or mean-less `stats`).
+    - Verify pre-splitting of `groups > 1` (`fallback_reason="grouped_conv"`) and `padding_mode != "ZEROS"`
+      (`unobserved_weights` dispatch), `unobserved_weights="skip"`, `bias_correction` (`Conv` `(C_out, 1, 1)` reshape,
+      `MaskedKeyAttention` key-slice zeroing, `"auto"` default `False`, explicit `bias_correction=True` `ValueError` on
+      data-free or mean-less `stats`).
     - Verify `_BlockBoundaryProxy` streaming vs. windowed fallback (`EoMT`, `WindowedSequence`, BatchNorm `PMT` with
       `StateIndex`), `_canonicalize_weight_plan` round-trip on plans built both before and after `prepare_activations`,
       host-scalar `health_summary` JSON finiteness, and 4-CPU-device GSPMD non-contracting output-axis TP + DP parity

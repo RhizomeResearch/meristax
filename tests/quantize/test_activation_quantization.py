@@ -712,7 +712,7 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
         stripped(img, inference=True), vit(img, inference=True), atol=1e-6
     )
 
-    # 4. Conv granularity adaptation, grouped conv exclusion, ConvTranspose/WeightNormLinear/non-consolidated attn.
+    # 4. Conv granularity adaptation, grouped conv, ConvTranspose/WeightNormLinear/non-consolidated attn.
     class _MixedMod(eqx.Module):
         conv2d: eqx.nn.Conv2d
         dwconv: eqx.nn.Conv2d
@@ -741,6 +741,10 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
     assert m_by_path["conv2d.quantizer"].spec.encoding.scales[
         0
     ].granularity == lignax.Channel((-3,))
+    # A depthwise conv input is a site like any other conv input
+    assert m_by_path["dwconv.quantizer"].spec.encoding.scales[
+        0
+    ].granularity == lignax.Channel((-3,))
     # ConvNeXt V1 pwconv2 and AudioFeedForward fc2.linear are one-sided unsigned!
     assert (
         m_by_path["cnext.pwconv2.quantizer"].asymmetry_reason == "one_sided_activation"
@@ -753,7 +757,7 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
     assert "win_attn.qkv.quantizer" in m_by_path
     m_report = mxq.explain_activations(mixed, mixed_plan)
     m_skipped = dict(m_report.skipped)
-    assert m_skipped["dwconv.quantizer"] == "grouped_conv"
+    assert "dwconv.quantizer" not in m_skipped
     assert m_skipped["deconv.quantizer"] == "unsupported_module"
     assert m_skipped["wn.quantizer"] == "unsupported_module"
     assert m_skipped["win_attn.act_quant.probs"] == "unsupported_attention"

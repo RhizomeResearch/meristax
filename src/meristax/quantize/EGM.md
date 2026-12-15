@@ -11,12 +11,12 @@ or `lignax`.
 ## Interface
 
 - `weight_plan(model, spec, *, target=None, min_in_features=64, allow_conv=False, include_head=False, include_embeddings=False, tagger=None) -> lignax.QuantPlan`
-  `[_plan.py:weight_plan]`: selects safe `eqx.nn.Linear.weight` leaves (plus `groups == 1` `eqx.nn.Conv.weight` leaves
-  when `allow_conv=True`), adapts per-output-channel `Channel((-1,))` specs to `Channel(tuple(range(-(ndim - 1), 0)))`
-  on `ndim > 2` convolutions while skipping spatial `Block`/`Block2D` scales, escapes literal glob metacharacters in
-  Lignax canonical paths, and groups matched paths by adapted `QSpec` into compact JSON-serializable `lignax.Rule`
-  entries. Guards on `has_quantized_weights(model)` so it can run after `prepare_activations` (bidirectional `W <-> A`
-  order-invariance).
+  `[_plan.py:weight_plan]`: selects safe `eqx.nn.Linear.weight` leaves (plus `eqx.nn.Conv.weight` leaves, grouped or
+  not, when `allow_conv=True`), adapts per-output-channel `Channel((-1,))` specs to
+  `Channel(tuple(range(-(ndim - 1), 0)))` on `ndim > 2` convolutions while skipping spatial `Block`/`Block2D` scales,
+  escapes literal glob metacharacters in Lignax canonical paths, and groups matched paths by adapted `QSpec` into
+  compact JSON-serializable `lignax.Rule` entries. Guards on `has_quantized_weights(model)` so it can run after
+  `prepare_activations` (bidirectional `W <-> A` order-invariance).
 - `ActivationSite(path, kind, spec, asymmetry_reason)`, `ActivationPlan(sites, asymmetry)`, and
   `ActivationPlanReport(matched, skipped)` `[_act_plan.py]`: frozen dataclasses describing planned activation sites.
 - `activation_plan(model, spec, *, target=None, allow_conv=True, include_head=False, include_embeddings=False, include_attention_probs=True, include_qkv_inputs=False, asymmetry="auto", min_in_features=1, tagger=None) -> ActivationPlan`

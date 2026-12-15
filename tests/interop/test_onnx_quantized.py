@@ -59,7 +59,14 @@ class _TinyLinearBlock(eqx.Module):
         return self.fc2(jax.nn.gelu(self.fc1(x)))
 
 
-def _w8a8(model: eqx.Module, fn: Any, cal_x: jax.Array, *, min_in_features: int) -> Any:
+def _w8a8(
+    model: eqx.Module,
+    fn: Any,
+    cal_x: jax.Array,
+    *,
+    min_in_features: int,
+    allow_conv: bool = False,
+) -> Any:
     """Quantize weights per output channel and activations with static 8-bit scales."""
     w8_spec = lignax.QSpec(
         encoding=lignax.Encoding(
@@ -70,7 +77,13 @@ def _w8a8(model: eqx.Module, fn: Any, cal_x: jax.Array, *, min_in_features: int)
     )
     q_model = lignax.convert(
         lignax.prepare(
-            model, mxq.weight_plan(model, w8_spec, min_in_features=min_in_features)
+            model,
+            mxq.weight_plan(
+                model,
+                w8_spec,
+                min_in_features=min_in_features,
+                allow_conv=allow_conv,
+            ),
         )
     )
     a_plan = mxq.activation_plan(
@@ -467,6 +480,46 @@ def test_export_onnx_auto_resolves_to_qdq_and_runs_on_integer_kernels():
     assert report.opt_off_vs_jax[0].max_abs_diff < 1e-4
     # One integer kernel per quantized layer, in a default-configured session.
     assert report.fused_quant_ops == {"QGemm": 2}
+
+
+@requires_qdq_plugins
+def test_grouped_convolution_exports_per_channel_integer_kernel_codes():
+    def forward(m: Any, x: jax.Array) -> jax.Array:
+        return jax.vmap(m)(x)
+
+    w8a8 = _w8a8(
+        eqx.nn.Conv2d(8, 8, 3, padding=1, groups=8, key=jr.PRNGKey(31)),
+        forward,
+        jr.normal(jr.PRNGKey(32), (4, 8, 6, 6)),
+        min_in_features=1,
+        allow_conv=True,
+    )
+    proto = mxonnx.export_onnx(
+        w8a8,
+        forward,
+        inputs=[jax.ShapeDtypeStruct(("B", 8, 6, 6), jnp.float32)],
+        profile="onnx_qdq",
+        opset=21,
+    )
+
+    # The depthwise kernel stays integer codes, dequantized per output channel.
+    (kernel,) = [i for i in proto.graph.initializer if i.name.startswith("mx_q_")]
+    assert (kernel.data_type, tuple(kernel.dims)) == (TensorProto.INT8, (8, 1, 3, 3))
+    (kernel_dq,) = [
+        node
+        for node in proto.graph.node
+        if node.op_type == "DequantizeLinear" and node.input[0] == kernel.name
+    ]
+    assert helper.get_node_attr_value(kernel_dq, "axis") == 0
+    (conv,) = [node for node in proto.graph.node if node.op_type == "Conv"]
+    assert helper.get_node_attr_value(conv, "group") == 8
+
+    batches = [
+        (np.asarray(jr.normal(jr.PRNGKey(seed), (rows, 8, 6, 6)), dtype=np.float32),)
+        for seed, rows in ((33, 2), (34, 3))
+    ]
+    report = mxonnx.verify_onnx(proto, w8a8, forward, batches)
+    assert report.opt_off_vs_jax[0].max_abs_diff < 1e-4
 
 
 class _TwoReaders(eqx.Module):

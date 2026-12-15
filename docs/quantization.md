@@ -45,8 +45,9 @@ Importing `meristax` or running pure-float models never imports `lignax`; quanti
 `mxq.weight_plan(model, spec, ...)` bridges Meristax's semantic taggers and `TargetSpec` selectors to a declarative
 `lignax.QuantPlan`. By default it targets 2-D `eqx.nn.Linear` weights while skipping heads, embeddings, norms, biases,
 buffers, `WeightNormLinear`, PEFT wrappers, and narrow layers (`min_in_features=64` by default). Set `allow_conv=True`
-to also include `groups == 1` convolutions (automatically adapting per-output-channel `Channel((-1,))` specs to
-`Channel(tuple(range(-(ndim - 1), 0)))` on `ndim > 2` kernels while skipping spatial `Block`/`Block2D` scales):
+to also include convolutions, depthwise and grouped ones included (automatically adapting per-output-channel
+`Channel((-1,))` specs to `Channel(tuple(range(-(ndim - 1), 0)))` on `ndim > 2` kernels while skipping spatial
+`Block`/`Block2D` scales):
 
 ```python
 vit_cfg = {
@@ -131,9 +132,9 @@ Meristax quantizes projection inputs (`ActQuantized`) and consolidated XLA atten
 
 ### Dynamic W8A8 / W4A8 with `activation_plan`
 
-`mxq.activation_plan(model, spec, ...)` targets `eqx.nn.Linear` and `groups == 1` `eqx.nn.Conv` inputs alongside
-consolidated attention `probs` (`include_attention_probs=True`, `include_qkv_inputs=False` by default) while excluding
-heads, embeddings, norms, biases, and PEFT internals.
+`mxq.activation_plan(model, spec, ...)` targets `eqx.nn.Linear` and `eqx.nn.Conv` inputs alongside consolidated
+attention `probs` (`include_attention_probs=True`, `include_qkv_inputs=False` by default) while excluding heads,
+embeddings, norms, biases, and PEFT internals.
 
 - **`asymmetry="auto"` (default):** switches post-Softmax attention `probs` and one-sided post-activation projections
   (declared via `_one_sided_input_children()` on `Mlp`, ConvNeXt V1 `ConvNeXtBlock`, and `EmbeddingGemma2` audio

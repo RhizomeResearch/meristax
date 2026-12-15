@@ -158,7 +158,7 @@ def weight_plan(
 ) -> lignax.QuantPlan:
     """Build a modality-agnostic ``lignax.QuantPlan`` selecting safe projection weights.
 
-    Matches ``eqx.nn.Linear.weight`` (plus ``groups == 1`` ``eqx.nn.Conv.weight`` when
+    Matches ``eqx.nn.Linear.weight`` (plus ``eqx.nn.Conv.weight``, grouped or not, when
     ``allow_conv=True``), excluding norms, biases, SSM dynamics, layer scales, buffers,
     PEFT adapters, ``ConvTranspose``, ``WeightNormLinear``, and (by default) heads and
     embeddings. Paths are grouped by adapted ``QSpec`` into compact JSON-serializable rules.
@@ -225,9 +225,6 @@ def weight_plan(
         elif isinstance(owner, eqx.nn.Conv):
             if not allow_conv:
                 reasons["conv_disabled"] += 1
-                continue
-            if int(owner.groups) != 1:
-                reasons["grouped_conv"] += 1
                 continue
             in_features = int(owner.in_channels)
             is_conv = True

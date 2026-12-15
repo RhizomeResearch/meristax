@@ -87,7 +87,6 @@ class _Candidate:
     is_conv: bool
     conv_ndim: int | None
     in_features: int | None
-    groups: int
     one_sided: bool
     pre_skip_reason: str | None = None
 
@@ -143,7 +142,6 @@ def _make_projection_candidate(
         is_conv=is_conv,
         conv_ndim=(int(inner.num_spatial_dims) + 1) if is_conv else None,
         in_features=int(inner.in_channels) if is_conv else int(inner.in_features),
-        groups=int(inner.groups) if is_conv else 1,
         one_sided=one_sided,
         pre_skip_reason=pre_skip_reason,
     )
@@ -183,7 +181,6 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
                     is_conv=isinstance(_unwrap_layer(node), eqx.nn.Conv),
                     conv_ndim=None,
                     in_features=None,
-                    groups=1,
                     one_sided=one_sided,
                     pre_skip_reason="already_wrapped",
                 )
@@ -248,7 +245,6 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
                     is_conv=isinstance(node, eqx.nn.ConvTranspose),
                     conv_ndim=None,
                     in_features=None,
-                    groups=1,
                     one_sided=one_sided,
                     pre_skip_reason="unsupported_module",
                 )
@@ -292,7 +288,6 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
                         is_conv=False,
                         conv_ndim=None,
                         in_features=None,
-                        groups=1,
                         one_sided=(site_kind == "probs"),
                         pre_skip_reason=pre_reason,
                     )
@@ -310,7 +305,6 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
                     is_conv=False,
                     conv_ndim=None,
                     in_features=None,
-                    groups=1,
                     one_sided=True,
                     pre_skip_reason="unsupported_attention",
                 )
@@ -568,13 +562,9 @@ def activation_plan(
             reasons["qkv_inputs_disabled"] += 1
             continue
 
-        if cand.kind == "input" and cand.is_conv:
-            if not allow_conv:
-                reasons["conv_disabled"] += 1
-                continue
-            if cand.groups != 1:
-                reasons["grouped_conv"] += 1
-                continue
+        if cand.kind == "input" and cand.is_conv and not allow_conv:
+            reasons["conv_disabled"] += 1
+            continue
 
         tags = _candidate_tags(model, cand, effective_tagger)
         excluded_reason = _is_excluded_by_tags(
@@ -658,8 +648,6 @@ def explain_activations(
             reason = "attention_probs_excluded"
         elif cand.kind in ("q", "k", "v"):
             reason = "qkv_inputs_excluded"
-        elif cand.is_conv and cand.groups != 1:
-            reason = "grouped_conv"
         else:
             tags = _candidate_tags(model, cand, effective_tagger)
             excluded = _is_excluded_by_tags(

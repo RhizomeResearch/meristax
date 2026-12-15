@@ -135,9 +135,13 @@ def test_weight_plan_conv_adaptation_and_spatial_block_skip():
         model, lignax.presets.w8_per_channel, min_in_features=16, allow_conv=True
     )
     report = lignax.explain(model, plan)
-    assert set(report.matched) == {"conv1d.weight", "conv2d.weight", "proj.weight"}
-    # Depthwise conv, ConvTranspose2d, and WeightNormLinear are all excluded
-    assert "dw_conv.weight" not in report.matched
+    assert set(report.matched) == {
+        "conv1d.weight",
+        "conv2d.weight",
+        "dw_conv.weight",
+        "proj.weight",
+    }
+    # ConvTranspose2d and WeightNormLinear are excluded
     assert "conv_t.weight" not in report.matched
     assert "wn_linear.weight_v" not in report.matched
     # Adapted specs produce valid QArrays via lignax.convert
@@ -148,6 +152,11 @@ def test_weight_plan_conv_adaptation_and_spatial_block_skip():
     assert q_model.conv2d.weight.encoding.scales[0].granularity == lignax.Channel(
         (-3, -2, -1)
     )
+    # A depthwise kernel (out, 1, kh, kw) gets one scale per output channel too
+    assert q_model.dw_conv.weight.encoding.scales[0].granularity == lignax.Channel(
+        (-3, -2, -1)
+    )
+    assert q_model.dw_conv.weight.scale.shape == (32, 1, 1, 1)
     assert q_model.proj.weight.encoding.scales[0].granularity == lignax.Channel((-1,))
 
     # Block2D (nvfp4_2d) skips Conv weights (spatial axes) while keeping Linear
