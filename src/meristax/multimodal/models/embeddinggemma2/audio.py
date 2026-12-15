@@ -351,6 +351,10 @@ class AudioAttention(eqx.Module):
         self.per_dim_scale = jnp.zeros((head_dim,), dtype=jnp.float32)
         self.act_quant = None
 
+    def _product_operand_children(self) -> tuple[str, ...]:
+        # The projected position table multiplies the queries.
+        return ("relative_k_proj",)
+
     def _rel_shift(self, x: jax.Array) -> jax.Array:
         h, num_blocks, block_size, pos_len = x.shape
         ctx = self.context_size

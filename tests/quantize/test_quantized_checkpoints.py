@@ -33,6 +33,10 @@ from meristax._safetensors import (
 from meristax.core.layers._quantize import ActQuantized
 from meristax.core.tags import Path as TagPath
 from meristax.finetune.peft.lora import LoRAConfig, apply_lora
+from meristax.multimodal.models.embeddinggemma2.audio import (
+    AudioAttention,
+    AudioRelPositionalEncoding,
+)
 from meristax.registry import _MODEL_REGISTRY
 from meristax.serialization import (
     CheckpointLimits,
@@ -1432,6 +1436,39 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
     conv_loaded = load_weights(conv2d, path=conv_dir)
     assert conv_loaded.quantizer.scale.shape == (8, 1, 1)
     assert jnp.allclose(jax.vmap(conv_cal)(cx), jax.vmap(conv_loaded)(cx), atol=0.0)
+
+
+def test_product_operand_output_quantizer_checkpoints_roundtrip(
+    tmp_path: Path,
+) -> None:
+    def forward(attn: AudioAttention, x: jax.Array) -> jax.Array:
+        return attn(
+            x,
+            AudioRelPositionalEncoding(16, attn.context_size).table,
+            jnp.ones((2, attn.chunk_size, attn.context_size), dtype=bool),
+            inference=True,
+        )
+
+    attn = AudioAttention(16, 2, chunk_size=4, context_left=3, key=jr.PRNGKey(60))
+    x = jr.normal(jr.PRNGKey(61), (8, 16))
+    plan = mxq.activation_plan(
+        attn, lignax.presets.a8_static_per_tensor, include_qkv_inputs=True
+    )
+    calibrated, _ = mxq.calibrate_activations(attn, plan, forward, [x], mode="static")
+    path = save_model(tmp_path / "audio_attention", calibrated, {})
+    info = inspect_checkpoint(path)
+    assert info.quantization is not None
+    assert {"relative_k_proj.quantizer", "relative_k_proj.output_quantizer"} <= set(
+        info.quantization["activations"]["entries"]
+    )
+
+    blank = AudioAttention(16, 2, chunk_size=4, context_left=3, key=jr.PRNGKey(62))
+    loaded = load_weights(blank, path=path)
+    assert jnp.array_equal(
+        loaded.relative_k_proj.output_quantizer.scale,
+        calibrated.relative_k_proj.output_quantizer.scale,
+    )
+    assert jnp.array_equal(forward(loaded, x), forward(calibrated, x))
 
 
 def test_conv_output_quantizer_checkpoints_roundtrip_and_unknown_slots_are_rejected(

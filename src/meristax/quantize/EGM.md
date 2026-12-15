@@ -26,7 +26,9 @@ or `lignax`.
   `_act_quant_target_attr` such as `ClippableLinear.linear` and wrapping projection-level PEFT wrappers while descending
   through block/attention/root PEFT wrappers) and attention `act_quant.{q,k,v,probs}` sites on every module with an
   `act_quant` field; with `include_conv_outputs=True` also the result of every `eqx.nn.Conv` whose input site is
-  selected (`<module>.output_quantizer`, kept two-sided); adapts channels-first `Conv` specs; rewrites integer symmetry
+  selected (`<module>.output_quantizer`, kept two-sided), and with `include_qkv_inputs=True` the result of every
+  projection that its parent names in `_product_operand_children()` (`AudioAttention.relative_k_proj`, same path, skip
+  reasons `qkv_inputs_disabled` / `qkv_inputs_excluded`); adapts channels-first `Conv` specs; rewrites integer symmetry
   and `spec.range` (`AbsMax <-> MinMax`, `Learned(init="absmax" | None) <-> Learned(init="minmax")`) via
   `_one_sided_input_children()` when `asymmetry="auto"`; and raises `ValueError` summarizing filter reasons on 0
   matches.

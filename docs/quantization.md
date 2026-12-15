@@ -136,6 +136,10 @@ Meristax quantizes projection inputs (`ActQuantized`) and XLA attention operands
 attention `probs` (`include_attention_probs=True`, `include_qkv_inputs=False` by default) while excluding heads,
 embeddings, norms, biases, and PEFT internals.
 
+- **`include_qkv_inputs=True`:** quantizes the operands of the attention products, the `q`, `k` and `v` slots. A layer
+  can name a projection whose result is such an operand in `_product_operand_children()`; the audio attention of
+  `EmbeddingGemma2` does for its relative position table, which then gets `relative_k_proj.output_quantizer`.
+
 - **`include_conv_outputs=True`:** also quantizes the result of every selected convolution
   (`ActQuantized.output_quantizer`). It is off by default because a second quantizer per convolution costs accuracy;
   turn it on when the target runtime only runs a convolution on its integer kernel if both sides are quantized, as ONNX

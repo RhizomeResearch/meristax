@@ -669,45 +669,37 @@ _ATTENTION_EXPORT_CASES = {
         lambda key: WindowedAttention(16, 2, resolution=4, seq_len=16, key=key),
         lambda m, x: m(x, inference=True),
         (16, 16),
-        {},
     ),
-    "shsa": (lambda key: SHSA(16, 4, 8, key=key), lambda m, x: m(x), (16, 4, 4), {}),
+    "shsa": (lambda key: SHSA(16, 4, 8, key=key), lambda m, x: m(x), (16, 4, 4)),
     "shma": (
         lambda key: SHMA(16, num_heads=2, key=key),
         lambda m, x: m(x, inference=True),
         (16, 4, 4),
-        {},
     ),
     "mmsa": (
         lambda key: MMSA(16, 2, key=key),
         lambda m, x: m(x, inference=True),
         (5, 16),
-        {},
     ),
     "sqa": (
         lambda key: SQA(16, 2, key=key),
         lambda m, x: m(x[1:], x[:1], inference=True),
         (6, 16),
-        {},
     ),
     "conv_attention": (
         lambda key: ConvAttention(16, att_kernel=3, att_stride=2, key=key),
         lambda m, x: m(x, inference=True),
         (16, 8, 8),
-        {},
     ),
     "tabular_in_context": (
         lambda key: InContextAttention(16, 4, num_kv_heads_test=2, key=key),
         lambda m, x: m(x, 4, inference=True),
         (6, 16),
-        {},
     ),
-    # The relative-position logits multiply the queries by a float table.
     "audio": (
         lambda key: AudioAttention(16, 2, chunk_size=4, context_left=3, key=key),
         _audio_attention,
         (8, 16),
-        {"Einsum": 1},
     ),
 }
 
@@ -715,7 +707,7 @@ _ATTENTION_EXPORT_CASES = {
 @requires_qdq_plugins
 @pytest.mark.parametrize("case", sorted(_ATTENTION_EXPORT_CASES))
 def test_attention_products_run_on_integer_kernels(case: str):
-    factory, unbatched, shape, float_products = _ATTENTION_EXPORT_CASES[case]
+    factory, unbatched, shape = _ATTENTION_EXPORT_CASES[case]
 
     def forward(m: Any, x: jax.Array) -> jax.Array:
         return jax.vmap(lambda sample: unbatched(m, sample))(x)
@@ -751,10 +743,7 @@ def test_attention_products_run_on_integer_kernels(case: str):
     ]
     report = mxonnx.verify_onnx(proto, w8a8, forward, batches)
     assert report.opt_off_vs_jax[0].max_abs_diff < 1e-4
-    products = ("MatMul", "FusedMatMul", "Einsum")
-    assert {
-        op: count for op, count in report.float_kernel_ops.items() if op in products
-    } == float_products
+    assert not {"MatMul", "FusedMatMul", "Einsum"} & set(report.float_kernel_ops)
     # The query-key and the probability-value product, at least.
     assert (
         report.fused_quant_ops.get("MatMulIntegerToFloat", 0)

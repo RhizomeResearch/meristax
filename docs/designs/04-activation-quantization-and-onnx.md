@@ -654,7 +654,9 @@ Invariants:
   - `AttentionDecoder` attends to the one-hot labels: its `v` slot quantizes them and its `probs` slot the weights
     averaged over heads, the two operands of its value product.
   - `ConvAttention`'s `probs` slot follows its softmax or sigmoid, and `AudioAttention` quantizes `q` once for both the
-    content product and the relative-position product, whose position table stays in floating point.
+    content product and the relative-position product. The other operand of that product is the projected position
+    table: `AudioAttention._product_operand_children()` names `relative_k_proj`, and `include_qkv_inputs=True` then
+    quantizes its result (`relative_k_proj.output_quantizer`).
 - SAM 3's packed memory attention forwards its `CrossAttention.act_quant` to `chunked_attention`; like the tabular
   layers, it rejects `implementation="cudnn"` while `act_quant` is active.
 
@@ -814,6 +816,9 @@ v (pre-padding in sliding attn) ─► [act_quant.v] ─┴──► einsum(prob
     its input site. The result is two-sided whatever produced the input, so `"auto"` keeps the caller's symmetric `spec`
     there. The switch defaults to `False` because the extra quantizer costs accuracy and only pays off for runtimes that
     need both sides quantized (ONNX Runtime's `QLinearConv`).
+  - `include_qkv_inputs=True` adds the same `"output"` site on a projection that its parent names in
+    `_product_operand_children(self) -> tuple[str, ...]`: the result is an operand of a product, like `q`, `k` and `v`,
+    and is reported as `qkv_inputs_disabled` / `qkv_inputs_excluded` otherwise.
   - Adapts channels-first `eqx.nn.Conv` `(C, *spatial)` (`ndim = num_spatial_dims + 1`): maps dynamic `per_token()`
     (`Channel(reduce_axes=(-1,))`) to per-spatial-position channel reduction `Channel(reduce_axes=(-ndim,))`, keeps
     `Tensor()`, accepts static/learned per-channel `Channel(reduce_axes=tuple(range(-(ndim - 1), 0)))`, and skips

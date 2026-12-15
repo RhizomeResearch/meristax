@@ -240,7 +240,7 @@ Some operators stay in floating point whatever the plan:
 
 - attention layers without quantizer slots, which `explain_activations` lists as `unsupported_attention`;
 - `ConvTranspose` and `WeightNormLinear` layers, which it lists as `unsupported_module`;
-- products that export as `Einsum`, and products with a float operand such as a relative position table;
+- products that export as `Einsum`;
 - quantized layers that a solver loop evaluates, as in `DEQ`: their scales, kernels and biases reach the loop body as
   loop inputs, and ONNX Runtime only fuses a convolution whose scales and bias are constants.
 

@@ -1067,6 +1067,53 @@ def test_audio_attention_slots_feed_every_product_they_belong_to(
     assert jnp.allclose(_audio_attention_forward(slotted, x), expected, atol=1e-6)
 
 
+def test_audio_attention_position_table_is_a_quantized_product_operand():
+    attn = AudioAttention(16, 2, chunk_size=4, context_left=3, key=jr.PRNGKey(92))
+    table_site = "relative_k_proj.output_quantizer"
+    spec = lignax.presets.a8_static_per_tensor
+    default_plan = mxq.activation_plan(attn, spec)
+    assert table_site not in {site.path for site in default_plan.sites}
+    skipped = dict(mxq.explain_activations(attn, default_plan).skipped)
+    assert skipped[table_site] == "qkv_inputs_excluded"
+
+    plan = mxq.activation_plan(attn, spec, include_qkv_inputs=True)
+    site = {site.path: site for site in plan.sites}[table_site]
+    assert (site.kind, site.asymmetry_reason) == ("output", "two_sided")
+    assert mxq.explain_activations(attn, plan).matched == plan.sites
+
+    x = jr.normal(jr.PRNGKey(93), (8, 16))
+    calibrated, report = mxq.calibrate_activations(
+        attn, plan, _audio_attention_forward, [x], mode="static"
+    )
+    stats = {site.path: site for site in report.sites}[table_site]
+    projected = jax.vmap(attn.relative_k_proj)(
+        AudioRelPositionalEncoding(16, attn.context_size).table
+    )
+    # The input of the projection is quantized too, so the range is close, not equal.
+    assert stats.min_val == pytest.approx(float(projected.min()), abs=0.05)
+    assert stats.max_val == pytest.approx(float(projected.max()), abs=0.05)
+    assert isinstance(
+        calibrated.relative_k_proj.output_quantizer, lignax.StaticQuantizer
+    )
+
+    # The quantized table is what multiplies the queries.
+    float_out = _audio_attention_forward(attn, x)
+    zero_table = eqx.tree_at(
+        lambda m: m.relative_k_proj,
+        attn,
+        ActQuantized(attn.relative_k_proj, None, _Zero()),
+    )
+    no_positions = eqx.tree_at(
+        lambda m: m.relative_k_proj.weight, attn, replace_fn=jnp.zeros_like
+    )
+    expected = _audio_attention_forward(no_positions, x)
+    assert not jnp.allclose(expected, float_out, atol=1e-3)
+    assert jnp.allclose(_audio_attention_forward(zero_table, x), expected, atol=1e-6)
+    assert jnp.array_equal(
+        _audio_attention_forward(mxq.strip_activations(calibrated), x), float_out
+    )
+
+
 def test_sam3_packed_memory_attention_applies_the_attention_quantizers():
     attention = CrossAttention(16, 2, key=jr.PRNGKey(90))
     k_query, k_key, k_value = jr.split(jr.PRNGKey(91), 3)

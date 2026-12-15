@@ -94,6 +94,8 @@ class _Candidate:
     in_features: int | None
     one_sided: bool
     pre_skip_reason: str | None = None
+    # Result site of a projection that its parent multiplies with another activation.
+    product_operand: bool = False
 
 
 def _has_act_quant_field(node: Any) -> bool:
@@ -149,9 +151,14 @@ def _projection_candidates(
     inner: eqx.nn.Linear | eqx.nn.Conv,
     *,
     one_sided: bool,
+    product_operand: bool,
     pre_skip_reason: str | None,
 ) -> tuple[_Candidate, ...]:
-    """Return the input site of a projection, plus the output site of a convolution."""
+    """Return the input site of a projection, plus its output site.
+
+    A convolution has an output site, and so does a projection whose result is
+    an operand of a product in its parent.
+    """
     module_path = key_path_to_path(key_path)
     is_conv = isinstance(inner, eqx.nn.Conv)
     input_site = _Candidate(
@@ -167,14 +174,15 @@ def _projection_candidates(
         one_sided=one_sided,
         pre_skip_reason=pre_skip_reason,
     )
-    if not is_conv:
+    if not (is_conv or product_operand):
         return (input_site,)
-    # A convolution result is two-sided whatever activation produced its input.
+    # The result is two-sided whatever activation produced the input.
     output_site = dataclasses.replace(
         input_site,
         site_path=_site_path_for(module_path, "output"),
         kind="output",
         one_sided=False,
+        product_operand=product_operand,
     )
     return (input_site, output_site)
 
@@ -187,6 +195,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
         key_path: tuple[Any, ...],
         *,
         one_sided: bool,
+        product_operand: bool,
         inside_peft_internal: bool,
     ) -> None:
         if (
@@ -204,7 +213,8 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
             module_path = key_path_to_path(key_path)
             inner = _unwrap_layer(node)
             is_conv = isinstance(inner, eqx.nn.Conv)
-            for kind in ("input", "output") if is_conv else ("input",):
+            has_output_site = is_conv or product_operand
+            for kind in ("input", "output") if has_output_site else ("input",):
                 candidates.append(
                     _Candidate(
                         key_path=key_path,
@@ -217,6 +227,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
                         conv_ndim=None,
                         in_features=None,
                         one_sided=one_sided and kind == "input",
+                        product_operand=product_operand and kind == "output",
                         pre_skip_reason=(
                             "already_wrapped"
                             if getattr(node, _PROJECTION_SLOTS[kind]) is not None
@@ -232,6 +243,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
                 getattr(node, target_attr),
                 (*key_path, jtu.GetAttrKey(target_attr)),
                 one_sided=one_sided,
+                product_operand=product_operand,
                 inside_peft_internal=inside_peft_internal,
             )
             return
@@ -245,6 +257,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
                         node,
                         inner,
                         one_sided=one_sided,
+                        product_operand=product_operand,
                         pre_skip_reason=(
                             "peft_internal" if inside_peft_internal else None
                         ),
@@ -267,6 +280,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
                     child,
                     (*key_path, *sub_kp),
                     one_sided=one_sided if is_base else False,
+                    product_operand=product_operand if is_base else False,
                     inside_peft_internal=inside_peft_internal or not is_base,
                 )
             return
@@ -297,6 +311,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
                     node,
                     node,
                     one_sided=one_sided,
+                    product_operand=product_operand,
                     pre_skip_reason="peft_internal" if inside_peft_internal else None,
                 )
             )
@@ -349,10 +364,10 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
                 )
             )
 
-        one_sided_children: frozenset[str] = frozenset()
-        hook = getattr(node, "_one_sided_input_children", None)
-        if callable(hook):
-            one_sided_children = frozenset(hook())
+        declared: dict[str, frozenset[str]] = {}
+        for hook_name in ("_one_sided_input_children", "_product_operand_children"):
+            hook = getattr(node, hook_name, None)
+            declared[hook_name] = frozenset(hook()) if callable(hook) else frozenset()
 
         children_with_path, treedef = jtu.tree_flatten_with_path(
             node, is_leaf=lambda x: x is not node
@@ -366,19 +381,20 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
                 and sub_kp[0].name == "act_quant"
             ):
                 continue
-            child_one_sided = (
-                len(sub_kp) == 1
-                and isinstance(sub_kp[0], jtu.GetAttrKey)
-                and sub_kp[0].name in one_sided_children
+            child_name = (
+                sub_kp[0].name
+                if len(sub_kp) == 1 and isinstance(sub_kp[0], jtu.GetAttrKey)
+                else None
             )
             _walk(
                 child,
                 (*key_path, *sub_kp),
-                one_sided=child_one_sided,
+                one_sided=child_name in declared["_one_sided_input_children"],
+                product_operand=child_name in declared["_product_operand_children"],
                 inside_peft_internal=inside_peft_internal,
             )
 
-    _walk(model, (), one_sided=False, inside_peft_internal=False)
+    _walk(model, (), one_sided=False, product_operand=False, inside_peft_internal=False)
     return tuple(candidates)
 
 
@@ -561,7 +577,10 @@ def activation_plan(
 
     ``include_conv_outputs=True`` also quantizes the result of every convolution
     whose input is selected. ONNX Runtime runs a convolution on its integer
-    kernel only when both sides are quantized.
+    kernel only when both sides are quantized. ``include_qkv_inputs=True``
+    quantizes the operands of attention products: the ``q``, ``k`` and ``v``
+    slots, and the result of a projection that its parent names in
+    ``_product_operand_children()``, such as a relative position table.
     """
     if not isinstance(spec, lignax.QSpec):
         raise TypeError(f"spec must be a lignax.QSpec, got {type(spec).__name__}.")
@@ -606,7 +625,11 @@ def activation_plan(
         if cand.kind in ("q", "k", "v") and not include_qkv_inputs:
             reasons["qkv_inputs_disabled"] += 1
             continue
-        if cand.kind == "output" and not include_conv_outputs:
+        if cand.kind == "output" and cand.product_operand:
+            if not include_qkv_inputs:
+                reasons["qkv_inputs_disabled"] += 1
+                continue
+        elif cand.kind == "output" and not include_conv_outputs:
             reasons["conv_outputs_disabled"] += 1
             continue
 
@@ -695,7 +718,7 @@ def explain_activations(
             reason = cand.pre_skip_reason
         elif cand.kind == "probs":
             reason = "attention_probs_excluded"
-        elif cand.kind in ("q", "k", "v"):
+        elif cand.kind in ("q", "k", "v") or cand.product_operand:
             reason = "qkv_inputs_excluded"
         elif cand.kind == "output":
             reason = "conv_outputs_excluded"
