@@ -433,26 +433,30 @@ flowchart TD
   - `meristax.quantize` and `meristax.finetune.calibration` remain disjoint (zero imports between them, distinct public
     function and type names).
 
-- **Coordinated `lignax v0.2.0` prerequisites (landed before Meristax bumps to `"lignax>=0.2.0,<0.3.0"`):**
+- **Coordinated `lignax v0.2.0` prerequisites (implemented in `../lignax`; PyPI publication precedes Meristax's bump to
+  `"lignax>=0.2.0,<0.3.0"`):**
 
   1. **Byte-identical `v0.1.x` wire serialization:** Every `v0.1.x` `QSpec`, `Encoding`, `RangeEstimator`, and
-     `PlanManifest` emits byte-identical `to_dict()` JSON in `lignax v0.2.0`, preserving quantized checkpoint
-     fingerprints (`meristax.serialization._quantization_fingerprint`) and `FineTuneBundle` lineage hashes.
+     `PlanManifest` emits byte-identical `to_dict()` JSON in `lignax v0.2.0` (pinned against
+     `tests/data/v0_1_wire_reference.json`), preserving quantized checkpoint fingerprints
+     (`meristax.serialization._quantization_fingerprint`) and `FineTuneBundle` lineage hashes.
   1. **Migrating off internal `lignax` hooks:**
-     - Reuse **already-public** `lignax` utilities: `lignax.paths.escape_glob_path`, `lignax.paths.split_unescaped_dots`
-       (retiring `_plan.py:_escape_lignax_path`), `lignax.paths.key_path_to_str` (replacing
-       `lignax.errors.format_key_path` across `core/_quantize.py`, `_resolve.py`, and `_plan.py`), and
-       `lignax.spec.normalize_float_dtype_name` (used by `_qlora_stream.py` and `_loftq.py`).
-     - Add **two new public `lignax v0.2.0` validators**:
+     - Reuse **already-public** `lignax` utilities (with `numerics`, `paths`, and `spec` re-exported in `lignax.__all__`
+       for PEP 561 type-checking): `lignax.paths.escape_glob_path`, `lignax.paths.split_unescaped_dots` (retiring
+       `_plan.py:_escape_lignax_path`), `lignax.paths.key_path_to_str` (replacing `lignax.errors.format_key_path` across
+       `core/_quantize.py`, `_resolve.py`, and `_plan.py`), and `lignax.spec.normalize_float_dtype_name` (used by
+       `_qlora_stream.py` and `_loftq.py`).
+     - Use the **two new public `lignax v0.2.0` validators**:
        - `lignax.paths.validate_node_integrity(node: Any, *, path: str = "") -> None` (re-exported as
          `lignax.validate_node_integrity`, replacing private `node._check_integrity(...)` calls across
          `core/_quantize.py`, `quantize/_fixed.py`, and `serialization.py`).
        - `lignax.StaticQuantizer.validate_scale_structure(encoding: Encoding, scale_shape: tuple[int, ...], zero_point: Array | None = None, global_scale: Array | None = None) -> None`
          (public classmethod replacing `lignax.quantizer._validate_static_scale_structure` in
          `serialization._validate_activation_manifest`).
-  1. **Promoted `Normative` `asymmetric_weight_target`:** Promote
+  1. **Promoted `Normative` `asymmetric_weight_target`:**
      `lignax.ptq.asymmetric_weight_target(weight: Array, cross_cov: Array, h_tilde_factor: HessianFactor, *, alpha: float = 1.0) -> Array`
-     from `Provisional` to `Normative` once reference `GPTAQ` / `QEP` parity tests pass in `lignax v0.2.0` CI.
+     is promoted from `Provisional` to `Normative` in `lignax v0.2.0` (verified against `GPTAQ` / `QEP` closed-form
+     equations in `lignax` CI and returning `float32`).
   1. **Added `Provisional` single-leaf `lignax.ptq.magr`:**
      ```python
      def magr(
@@ -468,13 +472,15 @@ flowchart TD
      Equinox dependency, zero cross-batch optimizer state). Validates `alpha >= 0.0`, `isinstance(num_iters, int)` with
      `num_iters >= 1`, `ridge >= 0.0`, and 2D `weight`; symmetrizes
      $H_{\text{reg}} = \frac{1}{2}(H + H^\top) + \text{ridge}\cdot I$; estimates $\lambda_{\max}(H_{\text{reg}})$ via
-     15-step `float32` `Precision.HIGHEST` power iteration from deterministic unit seed
-     $v_0 = \mathbf{1}_{d_{\text{in}}} / \sqrt{d_{\text{in}}}$ to bound step size
-     $\eta = 0.95 / \max(\lambda_{\max}(H_{\text{reg}}), 10^{-8})$; minimizes
-     $\frac{1}{2}\operatorname{tr}((W - W_0) H_{\text{reg}} (W - W_0)^\top) + \alpha \|W\|_\infty$ via row-wise Moreau
-     $\ell_1$-ball projection of radius $\tau = \eta \alpha$ ($W_{t+1} = Z_t - \Pi_{\|\cdot\|_1 \le \eta\alpha}(Z_t)$,
-     $Z_t = W_t - \eta(W_t - W_0)H_{\text{reg}}$); and returns unmutated `weight` in `weight.dtype` if `alpha == 0.0` or
-     any input/intermediate becomes non-finite. `lignax.ptq` remains free of iterative gradient optimizer loops.
+     15-step `float32` `Precision.HIGHEST` power iteration from a non-uniform deterministic unit seed floored by
+     $\|H_{\text{reg}} v_{\text{top}}\|_2$ and $\max(\operatorname{diag}(H_{\text{reg}}))$ (avoiding zero-row-sum
+     constant-vector nullspaces) to bound step size $\eta = 0.95 / \max(\lambda_{\max}(H_{\text{reg}}), 10^{-8})$;
+     minimizes $\frac{1}{2}\operatorname{tr}((W - W_0) H_{\text{reg}} (W - W_0)^\top) + \alpha \|W\|_\infty$ in
+     displacement coordinates $\Delta_t = W_t - W_0$ via telescoping water-filling Moreau $\ell_1$-ball projection of
+     radius $\tau = \eta \alpha$ ($W_{t+1} = Z_t - \Pi_{\|\cdot\|_1 \le \eta\alpha}(Z_t)$,
+     $Z_t = W_0 + \Delta_t - \eta \Delta_t H_{\text{reg}}$, with transient GSPMD TP column-to-row resharding matching
+     `gptq`); and returns unmutated `weight` in `weight.dtype` if `alpha == 0.0` or any input/intermediate becomes
+     non-finite. `lignax.ptq` remains free of iterative gradient optimizer loops.
 
 ### 2. Canonical Path Addressing (`_paths.py`), Transient `ActQuantized` Extraction, and Value Digests
 
@@ -1649,7 +1655,7 @@ The implementation lands in eight ordered incremental sections respecting the th
 (`../lignax` -> `../auxinax` -> `meristax`) and the acyclic `meristax.quantize` module DAG. Each section ends with an
 executable exit checkpoint before starting the next section.
 
-### 1. Upstream `lignax v0.2.0` Public Validators, PTQ Promotions, and Wire Lock (`../lignax`)
+### 1. Upstream `lignax v0.2.0` Public Validators, PTQ Promotions, and Wire Lock (`../lignax` — Implemented Locally; PyPI Publish Pending)
 
 #### 1. `../lignax/pyproject.toml` (Modify)
 
@@ -1669,12 +1675,13 @@ executable exit checkpoint before starting the next section.
     and add `"magr"` to `ptq.__all__`:
     - Validate `alpha >= 0.0`, `isinstance(num_iters, int)` with `num_iters >= 1`, `ridge >= 0.0`, and 2D `weight`.
     - Symmetrize $H_{\text{reg}} = \frac{1}{2}(H + H^\top) + \text{ridge}\cdot I$ in `float32`, run 15-step `float32`
-      (`jax.lax.Precision.HIGHEST`) power iteration on $H_{\text{reg}}$ from deterministic unit seed
-      $v_0 = \mathbf{1}_{d_{\text{in}}} / \sqrt{d_{\text{in}}}$, and set
-      $\eta = 0.95 / \max(\lambda_{\max}(H_{\text{reg}}), 10^{-8})$.
-    - Run fixed-count `jax.lax.fori_loop` iterations with row-wise Moreau $\ell_1$-ball projection of radius
-      $\tau = \eta \alpha$ ($Z_t = W_t - \eta(W_t - W_0)H_{\text{reg}}$,
-      $W_{t+1} = Z_t - \Pi_{\|\cdot\|_1 \le \eta\alpha}(Z_t)$).
+      (`jax.lax.Precision.HIGHEST`) power iteration on $H_{\text{reg}}$ from a non-uniform deterministic unit seed
+      floored by $\|H_{\text{reg}} v_{\text{top}}\|_2$ and $\max(\operatorname{diag}(H_{\text{reg}}))$ (avoiding
+      zero-row-sum constant-vector nullspaces), and set $\eta = 0.95 / \max(\lambda_{\max}(H_{\text{reg}}), 10^{-8})$.
+    - Run fixed-count `jax.lax.fori_loop` iterations in displacement coordinates $\Delta_t = W_t - W_0$ with telescoping
+      water-filling Moreau $\ell_1$-ball projection of radius $\tau = \eta \alpha$
+      ($Z_t = W_0 + \Delta_t - \eta \Delta_t H_{\text{reg}}$, $W_{t+1} = Z_t - \Pi_{\|\cdot\|_1 \le \eta\alpha}(Z_t)$)
+      and transient GSPMD TP column-to-row resharding.
     - Return unmutated `weight` in `weight.dtype` if `alpha == 0.0` or any input/intermediate is non-finite.
   - Maintain zero Equinox dependency and zero optimizer state, keeping `lignax.ptq` free of iterative optimizer loops.
 
@@ -1704,22 +1711,24 @@ executable exit checkpoint before starting the next section.
 
 - **Type / Scope:** Sibling `lignax v0.2.0` top-level public exports.
 - **Proposed Changes & Rationale:**
-  - Re-export `validate_node_integrity` in `lignax.__all__` (Meristax reuses already-public
-    `lignax.paths.key_path_to_str` and `lignax.spec.normalize_float_dtype_name` directly without modifying `spec.py`).
+  - Re-export `validate_node_integrity` (alongside `numerics`, `paths`, and `spec`) in `lignax.__all__` (Meristax reuses
+    already-public `lignax.paths.key_path_to_str` and `lignax.spec.normalize_float_dtype_name` directly without
+    modifying `spec.py`).
 
-#### 6. `../lignax/tests/test_ptq.py`, `../lignax/tests/test_quantizer.py`, and `../lignax/tests/test_plans_and_lifecycle.py` (Modify)
+#### 6. `../lignax/tests/test_ptq.py`, `../lignax/tests/test_quantizer.py`, `../lignax/tests/test_calibrate.py`, and `../lignax/tests/test_plans_and_lifecycle.py` (Modify)
 
 - **Type / Scope:** Sibling `lignax v0.2.0` unit, parity, and wire-regression test suites.
 - **Proposed Changes & Rationale:**
-  - Add reference `GPTAQ`/`QEP` parity tests gating `asymmetric_weight_target` promotion and Zhang et al. (NeurIPS 2024)
-    `magr` $\ell_\infty$-reduction, symmetrized $H_{\text{reg}}$ step-size stability, and `alpha == 0.0` / non-finite
-    fallback tests in `test_ptq.py`.
+  - Add reference `GPTAQ`/`QEP` parity and `float32` output tests gating `asymmetric_weight_target` promotion and Zhang
+    et al. (NeurIPS 2024) `magr` $\ell_\infty$-reduction, KKT optimality, centered-feature nullspace stability, and
+    `alpha == 0.0` / non-finite fallback tests in `test_ptq.py`.
   - Add public validator coverage (`validate_node_integrity` across all five `ATOMIC_NODE_TYPES` plus `TypeError` on
-    non-atomic inputs, `StaticQuantizer.validate_scale_structure`) and a regression test verifying
-    `CalibratedParams.to_static_quantizer` (`src/lignax/calibrate.py:1040`) normalizes `spec.range = lignax.fixed`.
-  - Add a frozen `v0.1.x` `QSpec` / `Encoding` / `RangeEstimator` / `PlanManifest` `to_dict()` byte-identity regression
-    test in `test_plans_and_lifecycle.py` so Meristax `config.json["quantization"]["fingerprint"]` hashes stay invariant
-    across the `lignax` upgrade.
+    non-atomic inputs in `test_plans_and_lifecycle.py`, `StaticQuantizer.validate_scale_structure` in
+    `test_quantizer.py`) and a regression test in `test_calibrate.py` verifying `CalibratedParams.to_static_quantizer`
+    normalizes `spec.range = lignax.fixed`.
+  - Add a frozen `v0.1.2` `QSpec` / `Encoding` / `RangeEstimator` / `PlanManifest` `to_dict()` byte-identity regression
+    fixture (`tests/data/v0_1_wire_reference.json`) and test in `test_plans_and_lifecycle.py` so Meristax
+    `config.json["quantization"]["fingerprint"]` hashes stay invariant across the `lignax` upgrade.
 
 #### 7. `../lignax/src/lignax/EGM.md` and `../lignax/docs/designs/02-calibration-and-ptq.md` (Modify)
 

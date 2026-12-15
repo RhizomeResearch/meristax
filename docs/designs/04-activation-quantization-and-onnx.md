@@ -192,8 +192,8 @@ activation quantization and ONNX deployment:
   bodies (their `Linear`/`Conv` projections still receive `ActQuantized`, and `explain_activations` reports skipped
   attention modules).
 - **Outlier-resistant PTQ calibrators and cross-layer folding:** Histogram, percentile, and MSE range calibrators,
-  `Conv-BN` folding, `SmoothQuant`, `AWQ`, `RepQ-ViT`, `GPTQ`, `AdaRound`, `CLoQ`, and mixed-precision allocation belong
-  to `lignax` `02-calibration-and-ptq.md` and Meristax `05-calibration-and-ptq.md`.
+  `SmoothQuant`, `AWQ`, `RepQ-ViT`, `GPTQ`, `QEP`/`GPTAQ`, `MagR`, `AdaRound`/`FIMA-Q`, `CLoQ`, and mixed-precision
+  allocation belong to `lignax` `02-calibration-and-ptq.md` and Meristax `05-calibration-and-ptq.md`.
 - **Hardware-native low-precision compute wrappers:** `QuantizedLinear` compute wrappers over `lignax` `dot_general`
   (`FP8`, `MXFP8`, `NVFP4`/`MXFP4`), `config.json["quantization"]["compute"]`, and delayed-scaling `amax` history belong
   to `06-low-precision-compute.md`.
@@ -1280,10 +1280,10 @@ ______________________________________________________________________
 
 ## Future Improvements
 
-- **Calibration collectors and outlier-resistant PTQ (`05-calibration-and-ptq.md`, planned):** Extends
-  `calibrate_activations(..., method=...)` with histogram, percentile, and MSE observers and adds `Conv-BN` folding,
-  `SmoothQuant`, `AWQ`, `RepQ-ViT`, `GPTQ`, `AdaRound`, and `CLoQ` without changing `ActQuantized`, `AttentionActQuant`,
-  or `config.json["quantization"]`.
+- **Calibration collectors and outlier-resistant PTQ ([05-calibration-and-ptq.md](05-calibration-and-ptq.md), draft):**
+  Extends `calibrate_activations(..., method=...)` with histogram, percentile, and MSE observers and adds `SmoothQuant`,
+  `AWQ`, `RepQ-ViT`, `GPTQ`, `QEP`/`GPTAQ`, `MagR`, `AdaRound`/`FIMA-Q`, mixed-precision allocation, and `CLoQ` without
+  changing `ActQuantized`, `AttentionActQuant`, or `config.json["quantization"]`.
 - **Low-precision hardware compute wrappers (`06-low-precision-compute.md`, planned):** Reuses
   `meristax.core.layers._apply._call_batched`, introduces backward stochastic rounding on hardware `FP8`, `MXFP8`, and
   `NVFP4`/`MXFP4` `dot_general` wrappers, and populates the reserved `"compute"` key in `config.json["quantization"]`.
