@@ -155,11 +155,12 @@ embeddings, norms, biases, and PEFT internals.
 
 - **Attention sites:** every softmax attention layer has the four slots: core `Attention` / `CrossAttention`,
   `EmbeddingGemma2` text, vision and audio attention, vision `WindowedAttention`, `SHSA`, `SHMA`, `MMSA`, `SQA`,
-  `ConvAttention`, and tabular `Attention`, `CrossAttention`, `InContextAttention`. `SHSA` and `SHMA` keep their
-  operands channels-first, so give them per-tensor specs: a per-token dynamic spec would reduce over the token axis.
-  Kernel attention (`LinearAttention`, `RFAttention`, and `LinearAngularAttention`, optional `sparse_reg=True` softmax
-  term included), the tabular `AttentionDecoder` and `AttentionPoolingClassifierHead` have no slots;
-  `explain_activations` lists them as `unsupported_attention`.
+  `ConvAttention`, and tabular `Attention`, `CrossAttention`, `InContextAttention`, `AttentionDecoder`. `SHSA` and
+  `SHMA` keep their operands channels-first, so give them per-tensor specs: a per-token dynamic spec would reduce over
+  the token axis. The decoder attends to the one-hot labels: its `v` slot quantizes them and its `probs` slot the
+  head-averaged weights. Kernel attention (`LinearAttention`, `RFAttention`, and `LinearAngularAttention`, optional
+  `sparse_reg=True` softmax term included) and `AttentionPoolingClassifierHead` have no slots; `explain_activations`
+  lists them as `unsupported_attention`.
 
 - **cuDNN attention:** fused cuDNN attention (`implementation="cudnn"`) cannot run with active `act_quant`; switch to
   `with_attention_implementation(model, "xla")` before installing activation quantizers.

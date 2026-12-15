@@ -195,10 +195,10 @@ activation quantization and ONNX deployment:
   `WindowedAttention`, `MMSA`, `SHSA`, `SHMA`, `ConvAttention`, and `EmbeddingGemma2` Conformer `AudioAttention` retain
   their own bodies and apply `act_quant` at their own four sites (§2.1). Kernel attention (`LinearAttention`,
   `RFAttention`, and `LinearAngularAttention`, whose optional `sparse_reg=True` softmax term stays in floating point),
-  the tabular `AttentionDecoder`, `AttentionPool`, and `AttentionPoolingClassifierHead` get no attention sites: their
-  `Linear`/`Conv` projections still receive `ActQuantized`, and `explain_activations` reports as `unsupported_attention`
-  every module whose class name contains `attention`, that declares no `act_quant` field and that holds no other such
-  module: a block that only contains attention layers is not reported.
+  `AttentionPool`, and `AttentionPoolingClassifierHead` get no attention sites: their `Linear`/`Conv` projections still
+  receive `ActQuantized`, and `explain_activations` reports as `unsupported_attention` every module whose class name
+  contains `attention`, that declares no `act_quant` field and that holds no other such module: a block that only
+  contains attention layers is not reported.
 - **Outlier-resistant PTQ calibrators and cross-layer folding:** Histogram, percentile, and MSE range calibrators,
   `SmoothQuant`, `AWQ`, `RepQ-ViT`, `GPTQ`, `QEP`/`GPTAQ`, `MagR`, `AdaRound`/`FIMA-Q`, `CLoQ`, and mixed-precision
   allocation belong to `lignax` `02-calibration-and-ptq.md` and Meristax `05-calibration-and-ptq.md`.
@@ -645,12 +645,14 @@ Invariants:
   `_quantize_attention_operands(act_quant, q, k, v)` immediately before the query-key product and
   `_quantize_attention_probs(act_quant, probs)` after the softmax and before dropout: vision `WindowedAttention`,
   `SHSA`, `SHMA`, `MMSA`, `SQA`, `ConvAttention`; tabular `Attention`, `CrossAttention`, `InContextAttention` (through
-  `_scaled_dot_product_attention`, after the key/value head repeat); `EmbeddingGemma2` `AudioAttention`. Three sites
-  differ from the consolidated layout:
+  `_scaled_dot_product_attention`, after the key/value head repeat) and `AttentionDecoder`; `EmbeddingGemma2`
+  `AudioAttention`. Four sites differ from the consolidated layout:
   - `SHSA` and `SHMA` hold their operands channels-first (`(head_dim, tokens)` and `(heads, head_dim, tokens)`), so a
     per-token dynamic spec (`Channel(reduce_axes=(-1,))`) reduces over tokens there; use per-tensor specs for them.
   - `MMSA`'s `probs` slot holds the head-mixed weights after `attn_proj2`, the operand of the value product. A linear
     layer produces them, so they can leave `[0, 1]`; the unsigned asymmetric spec follows the calibrated range.
+  - `AttentionDecoder` attends to the one-hot labels: its `v` slot quantizes them and its `probs` slot the weights
+    averaged over heads, the two operands of its value product.
   - `ConvAttention`'s `probs` slot follows its softmax or sigmoid, and `AudioAttention` quantizes `q` once for both the
     content product and the relative-position product, whose position table stays in floating point.
 - SAM 3's packed memory attention forwards its `CrossAttention.act_quant` to `chunked_attention`; like the tabular

@@ -60,6 +60,7 @@ from meristax.tabular.layers.attention import (
     InContextAttention,
     _scaled_dot_product_attention,
 )
+from meristax.tabular.layers.decoder import AttentionDecoder
 from meristax.vision.layers.attention import (
     MMSA,
     SHMA,
@@ -869,6 +870,12 @@ _ATTENTION_SLOT_CASES = {
         (6, 16),
         True,
     ),
+    "tabular_attention_decoder": (
+        lambda key: AttentionDecoder(3, 16, head_dim=8, num_heads=2, key=key),
+        lambda m, x: m(x[:4], x[4:], jnp.array([0, 1, 2, 1]), 4, inference=True),
+        (6, 16),
+        True,
+    ),
     "audio": (
         lambda key: AudioAttention(16, 2, chunk_size=4, context_left=3, key=key),
         _audio_attention_forward,
@@ -998,6 +1005,26 @@ def test_attention_slots_quantize_product_operands_and_post_softmax_weights():
     )
     with pytest.raises(ValueError, match="act_quant"):
         _scaled_dot_product_attention(q, k, v, 8, implementation="cudnn", act_quant=aq)
+
+    # Decoder: the values are the one-hot labels, weighted by the head average.
+    head = AttentionDecoder(
+        3, 16, head_dim=8, num_heads=2, use_softmax_scaling=False, key=jr.PRNGKey(88)
+    )
+    aq = _coarse_attention_quantizers(head)
+    train, test = jr.normal(jr.PRNGKey(89), (5, 16)), jr.normal(jr.PRNGKey(90), (4, 16))
+    targets = jnp.array([0, 2, 1, 1, 0])
+    q = jax.vmap(head.q_proj)(test).reshape(4, 2, 8).transpose(1, 0, 2)
+    k = jax.vmap(head.k_proj)(train).reshape(5, 2, 8).transpose(1, 0, 2)
+    logits = aq.q(q) @ jnp.swapaxes(aq.k(k), -1, -2) / jnp.sqrt(8.0)
+    weights = aq.probs(jax.nn.softmax(logits, axis=-1).mean(axis=0))
+    mass = weights @ aq.v(jax.nn.one_hot(targets, 3))
+    quantized_out = _with_act_quant(head, aq)(train, test, targets, 5, inference=True)
+    assert jnp.allclose(
+        quantized_out, jnp.log(jnp.clip(mass, min=1e-5) + 3e-5), atol=1e-5
+    )
+    assert not jnp.allclose(
+        quantized_out, head(train, test, targets, 5, inference=True), atol=1e-3
+    )
 
 
 class _Zero(eqx.Module):

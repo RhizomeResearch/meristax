@@ -10,6 +10,11 @@ import numpy as np
 from jaxtyping import Array, ArrayLike, Float, Int, PRNGKeyArray
 
 from meristax.core.layers._apply import _apply_linear
+from meristax.core.layers._quantize import (
+    AttentionActQuant,
+    _quantize_attention_operands,
+    _quantize_attention_probs,
+)
 from meristax.core.layers._registry import ClassDecorator
 from meristax.core.layers.activation import get_act
 from meristax.core.ops import softmax
@@ -124,11 +129,17 @@ class LinearLabelEmbedding(eqx.Module):
 
 @register_decoder()
 class AttentionDecoder(eqx.Module):
-    """Decode test-row logits by attending to labelled train-row embeddings."""
+    """Decode test-row logits by attending to labelled train-row embeddings.
+
+    The values of the attention are the one-hot labels, so the ``v`` slot of
+    ``act_quant`` quantizes them and ``probs`` the head-averaged weights that
+    multiply them.
+    """
 
     q_proj: eqx.nn.Linear
     k_proj: eqx.nn.Linear
     softmax_scaling: SoftmaxScaling | None
+    act_quant: AttentionActQuant | None
     num_classes: int = eqx.field(static=True)
     num_heads: int = eqx.field(static=True)
     head_dim: int = eqx.field(static=True)
@@ -160,6 +171,7 @@ class AttentionDecoder(eqx.Module):
             if use_softmax_scaling
             else None
         )
+        self.act_quant = None
         self.num_classes = num_classes
         self.num_heads = num_heads
         self.head_dim = head_dim
@@ -195,18 +207,15 @@ class AttentionDecoder(eqx.Module):
         if self.softmax_scaling is not None:
             q = self.softmax_scaling(q, n_train)
 
-        scores = jnp.einsum(
-            "hmd,hnd->hmn",
-            q,
-            k,
-            preferred_element_type=jnp.promote_types(
-                jnp.result_type(q, k), jnp.float32
-            ),
-        )
+        out_dtype = q.dtype
+        score_dtype = jnp.promote_types(jnp.result_type(q, k), jnp.float32)
+        one_hot = jax.nn.one_hot(targets, self.num_classes, dtype=score_dtype)
+        q, k, one_hot = _quantize_attention_operands(self.act_quant, q, k, one_hot)
+        scores = jnp.einsum("hmd,hnd->hmn", q, k, preferred_element_type=score_dtype)
         attn = softmax(scores / jnp.sqrt(self.head_dim), axis=-1)
-        one_hot = jax.nn.one_hot(targets, self.num_classes, dtype=attn.dtype)
-        probs = attn.mean(axis=0) @ one_hot
-        return jnp.log(jnp.clip(probs, min=1e-5) + 3e-5).astype(q.dtype)
+        weights = _quantize_attention_probs(self.act_quant, attn.mean(axis=0))
+        probs = weights @ one_hot
+        return jnp.log(jnp.clip(probs, min=1e-5) + 3e-5).astype(out_dtype)
 
 
 @register_decoder()

@@ -101,10 +101,12 @@ tabular layer registry.
 - `Attention`, `CrossAttention` and `InContextAttention` declare `act_quant: AttentionActQuant | None` (`None` after
   construction) and pass it to `_scaled_dot_product_attention`, which quantizes `q`, `k`, `v` after the key/value head
   repeat and the probabilities after the softmax, and raises `ValueError` for `implementation="cudnn"` with an active
-  `act_quant`. `AttentionDecoder` has no slot [attention.py:\_scaled_dot_product_attention].
+  `act_quant` [attention.py:\_scaled_dot_product_attention].
 - `AttentionDecoder` uses `meristax.core.ops.softmax` on scores accumulated in at least float32, averages probabilities
   over heads and sums their mass per class in that precision, and casts the final log probabilities to the query dtype.
-  It computes `log(clip(probs, 1e-5) + 3e-5)` [decoder.py:AttentionDecoder.\_\_call\_\_].
+  It computes `log(clip(probs, 1e-5) + 3e-5)`. Its `act_quant: AttentionActQuant | None` (`None` after construction)
+  quantizes `q` after the softmax scaling, `k`, the one-hot labels in the `v` slot, and the head-averaged weights in the
+  `probs` slot, so both of its products have two quantized operands [decoder.py:AttentionDecoder.\_\_call\_\_].
 - `regression_borders` ports upstream `_spline_based_regression_borders`: float64 `np.interp` over the v2.5 reference
   points (x scaled by `num_buckets / 5000`, antisymmetric around index `num_buckets / 2`, ends at ±128), cast to
   float32, so it bit-matches the upstream buffer; `num_buckets < 1` raises `ValueError` [decoder.py:regression_borders].
