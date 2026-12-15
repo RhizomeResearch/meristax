@@ -579,10 +579,12 @@ default `jax2onnx.to_onnx` calls outside `lowering_context("qdq")`):
   - `Transpose`, `Reshape`, `Squeeze`, `Unsqueeze`, `Slice`, and `Gather` move above a per-tensor
     `QuantizeLinear -> DequantizeLinear` pair, or onto the codes of a weight; a per-channel scale follows its axis
     through `Transpose` only.
-  - An activation quantized before `jax.lax.map` / `jax.lax.scan` is quantized again inside the `Loop` body when the
-    body passes it on unchanged. This is exact for one constant `float32` scale per tensor and keeps the chunk bodies
-    of `chunked_attention` and `_block_local_sliding_attention` on integer kernels. Weights closed over by a body stay
-    float there.
+  - No engine fuses across a `Loop` boundary, so a value that is dequantized before `jax.lax.map` / `jax.lax.scan` is
+    dequantized inside the `Loop` body when the body passes it on unchanged. An activation is quantized again there,
+    which is exact for one constant `float32` scale per tensor and keeps the chunk bodies of `chunked_attention` and
+    `_block_local_sliding_attention` on integer kernels. A weight enters the body as its integer codes with their static
+    shape, and a float `Gemm` bias is added after the product, so `Linear` layers called in a body fuse into `QGemm`. A
+    weight that is rearranged between its dequantization and the loop stays float in the body.
 - **ONNX IR version:** `jax2onnx` keeps ONNX IR version 10. `onnx.checker.check_model(full_check=True)` and ONNX Runtime
   accept IR 10 with `int4`, `int2`, and `float4_e2m1fn` tensors at opsets 21–25, so no opset-dependent IR version is
   required.
@@ -759,8 +761,8 @@ v (pre-padding in sliding attn) ─► [act_quant.v] ─┴──► einsum(prob
   in `chunked_attention`, which normalizes 3D/4D inputs to carry an explicit leading `batch` axis, and
   `(q_heads * seq_len * win_len) // raw_scale.size` in unbatched 3D `_block_local_sliding_attention`, raising
   `ValueError` on symbolic `_DimExpr`), and reject `DynamicQuantizer(Tensor())` or query-axis-varying static/learned
-  scales on `probs`. Quantizing once outside `jax.lax.map` costs no ONNX fusion: `jax2onnx` repeats per-tensor
-  `float32` pairs inside the `Loop` body (§1.2), so neither site moves quantizers into its chunk body.
+  scales on `probs`. Quantizing once outside `jax.lax.map` costs no ONNX fusion: `jax2onnx` repeats per-tensor `float32`
+  pairs inside the `Loop` body (§1.2), so neither site moves quantizers into its chunk body.
 - **Fail-fast `cudnn` guard:** Both `with_attention_implementation(model, "cudnn")` and forward execution raise
   `ValueError` naming `with_attention_implementation(model, "xla")` when `act_quant` is non-`None`.
 
@@ -997,10 +999,11 @@ def export_onnx(
    importing `lignax`. Quantized models call `jax2onnx.to_onnx` on `jax.tree_util.Partial(_traced_entry, model)` inside
    `with lignax.export_ops.lowering_context(mode=lowering_mode)` (entered around the export call rather than inside
    `_traced_entry`, because `jax2onnx` traces `@onnx_function` bodies after the outer trace returns), lifting
-   deduplicated non-empty `QArray.values` via `StateInput(name=f"mx_q_{idx}", metadata={"meristax.path": path},
-   overridable=False)` with `allow_unused_state=True` strictly under `lowering_mode == "qdq"` (so `jax2onnx`
-   `StateInputs` finds all `StateInput` arrays as PyTree leaves without raising `StateCaptureError`), and trace with
-   `return_mode="ir"`. Missing-PRNG-key errors append an `inference=True` hint.
+   deduplicated non-empty `QArray.values` via
+   `StateInput(name=f"mx_q_{idx}", metadata={"meristax.path": path}, overridable=False)` with `allow_unused_state=True`
+   strictly under `lowering_mode == "qdq"` (so `jax2onnx` `StateInputs` finds all `StateInput` arrays as PyTree leaves
+   without raising `StateCaptureError`), and trace with `return_mode="ir"`. Missing-PRNG-key errors append an
+   `inference=True` hint.
 1. **Canonical provenance `metadata_props`:** Stamp `meristax.version`, `meristax.jax2onnx_version`,
    `meristax.model_class`, `meristax.onnx.profile` (resolved name), `meristax.onnx.lowering_mode`,
    `meristax.onnx.opset`, and—when quantized—`meristax.lignax_version` and `meristax.quantization.fingerprint`
@@ -1164,11 +1167,16 @@ def verify_onnx(
 - **ONNX Runtime CPU kernel coverage limits (`bfloat16`, `float4_e2m1fn`, `QLinearConv`):** ORT CPU lacks `FLOAT4E2M1`
   kernels and `DequantizeLinear` kernels for `float8_e8m0fnu` scales or `bfloat16` output, rejects `bfloat16` `Conv`
   below opset 22, and only fuses `Conv` into `QLinearConv` when output `QuantizeLinear` is also present (whereas `W8A8`
-  `MatMul` fuses to `MatMulIntegerToFloat` and `Gemm` to `QGemm`). *Mitigation:* `"ort_cpu"` rejects `fp4_e2m1fn`,
-  `float8_e8m0fnu`, and `bfloat16` offline in `validate_onnx_profile`; `DequantizeLinear-24` sets a float32
-  `output_dtype` for `"onnx_qdq"` `e8m0` exports and `bfloat16` results follow a float32 `DequantizeLinear` with `Cast`;
-  and `verify_onnx` counts `MatMulIntegerToFloat` and `QGemm` alongside `QLinearMatMul`, `QLinearConv`, and
-  `MatMulNBits`.
+  `MatMul` fuses to `MatMulIntegerToFloat` and `Gemm` to `QGemm`). That `QuantizeLinear` must read the `Conv` result
+  directly (past `Reshape` or `Transpose`, and past `Relu` only when its zero point is the lowest code), and a default
+  session does not fuse a signed pair that more than one operator reads. Activation sites quantize projection inputs
+  only, and the convolutional backbones apply a norm, scale, or activation to a convolution's result before the next
+  site, so with ORT 1.28 at opset 21 every `Conv` of the tiny model cases except one in `Sam3` runs in float.
+  *Mitigation:* `"ort_cpu"` rejects `fp4_e2m1fn`, `float8_e8m0fnu`, and `bfloat16` offline in `validate_onnx_profile`;
+  `DequantizeLinear-24` sets a float32 `output_dtype` for `"onnx_qdq"` `e8m0` exports and `bfloat16` results follow a
+  float32 `DequantizeLinear` with `Cast`; and `verify_onnx` counts `MatMulIntegerToFloat` and `QGemm` alongside
+  `QLinearMatMul`, `QLinearConv`, and `MatMulNBits`. This design adds no convolution result site, so `QLinearConv`
+  coverage of those backbones is not mitigated here.
 - **ORT 1.27–1.32 rejects signed 8-bit activations ahead of layout operators at `opset >= 21`:** ORT rewrites adjacent
   INT8 `QuantizeLinear -> DequantizeLinear` pairs to UINT8 without updating the `output_dtype` it adds itself when it
   moves a `DequantizeLinear` across `Transpose`, `Reshape`, `Squeeze`, `Unsqueeze`, `Slice`, or `MaxPool`, and session
