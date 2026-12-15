@@ -171,6 +171,31 @@ wa_report = mxonnx.verify_onnx(wa_onnx_path, converted_wa, extract, sample_batch
 assert wa_report.opt_off_vs_jax[0].max_abs_diff < 1e-4
 ```
 
+### How `verify_onnx` treats rounding boundaries
+
+JAX, ONNX Runtime's float kernels and its integer kernels are three correct evaluations of the same quantized model.
+They order their floating-point operations differently, so their values agree to about `1e-6` relative, and that is
+enough for a value that lands on a rounding boundary of a quantizer to take one code in one evaluation and the
+neighbouring code in another. The layers that follow amplify that single step: on a few inputs the outputs differ by far
+more than any tolerance that would still catch a defect, while the other inputs match exactly.
+
+`verify_onnx` therefore keeps its tolerances tight (Pass A `rtol=1e-4, atol=1e-4`; Pass B
+`rtol=1e-2, atol=1e-2, min_cosine_similarity=0.999` on quantized graphs) and measures what rounding can explain. When a
+batch fails them on a graph with `QuantizeLinear` nodes, it runs the unoptimized graph twice more, with every rounding
+boundary moved by `rounding_margin` quantization steps (default `1e-4`) in each direction, and accepts the batch if its
+outputs differ from the reference by no more than twice the distance those two runs move them. The report says how often
+that happened:
+
+- `opt_off_vs_jax_rounding_batches` and `opt_on_vs_opt_off_rounding_batches` count the batches of each pass that passed
+  only within the margin. Rounding boundaries are hit by a few inputs, so most batches should pass without it; a pass in
+  which every batch needs the margin points at a systematic difference.
+- `rounding_margin=0` turns the margin off and leaves only the tolerances.
+
+One systematic difference has a fix: `QLinearConv` and `QGemm` round the bias to a multiple of
+`input scale * weight scale`, while float kernels add it as it is. `mxq.calibrate_activations(mode="static")` rounds the
+biases to that grid (see [Quantization](quantization.md)); after QAT, or when the weights are converted after the
+activations are calibrated, call `mxq.align_biases(model)` on the converted model before exporting it.
+
 ### Run on ONNX Runtime integer kernels
 
 A default ONNX Runtime session runs an operator on integers only when every tensor around it is quantized: a product
@@ -226,12 +251,7 @@ full_path = mxonnx.export_onnx(
     profile="ort_cpu",
     opset=21,
 )
-# An integer convolution rounds on its own grid: against the unoptimized graph its result can move by one code, more
-# than the default Pass B tolerance of 1e-2 accepts. A tolerance applies to both passes, so assert Pass A separately.
-full_report = mxonnx.verify_onnx(
-    full_path, full_wa, extract, sample_batches, atol=5e-2
-)
-assert full_report.opt_off_vs_jax[0].max_abs_diff < 1e-4
+full_report = mxonnx.verify_onnx(full_path, full_wa, extract, sample_batches)
 assert full_report.float_kernel_ops == {}
 assert set(full_report.fused_quant_ops) == {"MatMulIntegerToFloat", "QLinearConv"}
 ```

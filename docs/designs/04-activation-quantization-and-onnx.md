@@ -1106,6 +1106,7 @@ def verify_onnx(
     atol: float | None = None,
     min_cosine_similarity: float | None = None,
     require_qdq_fusion: bool = False,
+    rounding_margin: float = 1e-4,
 ) -> OnnxVerificationReport: ...
 ```
 
@@ -1120,6 +1121,27 @@ def verify_onnx(
   - **Pass B (`opt_on_vs_opt_off`):** `GraphOptimizationLevel.ORT_ENABLE_ALL` (pinning
     `session.qdq_matmulnbits_accuracy_level="0"`) vs. Pass A — defaults to `rtol=1e-4, atol=1e-4` on pure-float models
     and `rtol=1e-2, atol=1e-2, min_cosine_similarity=0.999` when quantized nodes or metadata are present.
+- **Rounding envelope (`rounding_margin`, `_rounding.py:shift_rounding_boundaries`):** JAX, ORT float kernels and ORT
+  integer kernels order their floating-point operations differently, so a value on a rounding boundary of a
+  `QuantizeLinear` takes either neighbouring code and the following layers amplify that step. Measured on the tiny
+  `EmbeddingGemma2` audio export: one of 864 codes of one quantizer inside the `Loop` body differs (127 vs 126, its
+  float input differing by 8.3e-7 relative between integer and float kernels), which becomes a 1.4e-2 `max_abs_diff` on
+  31 of 96 output elements in Pass B, while the other sample batches match exactly; Pass A shows the same pattern on
+  FasterViT (five of six inputs at 1e-7, one at 3.3e-2). No output tolerance separates this from a defect, so the
+  tolerances stay as they are and a batch that fails them on a graph with `QuantizeLinear` nodes passes only if, for
+  every output, `‖candidate − reference‖₂ <= 2 * sqrt(‖g₊ − g‖₂² + ‖g₋ − g‖₂²)`, where `g` is the Pass A output and
+  `g₊`, `g₋` are the outputs of the unoptimized graph with `x + rounding_margin * scale` and
+  `x − rounding_margin * scale` fed to every `QuantizeLinear` (two extra `ORT_DISABLE_ALL` sessions, created only when a
+  batch fails; main graph, nested `Loop`/`If`/`Scan` bodies and function bodies; a scale along an axis is reshaped to
+  that axis; a node whose input and scale types the graph does not state, or that quantizes in blocks, is not shifted,
+  which only narrows the envelope). The default `1e-4` steps is the float32 disagreement of two evaluations at 8-bit
+  code magnitudes (`255 * 4e-7`). `OnnxVerificationReport` gains `rounding_margin`, `opt_off_vs_jax_rounding_batches`
+  and `opt_on_vs_opt_off_rounding_batches` (batches of each pass accepted only by the envelope); `rounding_margin=0`
+  disables it, and the failure message names the margin, the measured distances and `mxq.align_biases`. A model given as
+  a path keeps its external data on disk: the shifted graphs are serialized without tensor payloads and loaded with
+  `session.model_external_initializers_file_folder_path`. The envelope bounds what it accepts but cannot tell a defect
+  of the same size from rounding on the same batch, which is why the report counts the batches and why systematic
+  sources are removed at the source (`align_biases`, §4).
 - **Profiler-based post-optimization fusion telemetry:** During Pass B on `Q/DQ` graphs, enable
   `sess_options.enable_profiling = True` into a temporary file (unlinked in `finally`), parse `"cat": "Node"`
   `args["op_name"]` entries from `sess.end_profiling()` (~KB JSON regardless of model size), record `fused_quant_ops`

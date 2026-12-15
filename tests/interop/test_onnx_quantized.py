@@ -36,6 +36,7 @@ from meristax.multimodal.models.embeddinggemma2.audio import (
     AudioRelPositionalEncoding,
 )
 from meristax.onnx._export import _insert_zeros, _integer_transposed_convolutions
+from meristax.onnx._rounding import shift_rounding_boundaries
 from meristax.tabular.layers.attention import InContextAttention
 from meristax.vision.layers.attention import (
     MMSA,
@@ -774,8 +775,7 @@ def test_transposed_convolution_runs_on_an_integer_kernel_in_the_ort_cpu_profile
             profile=profile,
             opset=21,
         )
-        # An integer convolution rounds on its own grid, so its result can move by one code.
-        report = mxonnx.verify_onnx(proto, w8a8, _upsample_batch, batches, atol=5e-2)
+        report = mxonnx.verify_onnx(proto, w8a8, _upsample_batch, batches)
         return report.fused_quant_ops, report.float_kernel_ops
 
     # ONNX Runtime has no integer ConvTranspose, so only the convolution form fuses. With a
@@ -804,8 +804,11 @@ def test_aligned_biases_make_integer_and_float_kernels_agree():
             profile="ort_cpu",
             opset=21,
         )
-        report = mxonnx.verify_onnx(proto, w8a8, _upsample_batch, batches, atol=5e-2)
+        # Off the grid the kernels disagree beyond the default tolerances.
+        tolerances = {} if align_biases else {"atol": 5e-2, "rounding_margin": 0.0}
+        report = mxonnx.verify_onnx(proto, w8a8, _upsample_batch, batches, **tolerances)
         assert report.fused_quant_ops == {"QLinearConv": 3}
+        assert report.opt_on_vs_opt_off_rounding_batches == 0
         return max(stats.max_abs_diff for stats in report.opt_on_vs_opt_off)
 
     # QLinearConv rounds its bias to a multiple of `input scale * kernel scale`; the
@@ -1342,3 +1345,168 @@ def test_verify_onnx_synthetic_qdq_fusion_telemetry_and_hygiene(tmp_path: Path):
 
     with pytest.raises(TypeError, match="tuple or list"):
         mxonnx.verify_onnx(dup_model, dummy, ref_dup, [b1])  # type: ignore[list-item]
+
+
+def _near_tie_qdq_model() -> tuple[Any, np.ndarray, np.ndarray]:
+    """Build ``x -> Q -> DQ -> y`` with step 0.5, and inputs away from and next to a boundary."""
+    graph = helper.make_graph(
+        nodes=[
+            helper.make_node("QuantizeLinear", ["x", "scale", "zero"], ["codes"]),
+            helper.make_node("DequantizeLinear", ["codes", "scale", "zero"], ["y"]),
+        ],
+        name="near_tie_qdq",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 8])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 8])],
+        initializer=[
+            helper.make_tensor("scale", TensorProto.FLOAT, [], [0.5]),
+            helper.make_tensor("zero", TensorProto.INT8, [], [0]),
+        ],
+    )
+    proto = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
+    proto.ir_version = 10
+    codes = np.asarray([[-4, -3, -1, 0, 1, 2, 3, 4], [4, 2, 0, -2, -4, 3, 1, -1]])
+    inside = ((codes + 0.2) * 0.5).astype(np.float32)
+    # Two values sit 2e-5 steps below the boundary between their code and the next one.
+    near_tie = inside.copy()
+    near_tie[0, 2] = np.float32((-1 + 0.5 - 2e-5) * 0.5)
+    near_tie[1, 5] = np.float32((3 + 0.5 - 2e-5) * 0.5)
+    return proto, inside, near_tie
+
+
+def test_verify_onnx_accepts_only_differences_within_the_rounding_envelope(
+    tmp_path: Path,
+):
+    proto, inside, near_tie = _near_tie_qdq_model()
+    dummy = eqx.nn.Identity()
+
+    def reference(step: float, early: float) -> Any:
+        """Quantize like the graph, rounding ``early`` steps before each boundary."""
+
+        def fn(_m: Any, x: jax.Array) -> jax.Array:
+            return jnp.clip(jnp.rint(x / 0.5 + early), -128.0, 127.0) * step
+
+        return fn
+
+    exact = mxonnx.verify_onnx(proto, dummy, reference(0.5, 0.0), [(near_tie,)])
+    assert exact.rounding_margin == 1e-4
+    assert exact.opt_off_vs_jax_rounding_batches == 0
+    assert exact.opt_on_vs_opt_off_rounding_batches == 0
+
+    # An evaluation that is 5e-5 steps off puts both near-tie values on the next code: one
+    # whole step apart, on a batch whose other values agree.
+    off_by_a_tie = reference(0.5, 5e-5)
+    batches = [(inside,), (near_tie,)]
+    accepted = mxonnx.verify_onnx(proto, dummy, off_by_a_tie, batches)
+    assert accepted.opt_off_vs_jax[0].max_abs_diff == 0.5
+    assert accepted.opt_off_vs_jax_rounding_batches == 1
+    assert accepted.opt_on_vs_opt_off_rounding_batches == 0
+
+    # The same holds for a model whose tensors live in an external file.
+    external = tmp_path / "near_tie.onnx"
+    big = onnx.ModelProto.FromString(proto.SerializeToString())
+    big.graph.initializer.append(
+        helper.make_tensor("unused", TensorProto.FLOAT, [1024], [0.0] * 1024)
+    )
+    onnx.save(
+        big,
+        str(external),
+        save_as_external_data=True,
+        location="near_tie.onnx.data",
+        size_threshold=0,
+    )
+    from_file = mxonnx.verify_onnx(external, dummy, off_by_a_tie, batches)
+    assert from_file.opt_off_vs_jax_rounding_batches == 1
+
+    # A margin narrower than the 2e-5 steps to the boundary does not reach it; no margin
+    # leaves the tolerances alone.
+    for margin in (1e-5, 0.0):
+        with pytest.raises(ValueError, match="Pass A .* parity failed"):
+            mxonnx.verify_onnx(
+                proto, dummy, off_by_a_tie, batches, rounding_margin=margin
+            )
+    with pytest.raises(ValueError, match="rounding_margin=1e-05"):
+        mxonnx.verify_onnx(proto, dummy, off_by_a_tie, batches, rounding_margin=1e-5)
+
+    # A wrong step is a defect. No value of `inside` is near a boundary, so nothing excuses
+    # it there; next to the two near-tie values it is still far beyond what they explain.
+    for wrong_step, batch in ((0.55, inside), (2.0, near_tie)):
+        with pytest.raises(ValueError, match="Pass A .* parity failed"):
+            mxonnx.verify_onnx(proto, dummy, reference(wrong_step, 0.0), [(batch,)])
+
+    for invalid in (-1e-4, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="rounding_margin"):
+            mxonnx.verify_onnx(
+                proto, dummy, reference(0.5, 0.0), batches, rounding_margin=invalid
+            )
+
+
+def test_rounding_shift_follows_scale_axes_and_nested_graphs():
+    scale = np.asarray([0.5, 0.25, 1.0], dtype=np.float32)
+    branch = helper.make_graph(
+        nodes=[
+            helper.make_node("QuantizeLinear", ["per_axis", "s", "z"], ["inner_q"]),
+            helper.make_node("DequantizeLinear", ["inner_q", "s", "z"], ["inner"]),
+        ],
+        name="branch",
+        inputs=[],
+        outputs=[helper.make_tensor_value_info("inner", TensorProto.FLOAT, [2, 3, 2])],
+    )
+    graph = helper.make_graph(
+        nodes=[
+            helper.make_node(
+                "QuantizeLinear", ["x", "scales", "zeros"], ["x_q"], axis=1
+            ),
+            helper.make_node(
+                "DequantizeLinear", ["x_q", "scales", "zeros"], ["per_axis"], axis=1
+            ),
+            helper.make_node(
+                "If", ["flag"], ["y"], then_branch=branch, else_branch=branch
+            ),
+        ],
+        name="axes_and_branches",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3, 2])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 3, 2])],
+        initializer=[
+            helper.make_tensor("scales", TensorProto.FLOAT, [3], scale.tolist()),
+            helper.make_tensor("zeros", TensorProto.INT8, [3], [0, 0, 0]),
+            helper.make_tensor("s", TensorProto.FLOAT, [], [0.125]),
+            helper.make_tensor("z", TensorProto.INT8, [], [0]),
+            helper.make_tensor("flag", TensorProto.BOOL, [], [True]),
+        ],
+        value_info=[
+            helper.make_tensor_value_info("per_axis", TensorProto.FLOAT, [2, 3, 2])
+        ],
+    )
+    proto = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
+    proto.ir_version = 10
+    onnx.checker.check_model(proto, full_check=True)
+
+    def quantize(x: np.ndarray, step: np.ndarray, steps: float) -> np.ndarray:
+        shifted = x.astype(np.float64) + steps * step
+        return np.clip(np.rint(shifted / step), -128, 127) * step
+
+    x = np.random.default_rng(7).uniform(-3, 3, (2, 3, 2)).astype(np.float32)
+    for steps in (0.3, -0.3):
+        shifted, count = shift_rounding_boundaries(proto, steps)
+        # Both branches hold a quantizer of their own.
+        assert count == 3
+        onnx.checker.check_model(shifted, full_check=True)
+        session = ort.InferenceSession(
+            shifted.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        (actual,) = session.run(None, {"x": x})
+        per_axis = quantize(x, scale.astype(np.float64)[None, :, None], steps)
+        expected = quantize(per_axis, np.float64(0.125), steps)
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-6)
+    # The caller's model is not modified.
+    assert [node.op_type for node in proto.graph.node] == [
+        "QuantizeLinear",
+        "DequantizeLinear",
+        "If",
+    ]
+
+    untyped = onnx.ModelProto.FromString(proto.SerializeToString())
+    del untyped.graph.value_info[:]
+    _, typed_only = shift_rounding_boundaries(untyped, 0.3)
+    # Without a stated type for `per_axis`, the nested quantizers keep their boundaries.
+    assert typed_only == 1
