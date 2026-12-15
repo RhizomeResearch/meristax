@@ -49,23 +49,33 @@ def _apply_act_quant(
 
 
 class ActQuantized(eqx.Module):
-    """Wrap a projection module to quantize its input activation tensor."""
+    """Wrap a projection module to quantize its input tensor, its result, or both."""
 
     _is_act_quant_wrapper: ClassVar[bool] = True
     layer: Any
     quantizer: Any = tagged("quant.activation", "quant.activation.input")
+    output_quantizer: Any = tagged(
+        "quant.activation", "quant.activation.output", default=None
+    )
 
-    def __init__(self, layer: Any, quantizer: Any) -> None:
-        if quantizer is None:
-            raise ValueError("ActQuantized requires a non-None quantizer.")
+    def __init__(
+        self, layer: Any, quantizer: Any, output_quantizer: Any = None
+    ) -> None:
+        if quantizer is None and output_quantizer is None:
+            raise ValueError(
+                "ActQuantized requires a non-None quantizer or output_quantizer."
+            )
         if getattr(layer, "_is_act_quant_wrapper", False):
             raise ValueError(
                 "ActQuantized cannot wrap another ActQuantized module; "
                 "strip existing activation wrappers first."
             )
-        _reject_stochastic_quantizer(quantizer, site="input")
+        for site, slot in (("input", quantizer), ("output", output_quantizer)):
+            if slot is not None:
+                _reject_stochastic_quantizer(slot, site=site)
         self.layer = layer
         self.quantizer = quantizer
+        self.output_quantizer = output_quantizer
 
     @property
     def _needs_key(self) -> bool:
@@ -93,11 +103,9 @@ class ActQuantized(eqx.Module):
         flatten_leading: bool = False,
     ) -> jax.Array:
         x_q = _apply_act_quant(self.quantizer, x)
-        if flatten_leading:
-            return _apply_module_last_dim(
-                self.layer, x_q, key=key, inference=inference, site=site
-            )
-        return _apply_linear(self.layer, x_q, key=key, inference=inference, site=site)
+        apply = _apply_module_last_dim if flatten_leading else _apply_linear
+        y = apply(self.layer, x_q, key=key, inference=inference, site=site)
+        return _apply_act_quant(self.output_quantizer, y)
 
     def __call__(
         self,
@@ -108,11 +116,13 @@ class ActQuantized(eqx.Module):
         **kwargs: Any,
     ) -> Any:
         x_q = _apply_act_quant(self.quantizer, x)
-        if args or kwargs:
-            if _needs_key(self.layer):
-                return self.layer(x_q, *args, key=key, inference=inference, **kwargs)
-            return self.layer(x_q, *args, **kwargs)
-        return _call_vector_module(self.layer, x_q, key=key, inference=inference)
+        if not (args or kwargs):
+            y = _call_vector_module(self.layer, x_q, key=key, inference=inference)
+        elif _needs_key(self.layer):
+            y = self.layer(x_q, *args, key=key, inference=inference, **kwargs)
+        else:
+            y = self.layer(x_q, *args, **kwargs)
+        return _apply_act_quant(self.output_quantizer, y)
 
 
 class AttentionActQuant(eqx.Module):

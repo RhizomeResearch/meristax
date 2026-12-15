@@ -120,6 +120,25 @@ def test_containers_validation_static_delegation_and_batched_dispatch():
     x1 = jr.normal(jr.PRNGKey(2), (16,))
     assert jnp.allclose(wrapped(x1), lin(dq(x1)), atol=1e-6)
 
+    # An output quantizer is applied to the layer result, with or without an input quantizer.
+    out_q = lignax.StaticQuantizer.from_range(
+        jnp.float32(-0.5), jnp.float32(0.5), lignax.presets.a8_static_per_tensor
+    )
+    assert jnp.allclose(ActQuantized(lin, dq, out_q)(x1), out_q(lin(dq(x1))), atol=1e-6)
+    out_only = ActQuantized(lin, None, out_q)
+    y_out = out_only(x1)
+    assert jnp.allclose(y_out, out_q(lin(x1)), atol=1e-6)
+    # The float result leaves the calibrated range; the quantized one sits on its grid.
+    assert jnp.abs(lin(x1)).max() > 0.5
+    codes = y_out / out_q.scale
+    assert jnp.allclose(codes, jnp.rint(codes), atol=1e-4)
+    assert codes.min() >= -128 and codes.max() <= 127
+    y_ref3 = jax.vmap(jax.vmap(lambda v: out_q(lin(v))))(x3)
+    assert jnp.allclose(_apply_linear(out_only, x3), y_ref3, atol=1e-6)
+    assert jnp.allclose(_apply_module_last_dim(out_only, x3), y_ref3, atol=1e-6)
+    with pytest.raises(ValueError, match="Stochastic"):
+        ActQuantized(lin, None, stoch_q)
+
     # ClippableLinear._call_batched preserves input/output clamping around ActQuantized.linear.
     clip_lin = ClippableLinear(16, 8, key=jr.PRNGKey(3))
     clip_lin = eqx.tree_at(
@@ -759,6 +778,70 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
     m_skipped = dict(m_report.skipped)
     assert "dwconv.quantizer" not in m_skipped
     assert m_skipped["deconv.quantizer"] == "unsupported_module"
+
+    # Convolution result sites are opt-in and exist exactly where the conv input is selected.
+    assert all(site.kind != "output" for site in mixed_plan.sites)
+    assert m_skipped["conv2d.output_quantizer"] == "conv_outputs_excluded"
+    out_plan = mxq.activation_plan(
+        mixed, lignax.presets.a8_dynamic_per_token, include_conv_outputs=True
+    )
+    o_by_path = {s.path: s for s in out_plan.sites}
+    conv_inputs = {
+        path.removesuffix("quantizer")
+        for path, site in o_by_path.items()
+        if site.kind == "input"
+        and isinstance(
+            functools.reduce(getattr, path.split(".")[:-1], mixed), eqx.nn.Conv
+        )
+    }
+    assert {"conv2d.", "dwconv."} <= conv_inputs
+    assert {
+        path.removesuffix("output_quantizer")
+        for path, site in o_by_path.items()
+        if site.kind == "output"
+    } == conv_inputs
+    assert "deconv.output_quantizer" not in o_by_path
+    # The result of a conv is two-sided even when its input follows a one-sided activation.
+    out_site = o_by_path["conv2d.output_quantizer"]
+    assert out_site.asymmetry_reason == "two_sided"
+    assert out_site.spec == o_by_path["conv2d.quantizer"].spec
+    # Filters that drop the conv input drop its result too.
+    for dropped in ({"allow_conv": False}, {"min_in_features": 9}):
+        dropped_plan = mxq.activation_plan(
+            mixed,
+            lignax.presets.a8_dynamic_per_token,
+            include_conv_outputs=True,
+            **dropped,
+        )
+        assert not any(s.path.startswith("conv2d.") for s in dropped_plan.sites)
+
+    out_prepared = mxq.prepare_activations(mixed, out_plan)
+    assert isinstance(out_prepared.conv2d.quantizer, lignax.DynamicQuantizer)
+    assert isinstance(out_prepared.conv2d.output_quantizer, lignax.DynamicQuantizer)
+    feat = jr.normal(jr.PRNGKey(57), (8, 5, 5))
+    site_q = lignax.DynamicQuantizer(spec=out_site.spec)
+    assert jnp.allclose(
+        out_prepared.conv2d(feat), site_q(mixed.conv2d(site_q(feat))), atol=1e-6
+    )
+    out_report = mxq.explain_activations(out_prepared, out_plan)
+    assert {s.path for s in out_report.matched} == set(o_by_path)
+    # An input-only wrapper reports its missing result site as excluded, not as wrapped.
+    in_only_report = mxq.explain_activations(
+        mxq.prepare_activations(mixed, mixed_plan), mixed_plan
+    )
+    assert (
+        dict(in_only_report.skipped)["conv2d.output_quantizer"]
+        == "conv_outputs_excluded"
+    )
+    out_stripped = mxq.strip_activations(out_prepared)
+    assert isinstance(out_stripped.conv2d, eqx.nn.Conv2d)
+    assert jnp.array_equal(out_stripped.conv2d(feat), mixed.conv2d(feat))
+
+    misplaced = dataclasses.replace(out_site, path="conv2d.quantizer")
+    with pytest.raises(ValueError, match=r"expected trailing '\.output_quantizer'"):
+        mxq.prepare_activations(
+            mixed, mxq.ActivationPlan(sites=(misplaced,), asymmetry="auto")
+        )
     assert m_skipped["wn.quantizer"] == "unsupported_module"
     assert m_skipped["win_attn.act_quant.probs"] == "unsupported_attention"
 

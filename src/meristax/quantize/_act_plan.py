@@ -43,10 +43,15 @@ from ._plan import _is_excluded_by_tags, _resolve_target_owners
 if TYPE_CHECKING:
     from meristax.finetune.config import TargetSpec
 
-type ActivationSiteKind = Literal["input", "q", "k", "v", "probs"]
+type ActivationSiteKind = Literal["input", "output", "q", "k", "v", "probs"]
 type AsymmetryPolicy = Literal["auto", "from_spec", "symmetric_only"]
 
 _ATTENTION_SITES: tuple[ActivationSiteKind, ...] = ("q", "k", "v", "probs")
+# Site kind -> ``ActQuantized`` field holding its quantizer.
+_PROJECTION_SLOTS: dict[ActivationSiteKind, str] = {
+    "input": "quantizer",
+    "output": "output_quantizer",
+}
 _LEAF_TREEDEF = jtu.tree_structure(0)
 
 
@@ -107,8 +112,8 @@ def _is_non_consolidated_attention(node: Any) -> bool:
 
 
 def _site_path_for(module_path: Path, kind: ActivationSiteKind) -> str:
-    if kind == "input":
-        return path_to_str((*module_path, "quantizer"))
+    if kind in _PROJECTION_SLOTS:
+        return path_to_str((*module_path, _PROJECTION_SLOTS[kind]))
     return path_to_str((*module_path, "act_quant", kind))
 
 
@@ -122,17 +127,18 @@ def _get_at_path(tree: Any, path: Path) -> Any:
     return current
 
 
-def _make_projection_candidate(
+def _projection_candidates(
     key_path: tuple[Any, ...],
     node: Any,
     inner: eqx.nn.Linear | eqx.nn.Conv,
     *,
     one_sided: bool,
     pre_skip_reason: str | None,
-) -> _Candidate:
+) -> tuple[_Candidate, ...]:
+    """Return the input site of a projection, plus the output site of a convolution."""
     module_path = key_path_to_path(key_path)
     is_conv = isinstance(inner, eqx.nn.Conv)
-    return _Candidate(
+    input_site = _Candidate(
         key_path=key_path,
         module_path=module_path,
         site_path=_site_path_for(module_path, "input"),
@@ -145,6 +151,16 @@ def _make_projection_candidate(
         one_sided=one_sided,
         pre_skip_reason=pre_skip_reason,
     )
+    if not is_conv:
+        return (input_site,)
+    # A convolution result is two-sided whatever activation produced its input.
+    output_site = dataclasses.replace(
+        input_site,
+        site_path=_site_path_for(module_path, "output"),
+        kind="output",
+        one_sided=False,
+    )
+    return (input_site, output_site)
 
 
 def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
@@ -170,21 +186,28 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
 
         if is_act_quant_wrapper(node):
             module_path = key_path_to_path(key_path)
-            candidates.append(
-                _Candidate(
-                    key_path=key_path,
-                    module_path=module_path,
-                    site_path=_site_path_for(module_path, "input"),
-                    kind="input",
-                    node=node,
-                    inner=_unwrap_layer(node),
-                    is_conv=isinstance(_unwrap_layer(node), eqx.nn.Conv),
-                    conv_ndim=None,
-                    in_features=None,
-                    one_sided=one_sided,
-                    pre_skip_reason="already_wrapped",
+            inner = _unwrap_layer(node)
+            is_conv = isinstance(inner, eqx.nn.Conv)
+            for kind in ("input", "output") if is_conv else ("input",):
+                candidates.append(
+                    _Candidate(
+                        key_path=key_path,
+                        module_path=module_path,
+                        site_path=_site_path_for(module_path, kind),
+                        kind=kind,
+                        node=node,
+                        inner=inner,
+                        is_conv=is_conv,
+                        conv_ndim=None,
+                        in_features=None,
+                        one_sided=one_sided and kind == "input",
+                        pre_skip_reason=(
+                            "already_wrapped"
+                            if getattr(node, _PROJECTION_SLOTS[kind]) is not None
+                            else None
+                        ),
+                    )
                 )
-            )
             return
 
         target_attr = getattr(type(node), "_act_quant_target_attr", None)
@@ -200,8 +223,8 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
         if is_peft_wrapper(node):
             inner = _unwrap_layer(node)
             if isinstance(inner, (eqx.nn.Linear, eqx.nn.Conv)):
-                candidates.append(
-                    _make_projection_candidate(
+                candidates.extend(
+                    _projection_candidates(
                         key_path,
                         node,
                         inner,
@@ -252,8 +275,8 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
             return
 
         if isinstance(node, (eqx.nn.Linear, eqx.nn.Conv)):
-            candidates.append(
-                _make_projection_candidate(
+            candidates.extend(
+                _projection_candidates(
                     key_path,
                     node,
                     node,
@@ -457,7 +480,7 @@ def _candidate_tags(
     effective_tagger: Tagger,
 ) -> frozenset[str]:
     tags = _module_tags(model, cand.key_path)
-    if cand.kind == "input":
+    if cand.kind in _PROJECTION_SLOTS:
         weight = getattr(cand.inner, "weight", None)
         weight_proxy: Any = None
         if weight is not None:
@@ -496,7 +519,7 @@ def _matches_target(
     cand: _Candidate,
     target_owners: frozenset[Path],
 ) -> bool:
-    if cand.kind == "input":
+    if cand.kind in _PROJECTION_SLOTS:
         return (
             cand.module_path in target_owners or _inner_peft_path(cand) in target_owners
         )
@@ -513,11 +536,17 @@ def activation_plan(
     include_embeddings: bool = False,
     include_attention_probs: bool = True,
     include_qkv_inputs: bool = False,
+    include_conv_outputs: bool = False,
     asymmetry: AsymmetryPolicy = "auto",
     min_in_features: int = 1,
     tagger: Tagger | None = None,
 ) -> ActivationPlan:
-    """Build a modality-agnostic :class:`ActivationPlan` for an Equinox model."""
+    """Build a modality-agnostic :class:`ActivationPlan` for an Equinox model.
+
+    ``include_conv_outputs=True`` also quantizes the result of every convolution
+    whose input is selected. ONNX Runtime runs a convolution on its integer
+    kernel only when both sides are quantized.
+    """
     if not isinstance(spec, lignax.QSpec):
         raise TypeError(f"spec must be a lignax.QSpec, got {type(spec).__name__}.")
     if spec.rounding == "stochastic":
@@ -561,8 +590,12 @@ def activation_plan(
         if cand.kind in ("q", "k", "v") and not include_qkv_inputs:
             reasons["qkv_inputs_disabled"] += 1
             continue
+        if cand.kind == "output" and not include_conv_outputs:
+            reasons["conv_outputs_disabled"] += 1
+            continue
 
-        if cand.kind == "input" and cand.is_conv and not allow_conv:
+        is_projection = cand.kind in _PROJECTION_SLOTS
+        if is_projection and cand.is_conv and not allow_conv:
             reasons["conv_disabled"] += 1
             continue
 
@@ -581,7 +614,7 @@ def activation_plan(
             continue
 
         if (
-            cand.kind == "input"
+            is_projection
             and cand.in_features is not None
             and cand.in_features < min_in_features
         ):
@@ -589,7 +622,7 @@ def activation_plan(
             continue
 
         site_spec: lignax.QSpec | None = spec
-        if cand.kind == "input" and cand.is_conv and cand.conv_ndim is not None:
+        if is_projection and cand.is_conv and cand.conv_ndim is not None:
             site_spec = _adapt_conv_activation_spec(spec, cand.conv_ndim)
             if site_spec is None:
                 reasons["incompatible_conv_granularity"] += 1
@@ -648,6 +681,8 @@ def explain_activations(
             reason = "attention_probs_excluded"
         elif cand.kind in ("q", "k", "v"):
             reason = "qkv_inputs_excluded"
+        elif cand.kind == "output":
+            reason = "conv_outputs_excluded"
         else:
             tags = _candidate_tags(model, cand, effective_tagger)
             excluded = _is_excluded_by_tags(
@@ -673,12 +708,14 @@ def explain_activations(
 
 def _parse_site_target(site: ActivationSite) -> tuple[Path, ActivationSiteKind]:
     parts = str_to_path(site.path)
-    if site.kind == "input":
-        if not parts or parts[-1] != "quantizer":
+    if site.kind in _PROJECTION_SLOTS:
+        slot = _PROJECTION_SLOTS[site.kind]
+        if not parts or parts[-1] != slot:
             raise ValueError(
-                f"Invalid input ActivationSite path {site.path!r}; expected trailing '.quantizer'."
+                f"Invalid {site.kind} ActivationSite path {site.path!r}; "
+                f"expected trailing '.{slot}'."
             )
-        return parts[:-1], "input"
+        return parts[:-1], site.kind
     if len(parts) < 2 or parts[-2] != "act_quant" or parts[-1] != site.kind:
         raise ValueError(
             f"Invalid attention ActivationSite path {site.path!r}; "
@@ -693,33 +730,39 @@ def _install_activation_quantizers[M: eqx.Module](
 ) -> M:
     """Install quantizers or probes at all sites in *site_quantizers*."""
     updated: Any = model
-    input_paths: list[Path] = []
-    input_wrapped: list[Any] = []
+    projection_groups: dict[Path, dict[str, Any]] = {}
     attention_groups: dict[Path, dict[str, Any]] = {}
 
     for site, quantizer in site_quantizers:
         target_path, kind = _parse_site_target(site)
-        if kind == "input":
+        if kind in _PROJECTION_SLOTS:
             try:
-                target_mod = _get_at_path(updated, target_path)
+                _get_at_path(model, target_path)
             except (AttributeError, IndexError, KeyError, TypeError) as exc:
                 raise ValueError(
                     f"Activation site path {site.path!r} does not exist in model."
                 ) from exc
-            wrapped = ActQuantized(target_mod, quantizer)
-            if not target_path:
-                updated = wrapped
-            else:
-                input_paths.append(target_path)
-                input_wrapped.append(wrapped)
+            slots = projection_groups.setdefault(target_path, {})
+            slots[_PROJECTION_SLOTS[kind]] = quantizer
         else:
             attention_groups.setdefault(target_path, {})[kind] = quantizer
 
-    if input_paths:
+    def _wrap(path: Path) -> ActQuantized:
+        slots = projection_groups[path]
+        return ActQuantized(
+            _get_at_path(model, path),
+            slots.get("quantizer"),
+            slots.get("output_quantizer"),
+        )
+
+    if () in projection_groups:
+        updated = _wrap(())
+    elif projection_groups:
+        wrapped_paths = list(projection_groups)
         updated = eqx.tree_at(
-            lambda tree: [_get_at_path(tree, p) for p in input_paths],
+            lambda tree: [_get_at_path(tree, p) for p in wrapped_paths],
             updated,
-            input_wrapped,
+            [_wrap(path) for path in wrapped_paths],
         )
 
     if attention_groups:

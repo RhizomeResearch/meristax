@@ -1693,6 +1693,7 @@ def _decode_quant_host(
 
 
 _ATTENTION_ACT_SITES = frozenset({"q", "k", "v", "probs"})
+_PROJECTION_ACT_SLOTS = ("quantizer", "output_quantizer")
 
 
 @dataclass(frozen=True)
@@ -1761,11 +1762,15 @@ def _quantization_fingerprint(
 
 def _parse_activation_entry_path(
     path: str,
-) -> tuple[str, tuple[str | int, ...], str | None]:
-    """Parse an activation manifest entry path into ``(kind, target_path, site)``."""
+) -> tuple[str, tuple[str | int, ...], str]:
+    """Parse an activation manifest entry path into ``(kind, target_path, site)``.
+
+    ``site`` is the ``ActQuantized`` field for ``"projection"`` entries and the
+    ``AttentionActQuant`` field for ``"attention"`` entries.
+    """
     parts = str_to_path(path)
-    if parts and parts[-1] == "quantizer":
-        return "input", parts[:-1], None
+    if parts and parts[-1] in _PROJECTION_ACT_SLOTS:
+        return "projection", parts[:-1], str(parts[-1])
     if (
         len(parts) >= 2
         and parts[-2] == "act_quant"
@@ -1773,8 +1778,8 @@ def _parse_activation_entry_path(
     ):
         return "attention", parts[:-2], str(parts[-1])
     raise ValueError(
-        f"Invalid activation manifest path {path!r}; expected '<module>.quantizer' "
-        "or '<attention>.act_quant.<q|k|v|probs>'."
+        f"Invalid activation manifest path {path!r}; expected '<module>.quantizer', "
+        "'<module>.output_quantizer' or '<attention>.act_quant.<q|k|v|probs>'."
     )
 
 
@@ -2534,13 +2539,14 @@ def _mark_pruned_head_tensors(
     *,
     proj_str: str,
     layer_prefix: str,
-    act_path: str,
+    act_paths: tuple[str, ...],
     candidates: tuple[Any, ...],
     inner_node: Any = None,
 ) -> None:
     head_parent = f"{proj_str}.weight" if proj_str else "weight"
+    pruned_prefixes = (f"{layer_prefix}.", *(f"{path}." for path in act_paths))
     for name in checkpoint.tensors:
-        if name.startswith((f"{layer_prefix}.", f"{act_path}.")):
+        if name.startswith(pruned_prefixes):
             logical_parents.setdefault(name, (head_parent, candidates))
     if inner_node is not None and getattr(inner_node, "bias", None) is not None:
         bias_name = f"{proj_str}.bias" if proj_str else "bias"
@@ -2625,22 +2631,21 @@ def _prepare_activation_template(
         )
 
     existing_act, existing_attn = _collect_existing_activation_wrappers(template)
-    input_entries: dict[tuple[str | int, ...], tuple[str, _ActivationEntry]] = {}
+    proj_entries: dict[
+        tuple[str | int, ...], dict[str, tuple[str, _ActivationEntry]]
+    ] = {}
     attn_entries: dict[
         tuple[str | int, ...], dict[str, tuple[str, _ActivationEntry]]
     ] = {}
     if act_manifest is not None:
         for act_path, entry in act_manifest.entries.items():
             kind, target_path, site = _parse_activation_entry_path(act_path)
-            if kind == "input":
-                input_entries[target_path] = (act_path, entry)
-            else:
-                assert site is not None
-                attn_entries.setdefault(target_path, {})[site] = (act_path, entry)
+            grouped = proj_entries if kind == "projection" else attn_entries
+            grouped.setdefault(target_path, {})[site] = (act_path, entry)
 
     # Reject or unwrap pre-wrapped template sites absent from the activation manifest.
     for w_path in sorted(existing_act, key=path_to_str, reverse=True):
-        if w_path in input_entries:
+        if w_path in proj_entries:
             continue
         wrapper = existing_act[w_path]
         w_str = path_to_str(w_path)
@@ -2692,9 +2697,10 @@ def _prepare_activation_template(
 
     # Pass A1: projection ActQuantized wrappers (innermost-first so nested paths stay valid)
     for proj_path in sorted(
-        input_entries, key=lambda p: (len(p), path_to_str(p)), reverse=True
+        proj_entries, key=lambda p: (len(p), path_to_str(p)), reverse=True
     ):
-        act_path, entry = input_entries[proj_path]
+        slot_map = proj_entries[proj_path]
+        act_paths = tuple(act_path for act_path, _ in slot_map.values())
         proj_str = path_to_str(proj_path)
         layer_prefix = f"{proj_str}.layer" if proj_str else "layer"
         try:
@@ -2709,14 +2715,14 @@ def _prepare_activation_template(
                     logical_parents,
                     proj_str=proj_str,
                     layer_prefix=layer_prefix,
-                    act_path=act_path,
+                    act_paths=act_paths,
                     candidates=ckpt_candidates,
                 )
                 continue
             if not strict:
                 continue
             raise ValueError(
-                f"Activation manifest path {act_path!r} does not exist in template."
+                f"Activation manifest path {act_paths[0]!r} does not exist in template."
             ) from exc
 
         inner_node = node.layer if is_act_quant_wrapper(node) else node
@@ -2740,42 +2746,74 @@ def _prepare_activation_template(
                 logical_parents,
                 proj_str=proj_str,
                 layer_prefix=layer_prefix,
-                act_path=act_path,
+                act_paths=act_paths,
                 candidates=head_candidates,
                 inner_node=inner_node,
             )
             continue
 
         if is_act_quant_wrapper(node):
-            if not _activation_quantizer_matches(node.quantizer, entry):
+            existing_slots = {
+                slot: getattr(node, slot)
+                for slot in _PROJECTION_ACT_SLOTS
+                if getattr(node, slot) is not None
+            }
+            slots_mismatch = set(existing_slots) != set(slot_map) or any(
+                not _activation_quantizer_matches(existing_slots[slot], entry)
+                for slot, (_, entry) in slot_map.items()
+            )
+            if slots_mismatch:
                 if ignore_mismatched_head and is_head_proj:
                     head_parent = f"{proj_str}.weight" if proj_str else "weight"
-                    _, wire_children, _ = _activation_entry_child_specs(act_path, entry)
-                    for child_name in (
-                        *wire_children,
-                        *_quantizer_child_names(act_path, node.quantizer),
-                    ):
+                    child_names: list[str] = []
+                    for act_path, entry in slot_map.values():
+                        child_names.extend(
+                            _activation_entry_child_specs(act_path, entry)[1]
+                        )
+                    for slot, quantizer in existing_slots.items():
+                        slot_path = f"{proj_str}.{slot}" if proj_str else slot
+                        child_names.extend(_quantizer_child_names(slot_path, quantizer))
+                    for child_name in child_names:
                         logical_parents.setdefault(
                             child_name, (head_parent, head_candidates)
                         )
                         forced_mismatches.add(child_name)
                     continue
-                raise ValueError(
-                    f"Pre-wrapped ActQuantized at {act_path!r} does not match "
-                    f"checkpoint activation manifest ({entry.kind}, {entry.spec})."
-                )
+                if set(existing_slots) != set(slot_map):
+                    raise ValueError(
+                        f"Pre-wrapped ActQuantized at {proj_str!r} has slots "
+                        f"{sorted(existing_slots)}, expected {sorted(slot_map)}."
+                    )
+                for slot, (act_path, entry) in slot_map.items():
+                    if not _activation_quantizer_matches(existing_slots[slot], entry):
+                        raise ValueError(
+                            f"Pre-wrapped ActQuantized at {act_path!r} does not match "
+                            f"checkpoint activation manifest ({entry.kind}, {entry.spec})."
+                        )
         else:
-            placeholder = _make_placeholder_act_quantizer(act_path, entry)
+            placeholders = {
+                slot: _make_placeholder_act_quantizer(act_path, entry)
+                for slot, (act_path, entry) in slot_map.items()
+            }
             template = _replace_tree_path(
-                template, proj_path, ActQuantized(node, placeholder)
+                template,
+                proj_path,
+                ActQuantized(
+                    node,
+                    placeholders.get("quantizer"),
+                    placeholders.get("output_quantizer"),
+                ),
             )
 
-        active_entries[act_path] = entry
-        if is_head_proj:
-            head_parent = f"{proj_str}.weight" if proj_str else "weight"
-            _, wire_children, _ = _activation_entry_child_specs(act_path, entry)
-            for child_name in wire_children:
-                logical_parents.setdefault(child_name, (head_parent, head_candidates))
+        for act_path, entry in slot_map.values():
+            active_entries[act_path] = entry
+            if is_head_proj:
+                head_parent = f"{proj_str}.weight" if proj_str else "weight"
+                _, wire_children, _ = _activation_entry_child_specs(act_path, entry)
+                for child_name in wire_children:
+                    logical_parents.setdefault(
+                        child_name, (head_parent, head_candidates)
+                    )
 
     # Pass A2: attention AttentionActQuant containers
     for attn_path in sorted(attn_entries, key=path_to_str):

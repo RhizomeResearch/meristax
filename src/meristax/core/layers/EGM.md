@@ -50,14 +50,16 @@ names that are not re-exported there.
 
 ### Activation quantization containers (`_quantize.py`)
 
-- `[_quantize.py:ActQuantized]` (re-exported in `meristax.core.layers.__all__`): `lignax`-free 2-field `eqx.Module`
-  (`_is_act_quant_wrapper = True`, `layer`, `quantizer = tagged("quant.activation", "quant.activation.input")`). Rejects
-  `quantizer=None`, nested `ActQuantized`, and forward `rounding == "stochastic"` (`ValueError`). Delegates `_needs_key`
-  to `self.layer` and delegates static Equinox dataclass fields via `_apply._unwrap_layer(self)` (never forwarding
-  dynamic array leaves such as `.weight`/`.bias`). Implements
-  `_call_batched(x, *, key=None, inference=None, site=0, flatten_leading=False)` to quantize the full multi-dimensional
-  activation tensor once before dispatching `self.layer` via `_apply_module_last_dim` (`flatten_leading=True`) or
-  `_apply_linear` (`flatten_leading=False`), and `__call__` for direct unmapped callers (`eqx.nn.Conv` or 1D vectors).
+- `[_quantize.py:ActQuantized]` (re-exported in `meristax.core.layers.__all__`): `lignax`-free 3-field `eqx.Module`
+  (`_is_act_quant_wrapper = True`, `layer`, `quantizer = tagged("quant.activation", "quant.activation.input")`,
+  `output_quantizer = tagged("quant.activation", "quant.activation.output", default=None)`). `quantizer` is applied to
+  the layer input and `output_quantizer` to the layer result; either may be `None`. Rejects both being `None`, nested
+  `ActQuantized`, and forward `rounding == "stochastic"` (`ValueError`). Delegates `_needs_key` to `self.layer` and
+  delegates static Equinox dataclass fields via `_apply._unwrap_layer(self)` (never forwarding dynamic array leaves such
+  as `.weight`/`.bias`). Implements `_call_batched(x, *, key=None, inference=None, site=0, flatten_leading=False)` to
+  quantize the full multi-dimensional activation tensor once before dispatching `self.layer` via
+  `_apply_module_last_dim` (`flatten_leading=True`) or `_apply_linear` (`flatten_leading=False`), and `__call__` for
+  direct unmapped callers (`eqx.nn.Conv` or 1D vectors).
 - `[_quantize.py:AttentionActQuant]` (re-exported in `meristax.core.layers.__all__`): `lignax`-free 4-field `eqx.Module`
   (`_is_attention_act_quant = True`, `q`/`k`/`v`/`probs` tagged `"quant.activation"` + `"quant.activation.<site>"`,
   defaulting to `None`). Rejects all-`None` `(q, k, v, probs)` and forward `rounding == "stochastic"` (`ValueError`).

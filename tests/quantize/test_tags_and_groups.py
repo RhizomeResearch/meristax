@@ -729,6 +729,27 @@ def test_activation_quantizer_tags_labels_regularizers_conservation_and_surgery(
         "quant.activation.probs",
     } <= probs_zp.tags
 
+    # A convolution result quantizer carries its own site tag, not the input one.
+    conv = eqx.nn.Conv2d(4, 6, 3, key=jr.PRNGKey(62))
+    conv_learned, _ = mxq.calibrate_activations(
+        conv,
+        mxq.activation_plan(
+            conv, lignax.presets.a8_learned_per_tensor, include_conv_outputs=True
+        ),
+        lambda m, x: m(x),
+        [jr.normal(jr.PRNGKey(63), (4, 8, 8))],
+        mode="learned",
+    )
+    conv_infos = {i.logical_id: i for i in mxft.iter_param_infos(conv_learned)}
+    out_scale = conv_infos["output_quantizer.raw_scale"]
+    assert {
+        "quant.scale",
+        "quant.activation",
+        "quant.activation.output",
+    } <= out_scale.tags
+    assert not {"quant.activation.input", "weight"} & out_scale.tags
+    assert "quant.activation.input" in conv_infos["quantizer.raw_scale"].tags
+
     # 2. Optimizer labels & TrainableReport conservation across modes (static + learned trainable/frozen).
     for mode_spec in (
         mxft.TrainableSpec(mode="full"),

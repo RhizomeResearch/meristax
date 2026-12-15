@@ -56,11 +56,11 @@ The architecture spans five connected surfaces:
   `LearnedQuantizer.from_range`, standalone `LearnedQuantizer` freezing in `lignax.convert()`, and explicit
   `LearnedQuantizer.__call__(..., n_group=...)`.
 - **In-place `meristax.core` activation containers and scoped unfused XLA attention consolidation:** Adds `lignax`-free
-  `ActQuantized(layer, quantizer)` and `AttentionActQuant(q, k, v, probs)` containers, a batched-tensor dispatch hook
-  (`_call_batched`) in `meristax.core.layers`, one shared unfused XLA scaled dot-product attention (`SDPA`) helper for
-  non-chunked attention plus direct site wiring in `chunked_attention` and `EmbeddingGemma2` sliding attention, an
-  inversion-of-control one-sided activation protocol (`asymmetry="auto"`), and full fine-tuning, PEFT, accounting, and
-  digest integration.
+  `ActQuantized(layer, quantizer, output_quantizer=None)` and `AttentionActQuant(q, k, v, probs)` containers, a
+  batched-tensor dispatch hook (`_call_batched`) in `meristax.core.layers`, one shared unfused XLA scaled dot-product
+  attention (`SDPA`) helper for non-chunked attention plus direct site wiring in `chunked_attention` and
+  `EmbeddingGemma2` sliding attention, an inversion-of-control one-sided activation protocol (`asymmetry="auto"`), and
+  full fine-tuning, PEFT, accounting, and digest integration.
 - **Streaming O(1)-memory activation calibration (`mxq.calibrate_activations`):** Unifies static PTQ calibration and
   `LSQ`/`LSQ+` QAT range warm-start over an `Iterable` of batches via a batch-reducing `DebugEffect` primitive built
   solely on public JAX APIs (16 bytes transferred per per-tensor site per batch), composing through `jax.jit`, nested
@@ -153,8 +153,8 @@ activation quantization and ONNX deployment:
     `finetune.peft.prefix.PrefixAttention`, wire `_apply_act_quant` directly at the four sites in `chunked_attention`
     and `EmbeddingGemma2` `_block_local_sliding_attention`, preserve string-identical lowered StableHLO when
     `act_quant is None`, and fail fast with `ValueError` when `implementation="cudnn"` meets active `act_quant`.
-  - Add 2-field `ActQuantized(layer, quantizer)` and 4-field `AttentionActQuant(q, k, v, probs)` in
-    `meristax.core.layers` (rejecting forward `rounding == "stochastic"` until `06-low-precision-compute.md`), add
+  - Add 3-field `ActQuantized(layer, quantizer, output_quantizer=None)` and 4-field `AttentionActQuant(q, k, v, probs)`
+    in `meristax.core.layers` (rejecting forward `rounding == "stochastic"` until `06-low-precision-compute.md`), add
     `_call_batched` in `core/layers/_apply.py`, preserve QLoRA/QDoRA `_ResolvedLayer` placement and bidirectional
     weight/activation and PEFT/activation order-invariance, and expose `activation_plan`, `explain_activations`,
     `prepare_activations`, and `strip_activations` with modality-agnostic `asymmetry="auto"`.
@@ -182,10 +182,12 @@ activation quantization and ONNX deployment:
 
 ## Non-Goals
 
-- **Residual-add, projection-output, pre-Softmax `logits`, and forward stochastic activation rounding:** Residual sums
-  stay in floating point, projection-input sites cover targeted `Linear`/`Conv` (`Gemm`/`Conv`) inputs without double
-  quantization, pre-Softmax `logits` quantization amplifies `exp()` error and breaks `Q/DQ` fusion, and stochastic
-  activation rounding is deferred to backward low-precision compute (`06-low-precision-compute.md`).
+- **Residual-add, `Linear` projection-output, pre-Softmax `logits`, and forward stochastic activation rounding:**
+  Residual sums stay in floating point, projection-input sites cover targeted `Linear`/`Conv` (`Gemm`/`Conv`) inputs
+  without double quantization (a `Linear` result is never a site; a `Conv` result is one only under
+  `include_conv_outputs=True`, because ONNX Runtime needs it to select `QLinearConv`), pre-Softmax `logits` quantization
+  amplifies `exp()` error and breaks `Q/DQ` fusion, and stochastic activation rounding is deferred to backward
+  low-precision compute (`06-low-precision-compute.md`).
 - **Consolidating non-standard attention variants:** `tabular._scaled_dot_product_attention`, `vision.SQA`,
   `WindowedAttention`, `MMSA`, `SHSA`, `SHMA`, `ConvAttention`, `LinearAttention`, `LinearAngularAttention`,
   `RFAttention`, `EmbeddingGemma2` Conformer `AudioAttention`, and `AttentionPoolingClassifierHead` retain their own
@@ -604,6 +606,7 @@ class ActQuantized(eqx.Module):
     _is_act_quant_wrapper: ClassVar[bool] = True
     layer: Any
     quantizer: Any = tagged("quant.activation", "quant.activation.input")
+    output_quantizer: Any = tagged("quant.activation", "quant.activation.output", default=None)
 
 class AttentionActQuant(eqx.Module):
     _is_attention_act_quant: ClassVar[bool] = True
@@ -616,8 +619,10 @@ class AttentionActQuant(eqx.Module):
 Invariants:
 
 - `tagged(...)` (`meristax.core.parameters`) attaches semantic tags to all array leaves beneath each quantizer field.
-- `ActQuantized.__init__` rejects `quantizer=None`, nested `ActQuantized`, and `spec.rounding == "stochastic"`
-  (`ValueError`); `AttentionActQuant.__init__` rejects all-`None` `(q, k, v, probs)` and `rounding == "stochastic"`.
+- `ActQuantized` quantizes the layer input with `quantizer` and the layer result with `output_quantizer`; either may be
+  `None` (adding no PyTree leaves), and `__init__` rejects both being `None`, nested `ActQuantized`, and
+  `spec.rounding == "stochastic"` (`ValueError`); `AttentionActQuant.__init__` rejects all-`None` `(q, k, v, probs)` and
+  `rounding == "stochastic"`.
 - `ActQuantized._needs_key` delegates to `_needs_key(self.layer)`, and `ActQuantized.__getattr__` /
   `_ResolvedLayer.__getattr__` delegate static projection attributes (`in_features`, `out_features`, `in_channels`,
   `out_channels`, `kernel_size`, `groups`, `use_bias`, etc.) through `core.layers._apply._unwrap_layer(self)`.
@@ -771,10 +776,15 @@ v (pre-padding in sliding attn) ─► [act_quant.v] ─┴──► einsum(prob
 `meristax.quantize` shares `_is_excluded_by_tags`, `_escape_lignax_path`, and `TargetSpec` resolution between
 `weight_plan` and `activation_plan`:
 
-- `activation_plan(model, spec, *, target=None, allow_conv=True, include_head=False, include_embeddings=False, include_attention_probs=True, include_qkv_inputs=False, asymmetry: Literal["auto", "from_spec", "symmetric_only"] = "auto", min_in_features=1, tagger=None) -> ActivationPlan`:
+- `activation_plan(model, spec, *, target=None, allow_conv=True, include_head=False, include_embeddings=False, include_attention_probs=True, include_qkv_inputs=False, include_conv_outputs=False, asymmetry: Literal["auto", "from_spec", "symmetric_only"] = "auto", min_in_features=1, tagger=None) -> ActivationPlan`:
   - Defaults `include_attention_probs=True` (bounded `[0, 1]` post-Softmax tensor internal to attention) and
     `include_qkv_inputs=False` (avoiding redundant quantization after `qkv` projection unless post-RoPE quantization is
     requested), and raises `ValueError` summarizing filter reasons on 0 matches.
+  - `include_conv_outputs=True` adds an `"output"` site (`<module>.output_quantizer`) on the result of every
+    `eqx.nn.Conv` whose input site is selected: the same filters apply to both, so a result site never exists without
+    its input site. The result is two-sided whatever produced the input, so `"auto"` keeps the caller's symmetric `spec`
+    there. The switch defaults to `False` because the extra quantizer costs accuracy and only pays off for runtimes that
+    need both sides quantized (ONNX Runtime's `QLinearConv`).
   - Adapts channels-first `eqx.nn.Conv` `(C, *spatial)` (`ndim = num_spatial_dims + 1`): maps dynamic `per_token()`
     (`Channel(reduce_axes=(-1,))`) to per-spatial-position channel reduction `Channel(reduce_axes=(-ndim,))`, keeps
     `Tensor()`, accepts static/learned per-channel `Channel(reduce_axes=tuple(range(-(ndim - 1), 0)))`, and skips
@@ -917,12 +927,13 @@ Invariants:
   1. Validates `config.json["quantization"]`, shard headers against both manifests (including zero-tensor
      `DynamicQuantizer` entries), stray headers, and unpacked `CheckpointLimits` (maximum tensor/shard/total byte guards
      from [docs/designs/02-pretrained-weights.md](02-pretrained-weights.md)) before reading tensor payloads.
-  1. **Pass A (Activations):** Reconstructs `ActQuantized` (`<P>.quantizer`) and `AttentionActQuant`
-     (`<A>.act_quant.<site>`) containers from `"activations"` paths (raising `ValueError` on `load_weights` if a
-     pre-wrapped template mismatches the manifest). Under `ignore_mismatched_head=True`, compares `checkpoint.tensors`
-     shapes against template shapes across both top-level and composite head children (`head.linear`, `head.layers.*`,
-     `head.fc*`): `from_pretrained` skips wrapping mismatched head projections, while `load_weights` unwraps
-     `ActQuantized -> node.layer` before marking orphaned `head...layer.*` / `head...quantizer.*` keys as pruned.
+  1. **Pass A (Activations):** Reconstructs `ActQuantized` (`<P>.quantizer`, `<P>.output_quantizer`, grouped per
+     projection so that one wrapper holds both) and `AttentionActQuant` (`<A>.act_quant.<site>`) containers from
+     `"activations"` paths (raising `ValueError` on `load_weights` if a pre-wrapped template mismatches the manifest).
+     Under `ignore_mismatched_head=True`, compares `checkpoint.tensors` shapes against template shapes across both
+     top-level and composite head children (`head.linear`, `head.layers.*`, `head.fc*`): `from_pretrained` skips
+     wrapping mismatched head projections, while `load_weights` unwraps `ActQuantized -> node.layer` before marking
+     orphaned `head...layer.*` / `head...quantizer.*` keys as pruned.
   1. **Pass B (Weights) & Host Streaming:** Applies `PlanManifest` over activation-wrapped paths, registers
      `StaticQuantizer` leaves in both `skip_dtype_cast` and `exact_dtype_names` (keeping exact wire dtypes under
      `dtype=` loads while updating `QArray.compute_dtype` and casting unquantized float leaves), and bounds-checks
@@ -1175,14 +1186,15 @@ def verify_onnx(
   below opset 22, and only fuses `Conv` into `QLinearConv` when output `QuantizeLinear` is also present (whereas `W8A8`
   `MatMul` fuses to `MatMulIntegerToFloat` and `Gemm` to `QGemm`). That `QuantizeLinear` must read the `Conv` result
   directly (past `Reshape` or `Transpose`, and past `Relu` only when its zero point is the lowest code), and a default
-  session does not fuse a signed pair that more than one operator reads. Activation sites quantize projection inputs
-  only, and the convolutional backbones apply a norm, scale, or activation to a convolution's result before the next
-  site, so with ORT 1.28 at opset 21 every `Conv` of the tiny model cases except one in `Sam3` runs in float.
+  session does not fuse a signed pair that more than one operator reads. By default activation sites quantize projection
+  inputs only, and the convolutional backbones apply a norm, scale, or activation to a convolution's result before the
+  next site, so with ORT 1.28 at opset 21 every `Conv` of the tiny model cases except one in `Sam3` runs in float.
   *Mitigation:* `"ort_cpu"` rejects `fp4_e2m1fn`, `float8_e8m0fnu`, and `bfloat16` offline in `validate_onnx_profile`;
   `DequantizeLinear-24` sets a float32 `output_dtype` for `"onnx_qdq"` `e8m0` exports and `bfloat16` results follow a
   float32 `DequantizeLinear` with `Cast`; and `verify_onnx` counts `MatMulIntegerToFloat` and `QGemm` alongside
-  `QLinearMatMul`, `QLinearConv`, and `MatMulNBits`. This design adds no convolution result site, so `QLinearConv`
-  coverage of those backbones is not mitigated here.
+  `QLinearMatMul`, `QLinearConv`, and `MatMulNBits`. `activation_plan(..., include_conv_outputs=True)` adds the
+  convolution result site, and `"ort_cpu"` exports unsigned activation codes, which together put the convolutions of
+  those backbones on `QLinearConv`.
 - **ORT 1.27–1.32 rejects signed 8-bit activations ahead of layout operators at `opset >= 21`:** ORT rewrites adjacent
   INT8 `QuantizeLinear -> DequantizeLinear` pairs to UINT8 without updating the `output_dtype` it adds itself when it
   moves a `DequantizeLinear` across `Transpose`, `Reshape`, `Squeeze`, `Unsqueeze`, `Slice`, or `MaxPool`, and session

@@ -244,6 +244,30 @@ def test_calibration_per_channel_conv_and_padded_attention_probs_masking():
     assert cal_conv.quantizer.scale.shape == (4, 1, 1)
     assert np.allclose(rep_conv.sites[0].max_val, [1.0, 2.0, 3.0, 4.0])
 
+    # A conv result site is calibrated on the range of the float conv result.
+    out_plan = mxq.activation_plan(
+        conv, lignax.presets.a8_static_per_tensor, include_conv_outputs=True
+    )
+    noise = jr.normal(jr.PRNGKey(24), (2, 4, 4, 4))
+    cal_out, rep_out = mxq.calibrate_activations(
+        conv, out_plan, lambda m, x: m(x), list(noise), mode="static"
+    )
+    stats = {site.path: site for site in rep_out.sites}
+    assert set(stats) == {"quantizer", "output_quantizer"}
+    float_result = jax.vmap(conv)(noise)
+    assert np.isclose(stats["output_quantizer"].min_val, float_result.min())
+    assert np.isclose(stats["output_quantizer"].max_val, float_result.max())
+    assert stats["output_quantizer"].sample_count == float_result.size
+    # Signed symmetric 8-bit: the largest magnitude maps to code 127.
+    assert np.isclose(
+        cal_out.output_quantizer.scale, np.abs(float_result).max() / 127.0, rtol=1e-6
+    )
+    assert jnp.allclose(
+        cal_out(noise[0]),
+        cal_out.output_quantizer(conv(cal_out.quantizer(noise[0]))),
+        atol=1e-6,
+    )
+
     # Tail-padded chunked_attention & _block_local_sliding_attention probs masking:
     # padded query rows (q_idx >= query_len) must NOT contribute to sample_count or range.
     q = jr.normal(jr.PRNGKey(21), (2, 5, 4))

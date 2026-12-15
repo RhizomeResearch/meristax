@@ -418,15 +418,15 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   above 0 therefore turns on dropout in modules built without it, which then need a key in training
   [surgery.py:\_DROPOUT_RATES]. `set_dropout_rate`, `disable_dropout`, `set_stochastic_depth_rate`, and
   `disable_stochastic_depth` return the model unchanged, without resolving `exclude`, when it has no module of the types
-  they change. `replace_head` and `transfer_head` collapse `ActQuantized` child paths (`*.layer.*`, `*.quantizer.*`) to
-  the enclosing head slot, unwrap through `core.layers._apply._unwrap_layer`, and compare only the input widths of the
-  old and new heads, read from each head's first `eqx.nn.Linear` or `eqx.nn.Conv` layer, because a replacement head
-  defines its own outputs; `replace_head` checks `sample_features` on axis 0 for a conv head and on the last axis
-  otherwise. Output widths, read from the last such layer, are checked only against declared dimensions:
-  `make_linear_probe` and `vision.make_dense_probe` compare a given head with their `in_features` and `out_features`
-  [surgery.py:\_set_module_probability] [surgery.py:\_head_layer] [surgery.py:\_validate_head_replacement]
-  [surgery.py:\_validate_declared_head_dimensions] [feature_extraction.py:\_linear_probe_head]
-  [vision/dense.py:make_dense_probe]
+  they change. `replace_head` and `transfer_head` collapse `ActQuantized` child paths (`*.layer.*`, `*.quantizer.*`,
+  `*.output_quantizer.*`) to the enclosing head slot, unwrap through `core.layers._apply._unwrap_layer`, and compare
+  only the input widths of the old and new heads, read from each head's first `eqx.nn.Linear` or `eqx.nn.Conv` layer,
+  because a replacement head defines its own outputs; `replace_head` checks `sample_features` on axis 0 for a conv head
+  and on the last axis otherwise. Output widths, read from the last such layer, are checked only against declared
+  dimensions: `make_linear_probe` and `vision.make_dense_probe` compare a given head with their `in_features` and
+  `out_features` [surgery.py:\_set_module_probability] [surgery.py:\_head_layer]
+  [surgery.py:\_validate_head_replacement] [surgery.py:\_validate_declared_head_dimensions]
+  [feature_extraction.py:\_linear_probe_head] [vision/dense.py:make_dense_probe]
 - `adapter_transformer`, `adaptformer_transformer`, `lora_transformer`, `lora_transformer_all_linear`,
   `task_adapter_bank`, and `inspect_trainables` take a `tagger` like the other recipes; `vpt_deep` does not, as
   `apply_prompts` uses none. `lora_transformer_all_linear` wraps every `eqx.nn.Linear` except those holding a leaf the

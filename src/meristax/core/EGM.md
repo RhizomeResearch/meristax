@@ -37,15 +37,15 @@ its submodule.
   starting with `pwconv`, all in any case (`Conv_0`, `DWConv`, `PWConv1`) `[tags.py:_add_conv_stage_tags]`.
   `[tags.py:CANONICAL_TAGS]` lists documented tag names (including `embedding.stem`, `mlp.gate`, `mlp.up`, `mlp.down`,
   `block.mlp.{gate,up,down}`, `multimodal.{text,vision,audio,projector}`, `quant.latent`, `quant.frozen`, `quant.scale`,
-  `quant.zero_point`, `quant.activation`, and `quant.activation.{input,q,k,v,probs}`); `canonical_tags_for_path` also
-  emits names outside it, such as `block.N`, `backbone`, `bias`, `weight`, and those from `[tags.py:_add_peft_tags]`
-  (`lora`, `adapter`). `[tags.py:_add_mlp_tags]` matches `mlp`, `ffn`, `ffn1`, `ffn2`, and `feed_forward` containers and
-  tags `fc1`, `fc2`, `gate`, `up`, and `down` sub-parts (emitting `mlp.hidden`/`block.mlp.hidden` on `fc1`, `gate`, and
-  `up`). `[tags.py:Path]` is the `tuple[str | int, ...]` path type and `[tags.py:Tagger]` the
-  `(path, leaf) -> Iterable[str]` type. `[tags.py:infer_block_depth]` returns the innermost index under `blocks` or
-  `block`, `[tags.py:infer_depth]` returns that index or falls back to the index that follows `stages`,
-  `[tags.py:infer_depth_from_tags]` returns the `N` of `block.N` (or `stage.N` with `axis="stage"`) tags and raises
-  `ValueError` when they name several indices or `axis` is neither `"block"` nor `"stage"`, and
+  `quant.zero_point`, `quant.activation`, and `quant.activation.{input,output,q,k,v,probs}`); `canonical_tags_for_path`
+  also emits names outside it, such as `block.N`, `backbone`, `bias`, `weight`, and those from
+  `[tags.py:_add_peft_tags]` (`lora`, `adapter`). `[tags.py:_add_mlp_tags]` matches `mlp`, `ffn`, `ffn1`, `ffn2`, and
+  `feed_forward` containers and tags `fc1`, `fc2`, `gate`, `up`, and `down` sub-parts (emitting
+  `mlp.hidden`/`block.mlp.hidden` on `fc1`, `gate`, and `up`). `[tags.py:Path]` is the `tuple[str | int, ...]` path type
+  and `[tags.py:Tagger]` the `(path, leaf) -> Iterable[str]` type. `[tags.py:infer_block_depth]` returns the innermost
+  index under `blocks` or `block`, `[tags.py:infer_depth]` returns that index or falls back to the index that follows
+  `stages`, `[tags.py:infer_depth_from_tags]` returns the `N` of `block.N` (or `stage.N` with `axis="stage"`) tags and
+  raises `ValueError` when they name several indices or `axis` is neither `"block"` nor `"stage"`, and
   `[tags.py:key_path_to_path]` converts a JAX key path to the path form. `[tags.py:resolve_tagger]` returns an explicit
   tagger, else the tree's own `parameter_tags(path, leaf)` method (how a model declares its tagger), else `None`; only
   the object passed is read, not wrappers or containers of models. `meristax.finetune` re-exports

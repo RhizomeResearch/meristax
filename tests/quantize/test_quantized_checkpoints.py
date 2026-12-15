@@ -30,6 +30,7 @@ from meristax._safetensors import (
     read_tensors,
     write_safetensors,
 )
+from meristax.core.layers._quantize import ActQuantized
 from meristax.core.tags import Path as TagPath
 from meristax.finetune.peft.lora import LoRAConfig, apply_lora
 from meristax.registry import _MODEL_REGISTRY
@@ -1431,3 +1432,77 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
     conv_loaded = load_weights(conv2d, path=conv_dir)
     assert conv_loaded.quantizer.scale.shape == (8, 1, 1)
     assert jnp.allclose(jax.vmap(conv_cal)(cx), jax.vmap(conv_loaded)(cx), atol=0.0)
+
+
+def test_conv_output_quantizer_checkpoints_roundtrip_and_unknown_slots_are_rejected(
+    tmp_path: Path,
+) -> None:
+    vit_cfg = {
+        "img_size": 32,
+        "in_channels": 3,
+        "dim": 32,
+        "patch_size": 8,
+        "num_heads": [4],
+        "depths": [1],
+        "num_classes": 4,
+    }
+    vit = VisionTransformer(**vit_cfg, key=jr.PRNGKey(50))
+    img = jr.normal(jr.PRNGKey(51), (3, 32, 32))
+    plan = mxq.activation_plan(
+        vit,
+        lignax.presets.a8_static_per_tensor,
+        include_embeddings=True,
+        include_conv_outputs=True,
+    )
+    assert "patch_embed.proj.output_quantizer" in {site.path for site in plan.sites}
+    vit_cal, _ = mxq.calibrate_activations(
+        vit, plan, lambda m, x: m(x, inference=True), [(img,)], mode="static"
+    )
+
+    # Input and result quantizers of one convolution round-trip as two manifest entries.
+    both_dir = save_model(tmp_path / "conv_both", vit_cal, vit_cfg)
+    info = inspect_checkpoint(both_dir)
+    assert info.quantization is not None
+    entries = info.quantization["activations"]["entries"]
+    assert {"patch_embed.proj.quantizer", "patch_embed.proj.output_quantizer"} <= set(
+        entries
+    )
+    loaded = from_pretrained(both_dir)
+    for slot in ("quantizer", "output_quantizer"):
+        assert jnp.array_equal(
+            getattr(loaded.patch_embed.proj, slot).scale,
+            getattr(vit_cal.patch_embed.proj, slot).scale,
+        )
+    assert jnp.allclose(
+        loaded(img, inference=True), vit_cal(img, inference=True), atol=1e-6
+    )
+
+    # A wrapper holding only a result quantizer round-trips through both loaders.
+    conv = eqx.nn.Conv2d(4, 6, 3, padding=1, key=jr.PRNGKey(52))
+    feat = jr.normal(jr.PRNGKey(53), (4, 8, 8))
+    out_q = lignax.StaticQuantizer.from_range(
+        jnp.float32(-1.5), jnp.float32(1.5), lignax.presets.a8_static_per_tensor
+    )
+    out_only = ActQuantized(conv, None, out_q)
+    out_dir = save_model(tmp_path / "conv_out_only", out_only, {})
+    out_info = inspect_checkpoint(out_dir)
+    assert out_info.quantization is not None
+    assert set(out_info.quantization["activations"]["entries"]) == {"output_quantizer"}
+    blank = eqx.nn.Conv2d(4, 6, 3, padding=1, key=jr.PRNGKey(54))
+    loaded_out = load_weights(blank, path=out_dir)
+    assert loaded_out.quantizer is None
+    assert jnp.array_equal(loaded_out.output_quantizer.scale, out_q.scale)
+    assert jnp.array_equal(loaded_out(feat), out_only(feat))
+
+    # A template wrapped on the other side does not silently accept the checkpoint.
+    in_only_template = ActQuantized(blank, out_q)
+    with pytest.raises(ValueError, match=r"has slots \['quantizer'\], expected"):
+        load_weights(in_only_template, path=out_dir)
+
+    # Activation quantizers outside the wrapper slots have no manifest path.
+    class _Stray(eqx.Module):
+        conv: eqx.nn.Conv2d
+        side_quantizer: Any
+
+    with pytest.raises(ValueError, match="Invalid activation manifest path"):
+        save_model(tmp_path / "stray_slot", _Stray(conv, out_q), {})

@@ -11,6 +11,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
+import jax.tree_util as jtu
 import numpy as np
 import pytest
 
@@ -29,6 +30,7 @@ import meristax.quantize as mxq
 from meristax.core.layers import Attention, with_attention_implementation
 from meristax.core.layers._quantize import ActQuantized
 from meristax.finetune.peft.lora import LoRAConfig, apply_lora
+from meristax.vision.models import ConvNeXt
 
 _QDQ_PRIMITIVES = ("lignax.dequantize_linear", "lignax.quantize_dequantize_linear")
 
@@ -520,6 +522,73 @@ def test_grouped_convolution_exports_per_channel_integer_kernel_codes():
     ]
     report = mxonnx.verify_onnx(proto, w8a8, forward, batches)
     assert report.opt_off_vs_jax[0].max_abs_diff < 1e-4
+
+
+@requires_qdq_plugins
+def test_conv_output_sites_put_every_convolution_on_an_integer_kernel():
+    def forward(m: Any, x: jax.Array) -> jax.Array:
+        return jax.vmap(lambda image: m(image, inference=True))(x)
+
+    convnext = ConvNeXt(
+        in_channels=3, depths=[1, 1], dims=[16, 32], num_classes=4, key=jr.PRNGKey(41)
+    )
+    convs = [
+        leaf
+        for leaf in jtu.tree_leaves(
+            convnext, is_leaf=lambda node: isinstance(node, eqx.nn.Conv)
+        )
+        if isinstance(leaf, eqx.nn.Conv)
+    ]
+    # Depthwise and dense convolutions are both present.
+    assert {conv.groups == 1 for conv in convs} == {True, False}
+    everywhere = {"include_head": True, "include_embeddings": True}
+    w8 = lignax.convert(
+        lignax.prepare(
+            convnext,
+            mxq.weight_plan(
+                convnext,
+                lignax.presets.w8_per_channel,
+                min_in_features=1,
+                allow_conv=True,
+                **everywhere,
+            ),
+        )
+    )
+    cal_x = jr.normal(jr.PRNGKey(42), (4, 3, 32, 32))
+    batches = [
+        (np.asarray(jr.normal(jr.PRNGKey(seed), (rows, 3, 32, 32)), dtype=np.float32),)
+        for seed, rows in ((43, 2), (44, 3))
+    ]
+
+    def float_and_integer_convs(include_conv_outputs: bool) -> tuple[int, int]:
+        plan = mxq.activation_plan(
+            w8,
+            lignax.presets.a8_static_per_tensor,
+            include_conv_outputs=include_conv_outputs,
+            **everywhere,
+        )
+        w8a8, _ = mxq.calibrate_activations(
+            w8, plan, forward, [(cal_x,)], mode="static"
+        )
+        proto = mxonnx.export_onnx(
+            w8a8,
+            forward,
+            inputs=[jax.ShapeDtypeStruct(("B", 3, 32, 32), jnp.float32)],
+            profile="ort_cpu",
+            opset=21,
+        )
+        report = mxonnx.verify_onnx(proto, w8a8, forward, batches)
+        assert report.opt_off_vs_jax[0].max_abs_diff < 1e-4
+        float_convs = sum(
+            count
+            for op, count in report.float_kernel_ops.items()
+            if op in ("Conv", "FusedConv")
+        )
+        return float_convs, report.fused_quant_ops.get("QLinearConv", 0)
+
+    # ONNX Runtime needs the result quantized as well as the input and the kernel.
+    assert float_and_integer_convs(False) == (len(convs), 0)
+    assert float_and_integer_convs(True) == (0, len(convs))
 
 
 class _TwoReaders(eqx.Module):

@@ -136,15 +136,22 @@ Meristax quantizes projection inputs (`ActQuantized`) and consolidated XLA atten
 attention `probs` (`include_attention_probs=True`, `include_qkv_inputs=False` by default) while excluding heads,
 embeddings, norms, biases, and PEFT internals.
 
+- **`include_conv_outputs=True`:** also quantizes the result of every selected convolution
+  (`ActQuantized.output_quantizer`). It is off by default because a second quantizer per convolution costs accuracy;
+  turn it on when the target runtime only runs a convolution on its integer kernel if both sides are quantized, as ONNX
+  Runtime's `QLinearConv` does (see [ONNX export](export.md)).
+
 - **`asymmetry="auto"` (default):** switches post-Softmax attention `probs` and one-sided post-activation projections
   (declared via `_one_sided_input_children()` on `Mlp`, ConvNeXt V1 `ConvNeXtBlock`, and `EmbeddingGemma2` audio
   `AudioFeedForward` / `AudioLightConv1d`) to unsigned asymmetric `uint8` (`MinMax` / `Learned(init="minmax")`),
   reclaiming the ~50% unused negative integer range while leaving gated (`SwiGlu`, `TextMLP`, `VisionMLP`) and
   post-norm/GRN (`NormFormer`, ConvNeXt V2) two-sided inputs symmetric `int8`. Pass `asymmetry="from_spec"` or
   `"symmetric_only"` to override.
+
 - **Bidirectional order-invariance:** `activation_plan` and `prepare_activations` / `calibrate_activations` compose in
   either order with `weight_plan` (`W <-> A`) and PEFT wrappers (`PEFT <-> A`); `mxq.strip_activations(model)` removes
   all activation wrappers.
+
 - **cuDNN attention:** fused cuDNN attention (`implementation="cudnn"`) cannot run with active `act_quant`; switch to
   `with_attention_implementation(model, "xla")` before installing activation quantizers.
 

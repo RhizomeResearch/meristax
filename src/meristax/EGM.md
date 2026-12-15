@@ -156,16 +156,16 @@ only writer of `_hub_manifest.json`.
     `QArray`, and any quantized model (`has_quantized_nodes`) holding `_is_peft_wrapper` submodules (`ValueError`). On
     inspect and load, `[serialization.py:_validate_quantization_headers]` validates weight and activation headers
     (including zero-tensor `DynamicQuantizer` entries), rejects stray headers under quantized paths, and enforces
-    unpacked `CheckpointLimits` before reading tensor payloads; Pass A reconstructs `ActQuantized` (`<P>.quantizer`) and
-    `AttentionActQuant` (`<A>.act_quant.<site>`) containers (failing closed on `load_weights` pre-wrapped backbone
-    mismatches, skipping missing checkpoint activation paths and extra unmatched template wrappers under `strict=False`,
-    and skipping/unwrapping mismatched top-level and composite head wrappers—including `Identity` heads, same-shape
-    mismatched head quantizers, and custom `parameter_tags` taggers via stripped `ActQuantized` paths and real weight
-    candidates—under `ignore_mismatched_head=True`), Pass B applies weight manifests, host decoding validates trailing
-    pad bits and code bounds (including widened sub-byte `StaticQuantizer.zero_point`), unpacks into 64-byte-aligned
-    host buffers, preserves exact stored `QArray` and `StaticQuantizer` leaf dtypes under `dtype=` (`skip_dtype_cast`
-    and `exact_dtype_names`, updating `QArray.compute_dtype` via `lignax.with_compute_dtype`), and never imports
-    `lignax` on pure-float checkpoints;
+    unpacked `CheckpointLimits` before reading tensor payloads; Pass A reconstructs `ActQuantized` (`<P>.quantizer`,
+    `<P>.output_quantizer`) and `AttentionActQuant` (`<A>.act_quant.<site>`) containers (failing closed on
+    `load_weights` pre-wrapped backbone mismatches, skipping missing checkpoint activation paths and extra unmatched
+    template wrappers under `strict=False`, and skipping/unwrapping mismatched top-level and composite head
+    wrappers—including `Identity` heads, same-shape mismatched head quantizers, and custom `parameter_tags` taggers via
+    stripped `ActQuantized` paths and real weight candidates—under `ignore_mismatched_head=True`), Pass B applies weight
+    manifests, host decoding validates trailing pad bits and code bounds (including widened sub-byte
+    `StaticQuantizer.zero_point`), unpacks into 64-byte-aligned host buffers, preserves exact stored `QArray` and
+    `StaticQuantizer` leaf dtypes under `dtype=` (`skip_dtype_cast` and `exact_dtype_names`, updating
+    `QArray.compute_dtype` via `lignax.with_compute_dtype`), and never imports `lignax` on pure-float checkpoints;
   - each weight file's `safetensors` metadata holds `format`, `format_version`, `model_signature` (`sha256:` over the
     sorted tensor names and shapes, not dtypes, so a bfloat16 copy keeps its signature; `[serialization.py:_signature]`
     over `[core/paths.py:named_arrays]`), `config_sha256` (binding it to its `config.json`) and `architecture`, plus
