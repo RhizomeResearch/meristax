@@ -22,6 +22,7 @@ from ._act_plan import (
     ActivationSite,
     _install_activation_quantizers,
 )
+from ._bias import align_biases as _align_biases
 from ._resolve import call_resolved
 
 type CalibrationMode = Literal["static", "learned"]
@@ -395,6 +396,7 @@ def calibrate_activations[M: eqx.Module](
     mode: CalibrationMode = "static",
     method: CalibrationMethod = "minmax",
     allow_unobserved: bool = False,
+    align_biases: bool = True,
 ) -> tuple[M, CalibrationReport]:
     """Stream *batches* through *model* to calibrate static or learned activation quantizers.
 
@@ -403,6 +405,11 @@ def calibrate_activations[M: eqx.Module](
     or structured input) is passed as ``fn(probed_model, batch)``. *fn* is not
     wrapped in ``jax.jit`` internally, allowing callers to JIT constant-shape
     workloads while keeping dynamic/static-arg models cache-friendly.
+
+    With ``mode="static"`` and *align_biases*, the result goes through
+    :func:`meristax.quantize.align_biases`, so that integer kernels and the
+    floating-point model add the same bias. Learned quantizers keep training
+    their scales, so ``mode="learned"`` leaves the biases alone.
     """
     if not isinstance(plan, ActivationPlan):
         raise TypeError(f"plan must be an ActivationPlan, got {type(plan).__name__}.")
@@ -576,6 +583,8 @@ def calibrate_activations[M: eqx.Module](
         if installed_pairs
         else model
     )
+    if mode == "static" and align_biases:
+        calibrated_model = _align_biases(calibrated_model)
     report = CalibrationReport(
         mode=mode,
         method=method,

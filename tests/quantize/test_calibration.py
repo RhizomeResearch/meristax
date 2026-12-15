@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+from typing import Any
 
 import equinox as eqx
 import jax
@@ -517,3 +518,120 @@ def test_calibration_allow_unobserved_and_multihost_sync(
         ],
     )
     assert rep_var.sites[0].observed and rep_var.sites[0].sample_count == 56
+
+
+class _BiasedStack(eqx.Module):
+    conv: eqx.nn.Conv2d
+    up: eqx.nn.ConvTranspose2d
+    plain: eqx.nn.Conv2d
+    fc: eqx.nn.Linear
+
+    def __init__(self, key: jax.Array):
+        ks = jr.split(key, 4)
+        self.conv = eqx.nn.Conv2d(3, 8, 3, padding=1, key=ks[0])
+        self.up = eqx.nn.ConvTranspose2d(8, 8, 2, stride=2, key=ks[1])
+        self.plain = eqx.nn.Conv2d(8, 8, 1, use_bias=False, key=ks[2])
+        self.fc = eqx.nn.Linear(8, 5, key=ks[3])
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        y = self.plain(jax.nn.relu(self.up(jax.nn.relu(self.conv(x)))))
+        return jax.vmap(self.fc)(y.reshape(8, -1).T)
+
+
+def _biased_stack_forward(m: _BiasedStack, x: jax.Array) -> jax.Array:
+    return jax.vmap(m)(x)
+
+
+def _accumulator_steps(wrapped: Any) -> np.ndarray:
+    """Return ``bias / (input scale * weight scale)`` of an ``ActQuantized`` layer."""
+    bias = np.asarray(wrapped.layer.bias, dtype=np.float64)
+    weight_scale = np.asarray(wrapped.layer.weight.scale, dtype=np.float64)
+    step = float(np.asarray(wrapped.quantizer.scale)) * weight_scale.reshape(bias.shape)
+    return bias / step
+
+
+def test_align_biases_rounds_biases_to_the_accumulator_grid():
+    model = _BiasedStack(jr.PRNGKey(70))
+    w8 = lignax.convert(
+        lignax.prepare(
+            model,
+            mxq.weight_plan(
+                model, lignax.presets.w8_per_channel, min_in_features=1, allow_conv=True
+            ),
+        )
+    )
+    plan = mxq.activation_plan(w8, lignax.presets.a8_static_per_tensor)
+    batches = [(jr.normal(jr.PRNGKey(71), (4, 3, 6, 6)),)]
+    as_calibrated, _ = mxq.calibrate_activations(
+        w8, plan, _biased_stack_forward, batches, mode="static", align_biases=False
+    )
+    aligned = mxq.align_biases(as_calibrated)
+
+    for name in ("conv", "up", "fc"):
+        float_bias = np.asarray(getattr(model, name).bias)
+        before, after = getattr(as_calibrated, name), getattr(aligned, name)
+        assert np.array_equal(np.asarray(before.layer.bias), float_bias)
+        # Random biases are nowhere near the grid.
+        off_grid = _accumulator_steps(before)
+        assert np.abs(off_grid - np.rint(off_grid)).max() > 0.05
+        on_grid = _accumulator_steps(after)
+        assert np.all(np.abs(on_grid - np.rint(on_grid)) <= 1e-6 * np.abs(on_grid))
+        # Each bias moves to the nearest multiple, half a step away at most.
+        assert np.array_equal(np.rint(on_grid), np.rint(off_grid))
+        assert after.layer.bias.dtype == before.layer.bias.dtype
+        assert after.layer.bias.shape == before.layer.bias.shape
+    assert aligned.plain.layer.bias is None
+
+    again = mxq.align_biases(aligned)
+    by_default, _ = mxq.calibrate_activations(
+        w8, plan, _biased_stack_forward, batches, mode="static"
+    )
+    for name in ("conv", "up", "fc"):
+        expected = np.asarray(getattr(aligned, name).layer.bias)
+        assert np.array_equal(np.asarray(getattr(again, name).layer.bias), expected)
+        assert np.array_equal(
+            np.asarray(getattr(by_default, name).layer.bias), expected
+        )
+
+
+def test_align_biases_keeps_layers_without_a_fixed_accumulator_grid():
+    model = _BiasedStack(jr.PRNGKey(72))
+    w8 = lignax.convert(
+        lignax.prepare(
+            model,
+            mxq.weight_plan(
+                model, lignax.presets.w8_per_channel, min_in_features=1, allow_conv=True
+            ),
+        )
+    )
+    batches = [(jr.normal(jr.PRNGKey(73), (4, 3, 6, 6)),)]
+    static_plan = mxq.activation_plan(model, lignax.presets.a8_static_per_tensor)
+
+    def biases(tree: Any) -> list[np.ndarray]:
+        return [np.asarray(getattr(tree, n).layer.bias) for n in ("conv", "up", "fc")]
+
+    float_biases = [np.asarray(getattr(model, n).bias) for n in ("conv", "up", "fc")]
+    # Float kernels: the weights were not converted.
+    float_weights, _ = mxq.calibrate_activations(
+        model, static_plan, _biased_stack_forward, batches, mode="static"
+    )
+    # Input scales that follow each input.
+    dynamic = mxq.prepare_activations(
+        w8, mxq.activation_plan(w8, lignax.presets.a8_dynamic_per_token)
+    )
+    # Scales that training still moves.
+    learned, _ = mxq.calibrate_activations(
+        w8,
+        mxq.activation_plan(w8, lignax.presets.a8_static_per_tensor),
+        _biased_stack_forward,
+        batches,
+        mode="learned",
+    )
+    for kept in (float_weights, dynamic, learned):
+        for bias, expected in zip(biases(kept), float_biases, strict=True):
+            assert np.array_equal(bias, expected)
+        for bias, expected in zip(
+            biases(mxq.align_biases(kept)), float_biases, strict=True
+        ):
+            assert np.array_equal(bias, expected)
+    assert eqx.tree_equal(mxq.align_biases(model), model)

@@ -40,7 +40,7 @@ or `lignax`.
   `.layer` and resets `act_quant = None`) `[_act_plan.py]`.
 - `SiteCalibrationStats(path, observed, sample_count, min_val, max_val, scale, zero_point, eps_clamped)`,
   `CalibrationReport(mode, method, batches_processed, sites)` (with `.to_dict()`), and
-  `calibrate_activations(model, plan, fn, batches, *, mode="static", method="minmax", allow_unobserved=False) -> tuple[M, CalibrationReport]`
+  `calibrate_activations(model, plan, fn, batches, *, mode="static", method="minmax", allow_unobserved=False, align_biases=True) -> tuple[M, CalibrationReport]`
   `[_calibrate.py]`: streams an `Iterable` of batches through a public-API `DebugEffect` primitive
   (`_calibration_emit_p`, zero `jax._src` imports) whose `vmap` batcher reduces
   `(r_min, r_max, sample_count, nonfinite_count)` on-device (16 bytes per per-tensor site per batch, using saturating
@@ -48,7 +48,15 @@ or `lignax`.
   `jax.effects_barrier()`, synchronizes across hosts via `process_allgather` (splitting 64-bit counts into `uint32`
   `(lo, hi)` pairs) when `jax.process_count() > 1`, fails closed on `NaN`/`Inf` or unobserved sites (unless
   `allow_unobserved=True`), and installs zero-inclusive `StaticQuantizer.from_range` (`mode="static"`, normalizing
-  `range=lignax.fixed`) or `LearnedQuantizer.from_range` (`mode="learned"`).
+  `range=lignax.fixed`) or `LearnedQuantizer.from_range` (`mode="learned"`). With `mode="static"` and
+  `align_biases=True` the result goes through `align_biases`.
+- `align_biases(model) -> M` `[_bias.py:align_biases]`: rounds the `float32` bias of every
+  `ActQuantized(Linear | Conv | ConvTranspose)` with a static per-tensor input quantizer and a single-level `QArray`
+  weight (one scale per tensor or per output channel) to a multiple of `input scale * weight scale`, computed in
+  `float32` like ONNX Runtime's bias quantization. `QLinearConv` and `QGemm` round the bias to that grid anyway, so an
+  aligned bias is the same number on integer and float kernels; an unaligned one shifts the accumulator by up to half a
+  step, which moves values across rounding boundaries of the next quantizer. Layers with float or two-level weights,
+  dynamic or learned input quantizers, per-channel input scales, or a bias beyond `int32` codes are returned unchanged.
 - `prepare_fixed_codes(model, *, train_zero_points=False, min_scale=1e-8)` and `freeze_codes(model)` `[_fixed.py]`:
   expose separate trainable FP32 scales and optional rounded zero points over frozen single-level integer `QArray`s.
   `_FixedCodes.dequantize()` clamps `scale` below at `min_scale` via an inward-passing lower-bound STE (preserving

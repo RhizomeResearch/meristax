@@ -11,6 +11,7 @@ from ._act_plan import (
     prepare_activations,
     strip_activations,
 )
+from ._bias import align_biases
 from ._calibrate import CalibrationReport, SiteCalibrationStats, calibrate_activations
 from ._fixed import freeze_codes, prepare_fixed_codes
 from ._loftq import apply_loftq
@@ -24,6 +25,7 @@ __all__ = [
     "CalibrationReport",
     "SiteCalibrationStats",
     "activation_plan",
+    "align_biases",
     "apply_loftq",
     "calibrate_activations",
     "call_resolved",

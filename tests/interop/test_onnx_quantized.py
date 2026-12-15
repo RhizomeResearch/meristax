@@ -668,7 +668,7 @@ def _upsample_batch(m: Any, x: jax.Array) -> jax.Array:
     return jax.vmap(m)(x)
 
 
-def _quantized_upsampler(**transposed: Any) -> Any:
+def _quantized_upsampler(align_biases: bool = True, **transposed: Any) -> Any:
     """Quantize every kernel, input and convolution result of a small upsampler."""
     model = _Upsampler(
         eqx.nn.Conv2d(3, 8, 3, padding=1, key=jr.PRNGKey(51)),
@@ -690,7 +690,12 @@ def _quantized_upsampler(**transposed: Any) -> Any:
     assert {"up.quantizer", "up.output_quantizer"} <= {s.path for s in plan.sites}
     cal_x = jr.normal(jr.PRNGKey(54), (4, 3, 8, 8))
     w8a8, _ = mxq.calibrate_activations(
-        w8, plan, _upsample_batch, [(cal_x,)], mode="static"
+        w8,
+        plan,
+        _upsample_batch,
+        [(cal_x,)],
+        mode="static",
+        align_biases=align_biases,
     )
     return w8a8
 
@@ -779,6 +784,34 @@ def test_transposed_convolution_runs_on_an_integer_kernel_in_the_ort_cpu_profile
     float_form = "Conv" if case == "unit_stride" else "ConvTranspose"
     assert kernels("ort_cpu") == ({"QLinearConv": 3}, {})
     assert kernels("onnx_qdq") == ({"QLinearConv": 2}, {float_form: 1})
+
+
+@requires_qdq_plugins
+def test_aligned_biases_make_integer_and_float_kernels_agree():
+    batches = [
+        (np.asarray(jr.normal(jr.PRNGKey(seed), (rows, 3, 8, 8)), dtype=np.float32),)
+        for seed, rows in ((59, 2), (60, 3))
+    ]
+
+    def integer_against_float_kernels(align_biases: bool) -> float:
+        w8a8 = _quantized_upsampler(
+            align_biases=align_biases, **_TRANSPOSED_CASES["even_kernel"]
+        )
+        proto = mxonnx.export_onnx(
+            w8a8,
+            _upsample_batch,
+            inputs=[jax.ShapeDtypeStruct(("B", 3, 8, 8), jnp.float32)],
+            profile="ort_cpu",
+            opset=21,
+        )
+        report = mxonnx.verify_onnx(proto, w8a8, _upsample_batch, batches, atol=5e-2)
+        assert report.fused_quant_ops == {"QLinearConv": 3}
+        return max(stats.max_abs_diff for stats in report.opt_on_vs_opt_off)
+
+    # QLinearConv rounds its bias to a multiple of `input scale * kernel scale`; the
+    # float kernel of the unoptimized graph adds the bias as it is.
+    assert integer_against_float_kernels(align_biases=True) < 1e-5
+    assert integer_against_float_kernels(align_biases=False) > 1e-3
 
 
 def _audio_attention(attn: AudioAttention, x: jax.Array) -> jax.Array:

@@ -190,13 +190,21 @@ assert mxq.strip_activations(w4a8_dyn).blocks[0].blocks[0].attn.act_quant is Non
 
 Static (`lignax.presets.a8_static_per_tensor`) and learned (`lignax.presets.a8_learned_per_tensor`) plans require
 observed activation bounds via
-`mxq.calibrate_activations(model, plan, fn, batches, *, mode="static" | "learned", allow_unobserved=False)`:
+`mxq.calibrate_activations(model, plan, fn, batches, *, mode="static" | "learned", allow_unobserved=False, align_biases=True)`:
 
 - **O(1) device memory and transform safety:** range probes reduce `(r_min, r_max, sample_count, nonfinite_count)`
   on-device across `jax.vmap` (transferring 16 bytes per per-tensor site per batch) and compose cleanly through
   `jax.jit`, nested `jax.vmap`, `jax.checkpoint`, `lax.map`, `DEQBlock`, and multi-host meshes.
 - **Always pass static `inference=True` inside `fn`:** disables dropout/drop-path and avoids PRNG-key errors. Pass
   `allow_unobserved=True` when calibrating only one tower of a multimodal model (unvisited sites stay unwrapped).
+- **Biases on the accumulator grid:** an integer kernel adds its bias to a sum of `input code * weight code` products,
+  so it rounds the bias to a multiple of `input scale * weight scale` first, while the floating-point model adds the
+  bias as it is. With `mode="static"`, calibration ends with `mxq.align_biases(model)`, which rounds the bias of every
+  `ActQuantized` `Linear`, `Conv` and `ConvTranspose` that has a static per-tensor input quantizer and a converted
+  `QArray` weight to that multiple, so both compute the same number. A bias moves by at most half such a step, far below
+  one activation step. Pass `align_biases=False` to keep the biases, and call `mxq.align_biases` yourself when the
+  weights are converted after the activations are calibrated: layers whose weights are still floating point are left
+  alone.
 - **Min-max outlier note on Vision Transformers:** min-max static calibration captures extreme outlier or register
   tokens on ViT backbones (such as DINOv2/DINOv3) and any unmasked padding tokens fed to projections; for outlier-heavy
   backbones, prefer `mode="learned"` LSQ/LSQ+ QAT warm-started by `calibrate_activations` or dynamic per-token
