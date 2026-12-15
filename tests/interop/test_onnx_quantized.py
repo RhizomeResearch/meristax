@@ -31,9 +31,13 @@ from meristax.core._quantize import resolve_unwrapped
 from meristax.core.layers import Attention, with_attention_implementation
 from meristax.core.layers._quantize import ActQuantized
 from meristax.finetune.peft.lora import LoRAConfig, apply_lora
+from meristax.multimodal.models import EmbeddingGemma2
 from meristax.multimodal.models.embeddinggemma2.audio import (
     AudioAttention,
     AudioRelPositionalEncoding,
+)
+from meristax.multimodal.models.embeddinggemma2.vision import (
+    EmbeddingGemma2VisionTower,
 )
 from meristax.onnx._export import _insert_zeros, _integer_transposed_convolutions
 from meristax.onnx._rounding import shift_rounding_boundaries
@@ -915,6 +919,79 @@ def test_attention_products_run_on_integer_kernels(case: str):
     assert report.opt_off_vs_jax[0].max_abs_diff < 1e-4
     assert not {"MatMul", "FusedMatMul", "Einsum"} & set(report.float_kernel_ops)
     # The query-key and the probability-value product, at least.
+    assert (
+        report.fused_quant_ops.get("MatMulIntegerToFloat", 0)
+        + report.fused_quant_ops.get("QLinearMatMul", 0)
+        >= 2
+    )
+
+
+@requires_qdq_plugins
+def test_chunked_attention_inside_a_mapped_frame_loop_runs_on_integer_kernels():
+    patches, frames = 18, 2
+    tower = EmbeddingGemma2VisionTower(
+        dim=16,
+        out_dim=16,
+        depth=1,
+        intermediate_size=32,
+        num_heads=2,
+        head_dim=8,
+        patch_size=2,
+        pooling_kernel_size=3,
+        position_embedding_size=16,
+        # Two chunks per frame: the attention loop runs inside the frame loop.
+        attention_chunk_size=patches // 2,
+        key=jr.PRNGKey(71),
+    )
+    columns, rows = np.meshgrid(
+        np.arange(6, dtype=np.int32), np.arange(3, dtype=np.int32), indexing="xy"
+    )
+    grid = np.stack((columns, rows), axis=-1).reshape(patches, 2)
+
+    def forward(m: Any, pixel_values: jax.Array, position_ids: jax.Array):
+        return jax.vmap(
+            lambda p, q: EmbeddingGemma2._map_media_items(m, p, q, inference=True)
+        )(pixel_values, position_ids)
+
+    def batch(seed: int, size: int) -> tuple[np.ndarray, np.ndarray]:
+        pixels = jr.uniform(jr.PRNGKey(seed), (size, frames, patches, 12))
+        return (
+            np.asarray(pixels, dtype=np.float32),
+            np.broadcast_to(grid, (size, frames, patches, 2)).copy(),
+        )
+
+    every_layer = {"include_head": True, "include_embeddings": True}
+    w8 = lignax.convert(
+        lignax.prepare(
+            tower,
+            mxq.weight_plan(
+                tower, lignax.presets.w8_per_channel, min_in_features=1, **every_layer
+            ),
+        )
+    )
+    plan = mxq.activation_plan(
+        w8,
+        lignax.presets.a8_static_per_tensor,
+        include_qkv_inputs=True,
+        **every_layer,
+    )
+    w8a8, _ = mxq.calibrate_activations(
+        w8, plan, forward, [batch(72, 4)], mode="static"
+    )
+    proto = mxonnx.export_onnx(
+        w8a8,
+        forward,
+        inputs=[
+            jax.ShapeDtypeStruct(("B", frames, patches, 12), jnp.float32),
+            jax.ShapeDtypeStruct(("B", frames, patches, 2), jnp.int32),
+        ],
+        profile="ort_cpu",
+        opset=21,
+    )
+    report = mxonnx.verify_onnx(proto, w8a8, forward, [batch(73, 2), batch(74, 3)])
+    assert report.opt_off_vs_jax[0].max_abs_diff < 1e-4
+    assert report.float_kernel_ops == {}
+    # The query-key and the probability-value product of the one block.
     assert (
         report.fused_quant_ops.get("MatMulIntegerToFloat", 0)
         + report.fused_quant_ops.get("QLinearMatMul", 0)

@@ -286,8 +286,8 @@ Some operators stay in floating point whatever the plan:
 - products that export as `Einsum`;
 - a product whose result goes through `jnp.clip` or `jax.nn.relu` and then another floating-point operator: ONNX Runtime
   1.28 keeps that `MatMul` in floating point, and runs it on integers when `jnp.maximum` clamps the result instead;
-- quantized layers that a solver loop evaluates, as in `DEQ`: their scales, kernels and biases reach the loop body as
-  loop inputs, and ONNX Runtime only fuses a convolution whose scales and bias are constants.
+- quantized layers that a solver loop evaluates, as in `DEQ`: their kernels and biases reach the loop body as loop
+  inputs, and ONNX Runtime does not fuse such a convolution.
 
 `profile="onnx_qdq"` keeps signed activation codes, the form TensorRT expects. A default ONNX Runtime session then fuses
 an activation only while a single operator reads it. The session option `session.qdqisint8allowed` recovers part of

@@ -602,7 +602,9 @@ default `jax2onnx.to_onnx` calls outside `lowering_context("qdq")`):
     which is exact for one constant `float32` scale per tensor and keeps the chunk bodies of `chunked_attention` and
     `_block_local_sliding_attention` on integer kernels. A weight enters the body as its integer codes with their static
     shape, and a float `Gemm` bias is added after the product, so `Linear` layers called in a body fuse into `QGemm`. A
-    weight that is rearranged between its dequantization and the loop stays float in the body.
+    weight that is rearranged between its dequantization and the loop stays float in the body. A body receives the
+    constant scale and zero point of its quantizers as constants, so the same holds for a loop inside a loop body, such
+    as the chunked attention of each frame that `EmbeddingGemma2` maps over.
 - **ONNX IR version:** `jax2onnx` keeps ONNX IR version 10. `onnx.checker.check_model(full_check=True)` and ONNX Runtime
   accept IR 10 with `int4`, `int2`, and `float4_e2m1fn` tensors at opsets 21–25, so no opset-dependent IR version is
   required.
