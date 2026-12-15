@@ -205,17 +205,13 @@ def test_validate_onnx_profile_matrix_and_allow_unconverted():
     )
     assert not rep_fq_ort.ok
     assert any(issue.code == "ort_cpu_compute_dtype" for issue in rep_fq_ort.issues)
-    rep_fq_qdq21 = mxonnx.validate_onnx_profile(
-        fq_bf16, profile="onnx_qdq", opset=21, allow_unconverted=True
+    # A bfloat16 result is a Cast after a float32 DequantizeLinear, so the compute
+    # dtype adds no opset floor.
+    rep_fq_qdq18 = mxonnx.validate_onnx_profile(
+        fq_bf16, profile="onnx_qdq", opset=18, allow_unconverted=True
     )
-    assert not rep_fq_qdq21.ok
-    assert any(
-        issue.code == "opset_too_low" and issue.required_opset == 23
-        for issue in rep_fq_qdq21.issues
-    )
-    assert mxonnx.validate_onnx_profile(
-        fq_bf16, profile="onnx_qdq", opset=23, allow_unconverted=True
-    ).ok
+    assert rep_fq_qdq18.ok, rep_fq_qdq18.issues
+    assert rep_fq_qdq18.required_opset == 18
 
     stoch_w_spec = lignax.QSpec(
         encoding=lignax.presets.w8_per_channel.encoding,
@@ -272,11 +268,24 @@ def test_validate_onnx_profile_matrix_and_allow_unconverted():
     assert not rep_w4_18.ok and rep_w4_18.required_opset == 21
     assert mxonnx.validate_onnx_profile(w4_model, "ort_cpu", opset=21).ok
 
-    # bf16 compute_dtype on QArray requires opset >= 23 in onnx_qdq and rejected in ort_cpu
+    # bf16 compute_dtype on QArray adds no opset floor in onnx_qdq and is rejected in ort_cpu
     w8_bf16 = lignax.with_compute_dtype(converted, jnp.bfloat16)
-    assert not mxonnx.validate_onnx_profile(w8_bf16, "onnx_qdq", opset=21).ok
-    assert mxonnx.validate_onnx_profile(w8_bf16, "onnx_qdq", opset=23).ok
-    assert not mxonnx.validate_onnx_profile(w8_bf16, "ort_cpu", opset=23).ok
+    assert mxonnx.validate_onnx_profile(w8_bf16, "onnx_qdq", opset=21).ok
+    assert not mxonnx.validate_onnx_profile(w8_bf16, "ort_cpu", opset=21).ok
+
+    # A float8_e8m0fnu scale needs opset 24, where it enters the Q/DQ schemas
+    wide = eqx.nn.Linear(32, 8, key=k)
+    mxfp8_model = lignax.convert(
+        lignax.prepare(
+            wide, mxq.weight_plan(wide, lignax.presets.mxfp8, min_in_features=8)
+        )
+    )
+    rep_e8m0_23 = mxonnx.validate_onnx_profile(mxfp8_model, "onnx_qdq", opset=23)
+    assert not rep_e8m0_23.ok and rep_e8m0_23.required_opset == 24
+    assert [(i.code, i.required_opset) for i in rep_e8m0_23.issues] == [
+        ("opset_too_low", 24)
+    ]
+    assert mxonnx.validate_onnx_profile(mxfp8_model, "onnx_qdq", opset=24).ok
 
     # DynamicQuantizer allowed in plain_onnx, rejected in onnx_qdq/ort_cpu
     dyn_model = mxq.prepare_activations(

@@ -18,9 +18,10 @@ Public exports (lazily resolved via PEP 562 `__getattr__` in [`__init__.py`](./_
 - `validate_onnx_profile(model, profile="onnx_qdq", *, opset=21, allow_unconverted=False) -> OnnxProfileReport`
   `[_profiles.py:validate_onnx_profile]`: validates attention implementation, `bfloat16` `Conv`/`ConvTranspose` opset
   floors (`>= 22`), weight and activation encodings via `lignax.export_ops.onnx_lowering_params(..., scale_ndim=...)`
-  and `lignax.export_ops.MIN_ONNX_OPSET`, multi-host addressability, and unconverted/packed/PEFT preconditions in one
-  offline pass (`allow_unconverted=True` projects `FakeQuantized` and `LearnedQuantizer` to post-`lignax.convert()`
-  encodings for pre-QAT validation).
+  and `lignax.export_ops.MIN_ONNX_OPSET` (raising `float8_e8m0fnu` scales to opset 24; a half-precision compute dtype
+  adds no floor), multi-host addressability, and unconverted/packed/PEFT preconditions in one offline pass
+  (`allow_unconverted=True` projects `FakeQuantized` and `LearnedQuantizer` to post-`lignax.convert()` encodings for
+  pre-QAT validation).
 - `export_onnx(model, fn, *, inputs, output_path=None, profile="auto", opset=21, external_data_threshold=1_932_735_283, input_names=None, output_names=None, model_name=None, **to_onnx_kwargs) -> onnx.ModelProto | Path`
   `[_export.py:export_onnx]`: resolves `"auto"` to `"onnx_qdq"` only when quantized nodes exist, pass `"onnx_qdq"`
   validation, and both `"lignax.dequantize_linear"` and `"lignax.quantize_dequantize_linear"` are registered in

@@ -29,6 +29,9 @@ type OnnxProfileName = Literal["plain_onnx", "onnx_qdq", "ort_cpu"]
 
 _VALID_PROFILES: frozenset[str] = frozenset({"plain_onnx", "onnx_qdq", "ort_cpu"})
 _MIN_OPSET = 18
+# The ONNX Q/DQ schemas accept a float8_e8m0fnu scale from opset 24; lignax 0.1.2
+# lists 23 in MIN_ONNX_OPSET.
+_E8M0_SCALE_OPSET = 24
 _LEAF_TREEDEF = jtu.tree_structure(0)
 
 
@@ -66,24 +69,20 @@ class OnnxProfileReport:
         )
 
 
-def _required_qdq_opset(
-    encoding: Any,
-    *,
-    block_size: int | None,
-    compute_dtype: jnp.dtype | None = None,
-) -> int:
+def _required_qdq_opset(encoding: Any, *, block_size: int | None) -> int:
     import lignax.export_ops
 
     opset_table = lignax.export_ops.MIN_ONNX_OPSET
+    scale_dtype = encoding.scales[0].scale_dtype
     req = max(
         _MIN_OPSET,
         int(opset_table.get(encoding.format.native_dtype, _MIN_OPSET)),
-        int(opset_table.get(encoding.scales[0].scale_dtype, _MIN_OPSET)),
+        int(opset_table.get(scale_dtype, _MIN_OPSET)),
     )
+    if scale_dtype == "float8_e8m0fnu":
+        req = max(req, _E8M0_SCALE_OPSET)
     if block_size is not None:
         req = max(req, int(opset_table.get("block_size", 21)))
-    if compute_dtype in (jnp.bfloat16, jnp.float16):
-        req = max(req, 23)
     return req
 
 
@@ -128,9 +127,7 @@ def _validate_weight_encoding(
         )
         return
 
-    req_opset = _required_qdq_opset(
-        encoding, block_size=block_size, compute_dtype=compute_dtype
-    )
+    req_opset = _required_qdq_opset(encoding, block_size=block_size)
     max_req_opset[0] = max(max_req_opset[0], req_opset)
 
     if profile == "ort_cpu":
