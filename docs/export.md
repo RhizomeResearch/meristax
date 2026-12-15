@@ -171,6 +171,91 @@ wa_report = mxonnx.verify_onnx(wa_onnx_path, converted_wa, extract, sample_batch
 assert wa_report.opt_off_vs_jax[0].max_abs_diff < 1e-4
 ```
 
+### Run on ONNX Runtime integer kernels
+
+A default ONNX Runtime session runs an operator on integers only when every tensor around it is quantized: a product
+needs both operands quantized, and a convolution also needs its result quantized. The default plans quantize less than
+that, so part of a default W8A8 export stays in floating point. With `profile="ort_cpu"`, these switches close the gaps:
+
+| Switch                                            | What it moves to an integer kernel                                                                         |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `weight_plan(..., allow_conv=True)`               | Convolution kernels, grouped and depthwise ones included (`activation_plan` selects their inputs already). |
+| `activation_plan(..., include_conv_outputs=True)` | Convolutions (`QLinearConv`), which need a quantized result.                                               |
+| `activation_plan(..., include_qkv_inputs=True)`   | The query-key and probability-value products of attention (`MatMulIntegerToFloat`).                        |
+| `include_head=True` on both plans                 | The classification head.                                                                                   |
+| `include_embeddings=True` on both plans           | Patch and token embedding projections.                                                                     |
+| `weight_plan(..., min_in_features=1)`             | Projections narrower than the default of 64 input features.                                                |
+
+Every switch adds quantizers, so measure accuracy again after turning one on. `float_kernel_ops` then tells what is
+left:
+
+```python docs-test:requires=jax2onnx.plugins.lignax,onnx,onnx_ir,onnxruntime
+full_w = lignax.convert(
+    lignax.prepare(
+        model,
+        mxq.weight_plan(
+            model,
+            lignax.presets.w8_per_channel,
+            min_in_features=1,
+            allow_conv=True,
+            include_head=True,
+            include_embeddings=True,
+        ),
+    )
+)
+full_plan = mxq.activation_plan(
+    full_w,
+    lignax.presets.a8_static_per_tensor,
+    include_head=True,
+    include_embeddings=True,
+    include_qkv_inputs=True,
+    include_conv_outputs=True,
+)
+full_wa, _ = mxq.calibrate_activations(
+    full_w,
+    full_plan,
+    extract,
+    [(jnp.asarray(batch),) for (batch,) in sample_batches],
+    mode="static",
+)
+full_path = mxonnx.export_onnx(
+    full_wa,
+    extract,
+    inputs=[("B", 3, 32, 32)],
+    output_path=Path("vit_integer.onnx"),
+    profile="ort_cpu",
+    opset=21,
+)
+# An integer convolution rounds on its own grid: against the unoptimized graph its result can move by one code, more
+# than the default Pass B tolerance of 1e-2 accepts. A tolerance applies to both passes, so assert Pass A separately.
+full_report = mxonnx.verify_onnx(
+    full_path, full_wa, extract, sample_batches, atol=5e-2
+)
+assert full_report.opt_off_vs_jax[0].max_abs_diff < 1e-4
+assert full_report.float_kernel_ops == {}
+assert set(full_report.fused_quant_ops) == {"MatMulIntegerToFloat", "QLinearConv"}
+```
+
+Some operators stay in floating point whatever the plan:
+
+- attention layers without quantizer slots, which `explain_activations` lists as `unsupported_attention`;
+- `ConvTranspose` and `WeightNormLinear` layers, which it lists as `unsupported_module`;
+- products that export as `Einsum`, and products with a float operand such as a relative position table;
+- quantized layers that a solver loop evaluates, as in `DEQ`: their scales, kernels and biases reach the loop body as
+  loop inputs, and ONNX Runtime only fuses a convolution whose scales and bias are constants.
+
+`profile="onnx_qdq"` keeps signed activation codes, the form TensorRT expects. A default ONNX Runtime session then fuses
+an activation only while a single operator reads it. The session option `session.qdqisint8allowed` recovers part of
+those kernels, fewer than the unsigned codes of `ort_cpu`:
+
+```python docs-test:skip
+import onnxruntime as ort
+
+options = ort.SessionOptions()
+options.add_session_config_entry("session.qdqisint8allowed", "1")
+session = ort.InferenceSession("vit_w8a8.onnx", options, providers=["CPUExecutionProvider"])
+```
+
 ## Attention implementation
 
 `with_attention_implementation(model, "cudnn")` switches attention to NVIDIA cuDNN's fused kernel, which ONNX export
