@@ -1131,16 +1131,20 @@ def verify_onnx(
   `EmbeddingGemma2` audio export: one of 864 codes of one quantizer inside the `Loop` body differs (127 vs 126, its
   float input differing by 8.3e-7 relative between integer and float kernels), which becomes a 1.4e-2 `max_abs_diff` on
   31 of 96 output elements in Pass B, while the other sample batches match exactly; Pass A shows the same pattern on
-  FasterViT (five of six inputs at 1e-7, one at 3.3e-2). No output tolerance separates this from a defect, so the
-  tolerances stay as they are and a batch that fails them on a graph with `QuantizeLinear` nodes passes only if, for
-  every output, `‖candidate − reference‖₂ <= 2 * sqrt(‖g₊ − g‖₂² + ‖g₋ − g‖₂²)`, where `g` is the Pass A output and
-  `g₊`, `g₋` are the outputs of the unoptimized graph with `x + rounding_margin * scale` and
-  `x − rounding_margin * scale` fed to every `QuantizeLinear` (two extra `ORT_DISABLE_ALL` sessions, created only when a
-  batch fails; main graph, nested `Loop`/`If`/`Scan` bodies and function bodies; a scale along an axis is reshaped to
-  that axis; a node whose input and scale types the graph does not state, or that quantizes in blocks, is not shifted,
-  which only narrows the envelope). The default `1e-4` steps is the float32 disagreement of two evaluations at 8-bit
-  code magnitudes (`255 * 4e-7`). `OnnxVerificationReport` gains `rounding_margin`, `opt_off_vs_jax_rounding_batches`
-  and `opt_on_vs_opt_off_rounding_batches` (batches of each pass accepted only by the envelope); `rounding_margin=0`
+  FasterViT (five of six inputs at 1e-7, one at 3.3e-2). A large model reaches boundaries on every input: the pretrained
+  TIPS ViT-B/14 at 448 px sends 2.5e8 values per image through its quantizers, 242 of them within 1e-6 steps of a
+  boundary, every batch of both passes needs the envelope, integer ONNX and JAX agree to a cosine similarity of 0.96 to
+  0.97 with the same similarity to the float model (0.871 and 0.870), and two JAX evaluations of the same images, alone
+  and in a batch of four, agree to 0.983. No output tolerance separates this from a defect, so the tolerances stay as
+  they are and a batch that fails them on a graph with `QuantizeLinear` nodes passes only if, for every output,
+  `‖candidate − reference‖₂ <= 2 * sqrt(‖g₊ − g‖₂² + ‖g₋ − g‖₂²)`, where `g` is the Pass A output and `g₊`, `g₋` are the
+  outputs of the unoptimized graph with `x + rounding_margin * scale` and `x − rounding_margin * scale` fed to every
+  `QuantizeLinear` (two extra `ORT_DISABLE_ALL` sessions, created only when a batch fails; main graph, nested
+  `Loop`/`If`/`Scan` bodies and function bodies; a scale along an axis is reshaped to that axis; a node whose input and
+  scale types the graph does not state, or that quantizes in blocks, is not shifted, which only narrows the envelope).
+  The default `1e-4` steps is the float32 disagreement of two evaluations at 8-bit code magnitudes (`255 * 4e-7`).
+  `OnnxVerificationReport` gains `rounding_margin`, `opt_off_vs_jax_rounding_batches` and
+  `opt_on_vs_opt_off_rounding_batches` (batches of each pass accepted only by the envelope); `rounding_margin=0`
   disables it, and the failure message names the margin, the measured distances and `mxq.align_biases`. A model given as
   a path keeps its external data on disk: the shifted graphs are serialized without tensor payloads and loaded with
   `session.model_external_initializers_file_folder_path`. The envelope bounds what it accepts but cannot tell a defect
@@ -1309,7 +1313,10 @@ def verify_onnx(
 - **Min-max outlier sensitivity on Vision Transformers:** Min-max PTQ calibration captures extreme outlier/register
   tokens on `DINOv2`/`DINOv3` and unmasked padding tokens if `fn` feeds padded sequences to projections. *Mitigation:*
   Documented in `docs/quantization.md`, pointing users to `mode="learned"` `LSQ`/`LSQ+` QAT or dynamic per-token
-  activations until `05-calibration-and-ptq.md` adds percentile/histogram/`RepQ-ViT` calibrators.
+  activations until `05-calibration-and-ptq.md` adds percentile/histogram/`RepQ-ViT` calibrators. Attention probability
+  sites add to it on long sequences, where most of a row is below one step of an 8-bit grid over `[0, 1]`: on the
+  pretrained TIPS ViT-B/14 at 448 px (1026 tokens) the cosine similarity between static min-max W8A8 features and
+  floating-point features is 0.97 without probability sites and 0.88 with them.
 
 ______________________________________________________________________
 

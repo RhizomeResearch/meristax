@@ -188,9 +188,19 @@ outputs differ from the reference by no more than twice the distance those two r
 that happened:
 
 - `opt_off_vs_jax_rounding_batches` and `opt_on_vs_opt_off_rounding_batches` count the batches of each pass that passed
-  only within the margin. Rounding boundaries are hit by a few inputs, so most batches should pass without it; a pass in
-  which every batch needs the margin points at a systematic difference.
+  only within the margin. On a small model few inputs reach a rounding boundary, so most batches should pass without it,
+  and a pass in which every batch needs the margin points at a systematic difference.
 - `rounding_margin=0` turns the margin off and leaves only the tolerances.
+
+A large model reaches rounding boundaries on every input, so there every batch needs the margin. One 448 px image sends
+2.5e8 values through the quantizers of a W8A8 ViT-B/14 with 1026 tokens, and about 240 of them lie within `1e-6` steps
+of a boundary. Twelve blocks then spread those steps over the whole output: for the pretrained TIPS ViT-B/14 with static
+min-max activations, the integer ONNX model and the JAX model agree to a cosine similarity of 0.96 to 0.97, and each has
+the same similarity to the floating-point model (0.871 and 0.870 on average over six batches, within 0.01 of each other
+on every batch). The JAX model alone shows the same sensitivity: the same images evaluated one at a time and in a batch
+of four agree to 0.983, where the floating-point model returns identical features. Comparing outputs cannot tell more
+than that. Before deploying such a model, compare the task metric of the exported model with that of the JAX model on
+held-out data.
 
 One systematic difference has a fix: `QLinearConv` and `QGemm` round the bias to a multiple of
 `input scale * weight scale`, while float kernels add it as it is. `mxq.calibrate_activations(mode="static")` rounds the
@@ -270,6 +280,9 @@ Some operators stay in floating point whatever the plan:
   padding wider than the kernel reaches: ONNX Runtime has no integer `ConvTranspose`, so `ort_cpu` exports a transposed
   convolution as a convolution over its input with zeros inserted between neighbours (none with a stride of one), which
   gives the same values and runs as `QLinearConv`;
+- the convolution of `ATConv` (`AttNet`) whose kernel is computed from its input: a generated kernel is an activation,
+  not a weight, so no plan converts it. With a static batch it is one floating-point `Conv`; with a symbolic batch it
+  exports as multiplications and sums, which `float_kernel_ops` does not count;
 - products that export as `Einsum`;
 - a product whose result goes through `jnp.clip` or `jax.nn.relu` and then another floating-point operator: ONNX Runtime
   1.28 keeps that `MatMul` in floating point, and runs it on integers when `jnp.maximum` clamps the result instead;

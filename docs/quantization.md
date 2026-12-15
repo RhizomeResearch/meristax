@@ -236,6 +236,14 @@ observed activation bounds via
   tokens on ViT backbones (such as DINOv2/DINOv3) and any unmasked padding tokens fed to projections; for outlier-heavy
   backbones, prefer `mode="learned"` LSQ/LSQ+ QAT warm-started by `calibrate_activations` or dynamic per-token
   activations (`lignax.presets.a8_dynamic_per_token`).
+- **Attention probabilities on long sequences:** a row of probabilities over `n` tokens averages `1 / n`, which is below
+  one step of an 8-bit grid over `[0, 1]` once `n` exceeds 255, so most of a row rounds to zero. Measured on the
+  pretrained TIPS ViT-B/14 at 448 px (1026 tokens; 24 calibration images, 12 held out; cosine similarity between
+  quantized and floating-point features): 0.999 with 8-bit per-channel weights alone, 0.97 with static min-max
+  activations and `include_attention_probs=False`, 0.88 with the probability sites, 0.87 with every switch of the
+  [integer kernel plan](export.md#run-on-onnx-runtime-integer-kernels), and 0.97 with dynamic per-token activations at
+  the default sites. Without probability sites the probability-value product stays in floating point, so measure both
+  before choosing.
 - **Activation LSQ learning-rate scaling under `jax.vmap`:** because unbatched Meristax modules evaluate `n_group` per
   example inside `jax.vmap(model)(batch)`, activation `LearnedQuantizer` LSQ step-size gradients scale by `sqrt(B)`
   relative to batch-wide weight LSQ. Activation scales land in disjoint `quant_act_scale_no_decay` /
