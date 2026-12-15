@@ -102,12 +102,28 @@ def _has_act_quant_field(node: Any) -> bool:
     return any(field.name == "act_quant" for field in dataclasses.fields(node))
 
 
+def _is_attention_named(node: Any) -> bool:
+    return isinstance(node, eqx.Module) and "attention" in type(node).__name__.lower()
+
+
+def _contains_attention_module(node: Any) -> bool:
+    children = jtu.tree_leaves(
+        node, is_leaf=lambda x: x is not node and isinstance(x, eqx.Module)
+    )
+    return any(
+        _is_attention_named(child) or _contains_attention_module(child)
+        for child in children
+        if isinstance(child, eqx.Module)
+    )
+
+
 def _is_non_consolidated_attention(node: Any) -> bool:
+    # A block that only holds attention layers computes no product of its own.
     return (
-        isinstance(node, eqx.Module)
+        _is_attention_named(node)
         and not is_peft_wrapper(node)
         and not _has_act_quant_field(node)
-        and "attention" in type(node).__name__.lower()
+        and not _contains_attention_module(node)
     )
 
 

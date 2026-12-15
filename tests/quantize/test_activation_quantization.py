@@ -1291,6 +1291,20 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
     assert m_skipped["wn.quantizer"] == "unsupported_module"
     assert m_skipped["lin_attn.act_quant.probs"] == "unsupported_attention"
 
+    # A block that only holds an attention layer has no product of its own to report.
+    class _AttentionStack(eqx.Module):
+        inner: LinearAttention
+
+    stack = _AttentionStack(mixed.lin_attn)
+    stack_plan = mxq.activation_plan(
+        stack, lignax.presets.a8_dynamic_per_token, asymmetry="auto"
+    )
+    assert [
+        path
+        for path, reason in mxq.explain_activations(stack, stack_plan).skipped
+        if reason == "unsupported_attention"
+    ] == ["inner.act_quant.probs"]
+
     # Conv skips Block granularity and static spatial-pixel Channel((-conv_ndim,))
     block_spec = lignax.QSpec(
         encoding=lignax.Encoding(

@@ -197,8 +197,8 @@ activation quantization and ONNX deployment:
   `RFAttention`, and `LinearAngularAttention`, whose optional `sparse_reg=True` softmax term stays in floating point),
   the tabular `AttentionDecoder`, `AttentionPool`, and `AttentionPoolingClassifierHead` get no attention sites: their
   `Linear`/`Conv` projections still receive `ActQuantized`, and `explain_activations` reports as `unsupported_attention`
-  every module whose class name contains `attention` and that declares no `act_quant` field, containers of attention
-  layers included.
+  every module whose class name contains `attention`, that declares no `act_quant` field and that holds no other such
+  module: a block that only contains attention layers is not reported.
 - **Outlier-resistant PTQ calibrators and cross-layer folding:** Histogram, percentile, and MSE range calibrators,
   `SmoothQuant`, `AWQ`, `RepQ-ViT`, `GPTQ`, `QEP`/`GPTAQ`, `MagR`, `AdaRound`/`FIMA-Q`, `CLoQ`, and mixed-precision
   allocation belong to `lignax` `02-calibration-and-ptq.md` and Meristax `05-calibration-and-ptq.md`.

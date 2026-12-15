@@ -32,10 +32,10 @@ or `lignax`.
   matches.
 - `explain_activations(model, plan, *, tagger=None) -> ActivationPlanReport` (skip reasons include
   `conv_outputs_excluded` for an unselected convolution result and `unsupported_attention` for a module whose class name
-  contains `attention` but declares no `act_quant` field), `prepare_activations(model, plan) -> M` (installs
-  `DynamicQuantizer` directly and rejects static/learned specs with `ValueError` pointing to `calibrate_activations`),
-  and `strip_activations(model) -> M` (unwraps `ActQuantized` to `.layer` and resets `act_quant = None`)
-  `[_act_plan.py]`.
+  contains `attention`, that declares no `act_quant` field and that contains no other module named so),
+  `prepare_activations(model, plan) -> M` (installs `DynamicQuantizer` directly and rejects static/learned specs with
+  `ValueError` pointing to `calibrate_activations`), and `strip_activations(model) -> M` (unwraps `ActQuantized` to
+  `.layer` and resets `act_quant = None`) `[_act_plan.py]`.
 - `SiteCalibrationStats(path, observed, sample_count, min_val, max_val, scale, zero_point, eps_clamped)`,
   `CalibrationReport(mode, method, batches_processed, sites)` (with `.to_dict()`), and
   `calibrate_activations(model, plan, fn, batches, *, mode="static", method="minmax", allow_unobserved=False) -> tuple[M, CalibrationReport]`
