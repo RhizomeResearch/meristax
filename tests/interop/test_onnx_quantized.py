@@ -30,6 +30,19 @@ import meristax.quantize as mxq
 from meristax.core.layers import Attention, with_attention_implementation
 from meristax.core.layers._quantize import ActQuantized
 from meristax.finetune.peft.lora import LoRAConfig, apply_lora
+from meristax.multimodal.models.embeddinggemma2.audio import (
+    AudioAttention,
+    AudioRelPositionalEncoding,
+)
+from meristax.tabular.layers.attention import InContextAttention
+from meristax.vision.layers.attention import (
+    MMSA,
+    SHMA,
+    SHSA,
+    SQA,
+    ConvAttention,
+    WindowedAttention,
+)
 from meristax.vision.layers.squeeze_excite import SEModule
 from meristax.vision.models import ConvNeXt
 
@@ -638,6 +651,116 @@ def test_one_sided_input_after_relu_lets_the_convolution_before_it_fuse():
     # that reads it has its zero point at the lowest code, which the unsigned site gives.
     assert integer_convs("auto") == 1
     assert integer_convs("symmetric_only") == 0
+
+
+def _audio_attention(attn: AudioAttention, x: jax.Array) -> jax.Array:
+    blocks = -(-x.shape[0] // attn.chunk_size)
+    return attn(
+        x,
+        AudioRelPositionalEncoding(16, attn.context_size).table,
+        jnp.ones((blocks, attn.chunk_size, attn.context_size), dtype=bool),
+        inference=True,
+    )
+
+
+# (attention factory, unbatched forward, input shape, float products that remain)
+_ATTENTION_EXPORT_CASES = {
+    "windowed": (
+        lambda key: WindowedAttention(16, 2, resolution=4, seq_len=16, key=key),
+        lambda m, x: m(x, inference=True),
+        (16, 16),
+        {},
+    ),
+    "shsa": (lambda key: SHSA(16, 4, 8, key=key), lambda m, x: m(x), (16, 4, 4), {}),
+    "shma": (
+        lambda key: SHMA(16, num_heads=2, key=key),
+        lambda m, x: m(x, inference=True),
+        (16, 4, 4),
+        {},
+    ),
+    "mmsa": (
+        lambda key: MMSA(16, 2, key=key),
+        lambda m, x: m(x, inference=True),
+        (5, 16),
+        {},
+    ),
+    "sqa": (
+        lambda key: SQA(16, 2, key=key),
+        lambda m, x: m(x[1:], x[:1], inference=True),
+        (6, 16),
+        {},
+    ),
+    "conv_attention": (
+        lambda key: ConvAttention(16, att_kernel=3, att_stride=2, key=key),
+        lambda m, x: m(x, inference=True),
+        (16, 8, 8),
+        {},
+    ),
+    "tabular_in_context": (
+        lambda key: InContextAttention(16, 4, num_kv_heads_test=2, key=key),
+        lambda m, x: m(x, 4, inference=True),
+        (6, 16),
+        {},
+    ),
+    # The relative-position logits multiply the queries by a float table.
+    "audio": (
+        lambda key: AudioAttention(16, 2, chunk_size=4, context_left=3, key=key),
+        _audio_attention,
+        (8, 16),
+        {"Einsum": 1},
+    ),
+}
+
+
+@requires_qdq_plugins
+@pytest.mark.parametrize("case", sorted(_ATTENTION_EXPORT_CASES))
+def test_attention_products_run_on_integer_kernels(case: str):
+    factory, unbatched, shape, float_products = _ATTENTION_EXPORT_CASES[case]
+
+    def forward(m: Any, x: jax.Array) -> jax.Array:
+        return jax.vmap(lambda sample: unbatched(m, sample))(x)
+
+    attention = factory(jr.PRNGKey(61))
+    w8 = lignax.convert(
+        lignax.prepare(
+            attention,
+            mxq.weight_plan(
+                attention,
+                lignax.presets.w8_per_channel,
+                min_in_features=1,
+                allow_conv=True,
+            ),
+        )
+    )
+    plan = mxq.activation_plan(
+        w8, lignax.presets.a8_static_per_tensor, include_qkv_inputs=True
+    )
+    w8a8, _ = mxq.calibrate_activations(
+        w8, plan, forward, [(jr.normal(jr.PRNGKey(62), (4, *shape)),)], mode="static"
+    )
+    proto = mxonnx.export_onnx(
+        w8a8,
+        forward,
+        inputs=[jax.ShapeDtypeStruct(("B", *shape), jnp.float32)],
+        profile="ort_cpu",
+        opset=21,
+    )
+    batches = [
+        (np.asarray(jr.normal(jr.PRNGKey(seed), (rows, *shape)), dtype=np.float32),)
+        for seed, rows in ((63, 2), (64, 3))
+    ]
+    report = mxonnx.verify_onnx(proto, w8a8, forward, batches)
+    assert report.opt_off_vs_jax[0].max_abs_diff < 1e-4
+    products = ("MatMul", "FusedMatMul", "Einsum")
+    assert {
+        op: count for op, count in report.float_kernel_ops.items() if op in products
+    } == float_products
+    # The query-key and the probability-value product, at least.
+    assert (
+        report.fused_quant_ops.get("MatMulIntegerToFloat", 0)
+        + report.fused_quant_ops.get("QLinearMatMul", 0)
+        >= 2
+    )
 
 
 class _TwoReaders(eqx.Module):

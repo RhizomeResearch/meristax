@@ -48,6 +48,34 @@ def _apply_act_quant(
     return quantizer(x)
 
 
+def _quantize_attention_operands(
+    act_quant: AttentionActQuant | None,
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Quantize the operands of the query-key and probability-value products."""
+    if act_quant is None:
+        return q, k, v
+    return (
+        _apply_act_quant(act_quant.q, q),
+        _apply_act_quant(act_quant.k, k),
+        _apply_act_quant(act_quant.v, v),
+    )
+
+
+def _quantize_attention_probs(
+    act_quant: AttentionActQuant | None,
+    probs: jax.Array,
+    *,
+    valid_mask: jax.Array | None = None,
+) -> jax.Array:
+    """Quantize attention probabilities, before any dropout."""
+    if act_quant is None:
+        return probs
+    return _apply_act_quant(act_quant.probs, probs, valid_mask=valid_mask)
+
+
 class ActQuantized(eqx.Module):
     """Wrap a projection module to quantize its input tensor, its result, or both."""
 
@@ -159,4 +187,6 @@ __all__ = [
     "ActQuantized",
     "AttentionActQuant",
     "_apply_act_quant",
+    "_quantize_attention_operands",
+    "_quantize_attention_probs",
 ]

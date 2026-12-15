@@ -20,6 +20,11 @@ from meristax.core.layers._apply import (
     _layer_compute_dtype,
     _needs_key,
 )
+from meristax.core.layers._quantize import (
+    AttentionActQuant,
+    _quantize_attention_operands,
+    _quantize_attention_probs,
+)
 from meristax.core.layers.norm import layer_norm, rms_norm
 from meristax.core.parameters import buffer, tagged
 from meristax.core.paths import static_table
@@ -303,6 +308,7 @@ class AudioAttention(eqx.Module):
     proj: ClippableLinear
     relative_k_proj: eqx.nn.Linear
     per_dim_scale: jax.Array
+    act_quant: AttentionActQuant | None
 
     num_heads: int = eqx.field(static=True)
     head_dim: int = eqx.field(static=True)
@@ -343,6 +349,7 @@ class AudioAttention(eqx.Module):
         self.proj = ClippableLinear(dim, dim, key=kp)
         self.relative_k_proj = eqx.nn.Linear(dim, dim, use_bias=False, key=kr)
         self.per_dim_scale = jnp.zeros((head_dim,), dtype=jnp.float32)
+        self.act_quant = None
 
     def _rel_shift(self, x: jax.Array) -> jax.Array:
         h, num_blocks, block_size, pos_len = x.shape
@@ -431,6 +438,9 @@ class AudioAttention(eqx.Module):
             .reshape(-1, h, d)
         )
 
+        q_blocks, k_ctx, v_ctx = _quantize_attention_operands(
+            self.act_quant, q_blocks, k_ctx, v_ctx
+        )
         matrix_ac = jnp.einsum("hncd,hnkd->hnck", q_blocks, k_ctx)
         matrix_bd = jnp.einsum("hncd,phd->hncp", q_blocks, rel_k)
         matrix_bd = self._rel_shift(matrix_bd)
@@ -439,7 +449,9 @@ class AudioAttention(eqx.Module):
         softcap = jnp.float32(self.attention_logit_cap)
         logits = jnp.tanh(logits / softcap) * softcap
 
-        weights = jax.nn.softmax(logits, axis=-1, where=blocked_allowed[None, :, :, :])
+        allowed = blocked_allowed[None, :, :, :]
+        weights = jax.nn.softmax(logits, axis=-1, where=allowed)
+        weights = _quantize_attention_probs(self.act_quant, weights, valid_mask=allowed)
         out = jnp.einsum("hnck,hnkd->hncd", weights, v_ctx)
         out = jnp.transpose(out, (1, 2, 0, 3)).reshape(padded_len, h * d)
         if pad_right > 0:

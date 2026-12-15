@@ -63,6 +63,10 @@ names that are not re-exported there.
 - `[_quantize.py:AttentionActQuant]` (re-exported in `meristax.core.layers.__all__`): `lignax`-free 4-field `eqx.Module`
   (`_is_attention_act_quant = True`, `q`/`k`/`v`/`probs` tagged `"quant.activation"` + `"quant.activation.<site>"`,
   defaulting to `None`). Rejects all-`None` `(q, k, v, probs)` and forward `rounding == "stochastic"` (`ValueError`).
+- `[_quantize.py:_quantize_attention_operands]`, `[_quantize.py:_quantize_attention_probs]` (not re-exported): apply
+  `act_quant.{q,k,v}` and `act_quant.probs` (with an optional `valid_mask`) and return their inputs unchanged when
+  `act_quant is None`. Attention layers with their own bodies (`meristax.vision.layers`, `meristax.tabular.layers`,
+  `EmbeddingGemma2` audio) call them immediately before the query-key product and after the softmax.
 - `[_quantize.py:_apply_act_quant]` (not re-exported): dispatches calibration probes (`_is_calibration_probe`, passing
   `valid_mask`), `LearnedQuantizer` (passing `n_group` when given without importing `lignax`), and standard quantizers.
 

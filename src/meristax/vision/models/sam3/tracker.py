@@ -11,8 +11,10 @@ from jaxtyping import Array, Bool, Float, Int, Int8, PRNGKeyArray
 
 from meristax.core._prng import fold_in_for_mode, site_key, split_optional_key
 from meristax.core.layers._apply import _apply_linear
+from meristax.core.layers._quantize import AttentionActQuant
 from meristax.core.layers.attention import (
     CrossAttention,
+    _check_cudnn_act_quant,
     _fused_attention,
     chunked_attention,
 )
@@ -87,6 +89,7 @@ def _chunked_attention(
     key_lengths: Int[Array, ""],
     *,
     inference: bool | None = True,
+    act_quant: AttentionActQuant | None = None,
 ) -> Float[Array, "heads query head_dim"]:
     """XLA attention over packed keys, one block of queries at a time."""
     return chunked_attention(
@@ -96,6 +99,7 @@ def _chunked_attention(
         allowed=(jnp.arange(k.shape[1]) < key_lengths)[None, None, :],
         chunk_size=_ATTENTION_CHUNK_QUERIES,
         inference=inference,
+        act_quant=act_quant,
     )
 
 
@@ -130,9 +134,12 @@ def _attend_packed_memory(
     mode = {"key": key, "inference": inference}
     v = split_heads(_apply_linear(attention.v, values, site=2, **mode))
     if attention.implementation == "cudnn":
+        _check_cudnn_act_quant(attention.act_quant)
         out = _fused_attention(q, k, v, key_value_seq_lengths=key_lengths)
     else:
-        out = _chunked_attention(q, k, v, key_lengths, inference=inference)
+        out = _chunked_attention(
+            q, k, v, key_lengths, inference=inference, act_quant=attention.act_quant
+        )
     out = jnp.swapaxes(out, 0, 1).reshape(queries.shape[0], attention.internal_dim)
     return _apply_linear(attention.proj, out, site=3, **mode)
 

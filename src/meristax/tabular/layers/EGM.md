@@ -98,6 +98,10 @@ tabular layer registry.
   (`preferred_element_type=promote_types(result_type(q, k), float32)`, so float64 stays float64) before
   `jax.nn.softmax`, and probabilities are cast back to the value dtype; fewer KV heads than query heads are repeated
   [attention.py:\_scaled_dot_product_attention].
+- `Attention`, `CrossAttention` and `InContextAttention` declare `act_quant: AttentionActQuant | None` (`None` after
+  construction) and pass it to `_scaled_dot_product_attention`, which quantizes `q`, `k`, `v` after the key/value head
+  repeat and the probabilities after the softmax, and raises `ValueError` for `implementation="cudnn"` with an active
+  `act_quant`. `AttentionDecoder` has no slot [attention.py:\_scaled_dot_product_attention].
 - `AttentionDecoder` uses `meristax.core.ops.softmax` on scores accumulated in at least float32, averages probabilities
   over heads and sums their mass per class in that precision, and casts the final log probabilities to the query dtype.
   It computes `log(clip(probs, 1e-5) + 3e-5)` [decoder.py:AttentionDecoder.\_\_call\_\_].

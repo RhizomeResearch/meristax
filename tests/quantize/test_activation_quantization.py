@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+from typing import Any
 
 import equinox as eqx
 import jax
@@ -36,8 +37,10 @@ from meristax.core.ops import softmax
 from meristax.finetune.config import TargetSpec
 from meristax.finetune.peft.prefix import PrefixAttention
 from meristax.multimodal.models.embeddinggemma2.audio import (
+    AudioAttention,
     AudioFeedForward,
     AudioLightConv1d,
+    AudioRelPositionalEncoding,
     AudioSubsampleConvStem,
     ClippableLinear,
 )
@@ -51,7 +54,21 @@ from meristax.multimodal.models.embeddinggemma2.vision import (
     VisionAxialRotaryEmbedding,
     VisionMLP,
 )
-from meristax.vision.layers.attention import MMSA, SQA, WindowedAttention
+from meristax.tabular.layers.attention import Attention as TabularAttention
+from meristax.tabular.layers.attention import CrossAttention as TabularCrossAttention
+from meristax.tabular.layers.attention import (
+    InContextAttention,
+    _scaled_dot_product_attention,
+)
+from meristax.vision.layers.attention import (
+    MMSA,
+    SHMA,
+    SHSA,
+    SQA,
+    ConvAttention,
+    LinearAttention,
+    WindowedAttention,
+)
 from meristax.vision.layers.convolution import (
     ATConv,
     ConvNeXtBlock,
@@ -64,6 +81,7 @@ from meristax.vision.layers.patch import ConvPatchEmbed, SEPatchMerging
 from meristax.vision.layers.squeeze_excite import SEModule
 from meristax.vision.models import VisionTransformer
 from meristax.vision.models.sam3.detector import SegmentationHead
+from meristax.vision.models.sam3.tracker import _attend_packed_memory
 
 
 def _dyn_q() -> lignax.DynamicQuantizer:
@@ -769,6 +787,279 @@ def test_declared_one_sided_children_read_non_negative_inputs(case: str):
         } == {"two_sided"}
 
 
+def _audio_attention_forward(attn: AudioAttention, x: jax.Array) -> jax.Array:
+    blocks = -(-x.shape[0] // attn.chunk_size)
+    return attn(
+        x,
+        AudioRelPositionalEncoding(16, attn.context_size).table,
+        jnp.ones((blocks, attn.chunk_size, attn.context_size), dtype=bool),
+        inference=True,
+    )
+
+
+# (attention factory, forward, input shape, probabilities stay within [0, 1])
+_ATTENTION_SLOT_CASES = {
+    "windowed": (
+        lambda key: WindowedAttention(16, 2, resolution=4, seq_len=16, key=key),
+        lambda m, x: m(x, inference=True),
+        (16, 16),
+        True,
+    ),
+    "shsa": (lambda key: SHSA(16, 4, 8, key=key), lambda m, x: m(x), (16, 4, 4), True),
+    "shma": (
+        lambda key: SHMA(16, num_heads=2, key=key),
+        lambda m, x: m(x, inference=True),
+        (16, 4, 4),
+        True,
+    ),
+    "shma_windowed": (
+        lambda key: SHMA(16, num_heads=2, window_size=2, key=key),
+        lambda m, x: m(x, inference=True),
+        (16, 4, 4),
+        True,
+    ),
+    # The probs slot of MMSA holds the head-mixed weights, which a linear layer produces.
+    "mmsa": (
+        lambda key: MMSA(16, 2, key=key),
+        lambda m, x: m(x, inference=True),
+        (5, 16),
+        False,
+    ),
+    "sqa": (
+        lambda key: SQA(16, 2, key=key),
+        lambda m, x: m(x[1:], x[:1], inference=True),
+        (6, 16),
+        True,
+    ),
+    "conv_attention_softmax": (
+        lambda key: ConvAttention(16, att_kernel=3, att_stride=2, key=key),
+        lambda m, x: m(x, inference=True),
+        (16, 8, 8),
+        True,
+    ),
+    "conv_attention_sigmoid": (
+        lambda key: ConvAttention(
+            16, att_kernel=3, att_stride=2, attention_type="sigmoid", key=key
+        ),
+        lambda m, x: m(x, inference=True),
+        (16, 8, 8),
+        True,
+    ),
+    "tabular_attention": (
+        lambda key: TabularAttention(16, 2, key=key),
+        lambda m, x: m(x, inference=True),
+        (6, 16),
+        True,
+    ),
+    "tabular_cross_attention": (
+        lambda key: TabularCrossAttention(16, 2, key=key),
+        lambda m, x: m(x[:2], x[2:], inference=True),
+        (6, 16),
+        True,
+    ),
+    "tabular_in_context_attention": (
+        lambda key: InContextAttention(16, 4, key=key),
+        lambda m, x: m(x, 4, inference=True),
+        (6, 16),
+        True,
+    ),
+    "tabular_in_context_attention_fewer_test_heads": (
+        lambda key: InContextAttention(16, 4, num_kv_heads_test=2, key=key),
+        lambda m, x: m(x, 4, inference=True),
+        (6, 16),
+        True,
+    ),
+    "audio": (
+        lambda key: AudioAttention(16, 2, chunk_size=4, context_left=3, key=key),
+        _audio_attention_forward,
+        (8, 16),
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_ATTENTION_SLOT_CASES))
+def test_softmax_attention_layers_expose_and_calibrate_all_four_sites(case: str):
+    factory, forward, shape, bounded_probs = _ATTENTION_SLOT_CASES[case]
+    attention = factory(jr.PRNGKey(80))
+    assert attention.act_quant is None
+    plan = mxq.activation_plan(
+        attention, lignax.presets.a8_static_per_tensor, include_qkv_inputs=True
+    )
+    sites = {site.path: site for site in plan.sites}
+    slots = {f"act_quant.{slot}" for slot in ("q", "k", "v", "probs")}
+    assert slots <= set(sites)
+    skipped = dict(mxq.explain_activations(attention, plan).skipped)
+    assert "unsupported_attention" not in skipped.values()
+
+    x = jr.normal(jr.PRNGKey(81), shape)
+    # Every slot must lie on the forward path: an unobserved site is an error here.
+    calibrated, report = mxq.calibrate_activations(
+        attention, plan, forward, [x], mode="static", allow_unobserved=False
+    )
+    stats = {site.path: site for site in report.sites}
+    assert all(stats[path].observed for path in slots)
+    for operand in ("q", "k"):
+        assert stats[f"act_quant.{operand}"].min_val < 0.0
+        assert stats[f"act_quant.{operand}"].max_val > 0.0
+    if bounded_probs:
+        assert stats["act_quant.probs"].min_val >= 0.0
+        assert stats["act_quant.probs"].max_val <= 1.0
+    for slot in ("q", "k", "v", "probs"):
+        assert isinstance(getattr(calibrated.act_quant, slot), lignax.StaticQuantizer)
+
+    float_out = forward(attention, x)
+    quantized_out = forward(calibrated, x)
+    assert quantized_out.shape == float_out.shape
+    assert jnp.all(jnp.isfinite(quantized_out))
+    assert jnp.array_equal(forward(mxq.strip_activations(calibrated), x), float_out)
+    if hasattr(attention, "implementation"):
+        with pytest.raises(ValueError, match="act_quant"):
+            with_attention_implementation(calibrated, "cudnn")
+
+
+def _coarse_attention_quantizers(attention: eqx.Module) -> AttentionActQuant:
+    """Static quantizers narrow enough to saturate, each slot on its own grid."""
+    plan = mxq.activation_plan(
+        attention, lignax.presets.a8_static_per_tensor, include_qkv_inputs=True
+    )
+    specs = {site.kind: site.spec for site in plan.sites}
+    ranges = {"q": (-0.75, 0.75), "k": (-0.5, 0.5), "v": (-0.25, 0.25)}
+    return AttentionActQuant(
+        probs=lignax.StaticQuantizer.from_range(
+            jnp.float32(0.0), jnp.float32(0.5), specs["probs"]
+        ),
+        **{
+            slot: lignax.StaticQuantizer.from_range(
+                jnp.float32(lo), jnp.float32(hi), specs[slot]
+            )
+            for slot, (lo, hi) in ranges.items()
+        },
+    )
+
+
+def _with_act_quant(attention: Any, act_quant: AttentionActQuant) -> Any:
+    return eqx.tree_at(
+        lambda m: m.act_quant, attention, act_quant, is_leaf=lambda v: v is None
+    )
+
+
+def test_attention_slots_quantize_product_operands_and_post_softmax_weights():
+    # Token-major layout: (heads, tokens, head_dim).
+    win = WindowedAttention(16, 2, resolution=4, seq_len=16, key=jr.PRNGKey(82))
+    aq = _coarse_attention_quantizers(win)
+    tokens = jr.normal(jr.PRNGKey(83), (16, 16))
+    q, k, v = jax.vmap(win.qkv)(tokens).reshape(16, 3, 2, 8).transpose(1, 2, 0, 3)
+    logits = aq.q(q) @ jnp.swapaxes(aq.k(k), -1, -2) / jnp.sqrt(8.0)
+    logits = win.pos_emb_funct(logits, 16, inference=True)
+    probs = aq.probs(jax.nn.softmax(logits, axis=-1))
+    mixed = (probs @ aq.v(v)).transpose(1, 0, 2).reshape(16, 16)
+    quantized_out = _with_act_quant(win, aq)(tokens, inference=True)
+    assert jnp.allclose(quantized_out, jax.vmap(win.proj)(mixed), atol=1e-5)
+    assert not jnp.allclose(quantized_out, win(tokens, inference=True), atol=1e-3)
+
+    # Channels-first layout: (channels, tokens), with a single head.
+    shsa = SHSA(16, 4, 8, key=jr.PRNGKey(84))
+    # The reference zero-initialises the last norm, which would hide the attention.
+    shsa = eqx.tree_at(
+        lambda m: m.proj.layers[2].weight, shsa, replace_fn=jnp.ones_like
+    )
+    aq = _coarse_attention_quantizers(shsa)
+    image = jr.normal(jr.PRNGKey(85), (16, 4, 4))
+    attended, untouched = image[:8], image[8:]
+    qkv = shsa.qkv(shsa.pre_norm(attended)).reshape(16, 16)
+    q, k, v = qkv[:4], qkv[4:8], qkv[8:]
+    logits = aq.q(q).T @ aq.k(k) * 4**-0.5
+    probs = aq.probs(jax.nn.softmax(logits, axis=-1))
+    mixed = (probs @ aq.v(v).T).T.reshape(8, 4, 4)
+    quantized_out = _with_act_quant(shsa, aq)(image)
+    assert jnp.allclose(
+        quantized_out, shsa.proj(jnp.concatenate([mixed, untouched])), atol=1e-5
+    )
+    assert not jnp.allclose(quantized_out, shsa(image), atol=1e-3)
+
+    # Tabular helper: keys and values are repeated to the query heads first.
+    tab = TabularAttention(32, 4, key=jr.PRNGKey(86))
+    aq = _coarse_attention_quantizers(tab)
+    kq, kk, kv = jr.split(jr.PRNGKey(87), 3)
+    q, k, v = (
+        jr.normal(kq, (4, 5, 8)),
+        jr.normal(kk, (2, 3, 8)),
+        jr.normal(kv, (2, 3, 8)),
+    )
+    k_rep, v_rep = jnp.repeat(k, 2, axis=0), jnp.repeat(v, 2, axis=0)
+    logits = aq.q(q) @ jnp.swapaxes(aq.k(k_rep), -1, -2) / jnp.sqrt(8.0)
+    expected = aq.probs(jax.nn.softmax(logits, axis=-1)) @ aq.v(v_rep)
+    assert jnp.allclose(
+        _scaled_dot_product_attention(q, k, v, 8, act_quant=aq), expected, atol=1e-5
+    )
+    assert not jnp.allclose(
+        _scaled_dot_product_attention(q, k, v, 8), expected, atol=1e-3
+    )
+    with pytest.raises(ValueError, match="act_quant"):
+        _scaled_dot_product_attention(q, k, v, 8, implementation="cudnn", act_quant=aq)
+
+
+class _Zero(eqx.Module):
+    """Stands in for a quantizer and replaces its operand by zeros."""
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        return jnp.zeros_like(x)
+
+
+def _zero_projection(attention: Any, name: str) -> Any:
+    linear = getattr(attention, name).linear
+    leaves = [leaf for leaf in (linear.weight, linear.bias) if leaf is not None]
+    return eqx.tree_at(
+        lambda m: [
+            leaf
+            for leaf in (getattr(m, name).linear.weight, getattr(m, name).linear.bias)
+            if leaf is not None
+        ],
+        attention,
+        [jnp.zeros_like(leaf) for leaf in leaves],
+    )
+
+
+@pytest.mark.parametrize(
+    ("slot", "zeroed_projection"),
+    [("q", "q"), ("k", "k"), ("v", "v"), ("probs", "v")],
+)
+def test_audio_attention_slots_feed_every_product_they_belong_to(
+    slot: str, zeroed_projection: str
+):
+    # Zeroing an operand through its slot must equal zeroing the projection that
+    # produces it: `q` feeds the content and the relative-position logits, and
+    # zero weights give the same result as zero values.
+    attn = AudioAttention(16, 2, chunk_size=4, context_left=3, key=jr.PRNGKey(88))
+    x = jr.normal(jr.PRNGKey(89), (8, 16))
+    float_out = _audio_attention_forward(attn, x)
+    slotted = _with_act_quant(attn, AttentionActQuant(**{slot: _Zero()}))
+    expected = _audio_attention_forward(_zero_projection(attn, zeroed_projection), x)
+    assert not jnp.allclose(expected, float_out, atol=1e-3)
+    assert jnp.allclose(_audio_attention_forward(slotted, x), expected, atol=1e-6)
+
+
+def test_sam3_packed_memory_attention_applies_the_attention_quantizers():
+    attention = CrossAttention(16, 2, key=jr.PRNGKey(90))
+    k_query, k_key, k_value = jr.split(jr.PRNGKey(91), 3)
+    arguments = (
+        jr.normal(k_query, (5, 16)),
+        jr.normal(k_key, (7, 16)),
+        jr.normal(k_value, (7, 16)),
+        make_1d_rotary_factors(5, 8, theta=10000.0),
+        make_1d_rotary_factors(7, 8, theta=10000.0),
+        jnp.asarray(6),
+    )
+    float_out = _attend_packed_memory(attention, *arguments, key=None, inference=True)
+    zero_values = _with_act_quant(attention, AttentionActQuant(v=_Zero()))
+    out = _attend_packed_memory(zero_values, *arguments, key=None, inference=True)
+    # With the values zeroed only the output projection of zeros is left.
+    expected = jax.vmap(attention.proj)(jnp.zeros((5, attention.internal_dim)))
+    assert not jnp.allclose(float_out, expected, atol=1e-3)
+    assert jnp.allclose(out, expected, atol=1e-6)
+
+
 def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
     k = jr.PRNGKey(40)
     vit = VisionTransformer(
@@ -888,6 +1179,7 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
         deconv: eqx.nn.ConvTranspose2d
         wn: WeightNormLinear
         win_attn: WindowedAttention
+        lin_attn: LinearAttention
         cnext: ConvNeXtBlock
         audio_ffn: AudioFeedForward
 
@@ -899,6 +1191,7 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
         win_attn=WindowedAttention(
             dim=16, num_heads=2, resolution=4, seq_len=16, key=jr.PRNGKey(54)
         ),
+        lin_attn=LinearAttention((4, 4), 16, 2, key=jr.PRNGKey(58)),
         cnext=ConvNeXtBlock(8, use_grn=False, key=jr.PRNGKey(55)),
         audio_ffn=AudioFeedForward(8, ffn_mult=2, key=jr.PRNGKey(56)),
     )
@@ -922,8 +1215,11 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
         m_by_path["audio_ffn.fc2.linear.quantizer"].asymmetry_reason
         == "one_sided_activation"
     )
-    # WindowedAttention projections still get ActQuantized while unsupported attention probs are reported skipped.
+    # Softmax attention exposes its probs site; kernel attention has no such product, so its
+    # projections still get ActQuantized while its attention sites are reported skipped.
     assert "win_attn.qkv.quantizer" in m_by_path
+    assert m_by_path["win_attn.act_quant.probs"].asymmetry_reason == "attention_probs"
+    assert "lin_attn.qk.quantizer" in m_by_path
     m_report = mxq.explain_activations(mixed, mixed_plan)
     m_skipped = dict(m_report.skipped)
     assert "dwconv.quantizer" not in m_skipped
@@ -993,7 +1289,7 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
             mixed, mxq.ActivationPlan(sites=(misplaced,), asymmetry="auto")
         )
     assert m_skipped["wn.quantizer"] == "unsupported_module"
-    assert m_skipped["win_attn.act_quant.probs"] == "unsupported_attention"
+    assert m_skipped["lin_attn.act_quant.probs"] == "unsupported_attention"
 
     # Conv skips Block granularity and static spatial-pixel Channel((-conv_ndim,))
     block_spec = lignax.QSpec(

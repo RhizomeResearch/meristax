@@ -22,10 +22,10 @@ or `lignax`.
 - `activation_plan(model, spec, *, target=None, allow_conv=True, include_head=False, include_embeddings=False, include_attention_probs=True, include_qkv_inputs=False, include_conv_outputs=False, asymmetry="auto", min_in_features=1, tagger=None) -> ActivationPlan`
   `[_act_plan.py:activation_plan]`: targets `eqx.nn.Linear` / `eqx.nn.Conv` projection inputs (unwrapping
   `_act_quant_target_attr` such as `ClippableLinear.linear` and wrapping projection-level PEFT wrappers while descending
-  through block/attention/root PEFT wrappers) and consolidated attention `act_quant.{q,k,v,probs}` sites; with
-  `include_conv_outputs=True` also the result of every `eqx.nn.Conv` whose input site is selected
-  (`<module>.output_quantizer`, kept two-sided); adapts channels-first `Conv` specs; rewrites integer symmetry and
-  `spec.range` (`AbsMax <-> MinMax`, `Learned(init="absmax" | None) <-> Learned(init="minmax")`) via
+  through block/attention/root PEFT wrappers) and attention `act_quant.{q,k,v,probs}` sites on every module with an
+  `act_quant` field; with `include_conv_outputs=True` also the result of every `eqx.nn.Conv` whose input site is
+  selected (`<module>.output_quantizer`, kept two-sided); adapts channels-first `Conv` specs; rewrites integer symmetry
+  and `spec.range` (`AbsMax <-> MinMax`, `Learned(init="absmax" | None) <-> Learned(init="minmax")`) via
   `_one_sided_input_children()` when `asymmetry="auto"`; and raises `ValueError` summarizing filter reasons on 0
   matches.
 - `explain_activations(model, plan) -> ActivationPlanReport`, `prepare_activations(model, plan) -> M` (installs

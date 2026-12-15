@@ -11,6 +11,11 @@ from jaxtyping import Array, Float, PRNGKeyArray
 from meristax.core._prng import site_key, split_for_mode
 from meristax.core._quantize import is_act_quant_wrapper, is_resolution_wrapper
 from meristax.core.layers._apply import _apply_linear, _apply_module_last_dim
+from meristax.core.layers._quantize import (
+    AttentionActQuant,
+    _quantize_attention_operands,
+    _quantize_attention_probs,
+)
 from meristax.core.layers._registry import make_get, make_register
 from meristax.core.layers.activation import get_act
 from meristax.core.layers.attention import Attention, AttentionBlock
@@ -136,6 +141,7 @@ class WindowedAttention(eqx.Module):
     attn_drop: eqx.nn.Dropout
     proj_drop: eqx.nn.Dropout
     pos_emb_funct: PosEmbMLPSwinv2D
+    act_quant: AttentionActQuant | None
 
     def __init__(
         self,
@@ -183,6 +189,7 @@ class WindowedAttention(eqx.Module):
 
         self.attn_drop = eqx.nn.Dropout(attn_drop)
         self.proj_drop = eqx.nn.Dropout(proj_drop)
+        self.act_quant = None
 
     def __call__(
         self,
@@ -203,6 +210,7 @@ class WindowedAttention(eqx.Module):
         q, k, v = qkv
         q = jax.vmap(jax.vmap(self.q_norm))(q)
         k = jax.vmap(jax.vmap(self.k_norm))(k)
+        q, k, v = _quantize_attention_operands(self.act_quant, q, k, v)
 
         attn = jnp.einsum(
             "hqd,hkd->hqk", q, k, preferred_element_type=jnp.float32
@@ -214,6 +222,7 @@ class WindowedAttention(eqx.Module):
             inference=inference,
         )
         attn = jax.nn.softmax(attn, axis=-1).astype(x.dtype)
+        attn = _quantize_attention_probs(self.act_quant, attn)
         attn = self.attn_drop(attn, inference=inference, key=key1)
 
         x = jnp.einsum("hqk,hkd->hqd", attn, v)
@@ -596,6 +605,7 @@ class SHSA(eqx.Module):
     pre_norm: eqx.Module
     qkv: SingleConvBlock
     proj: eqx.Module
+    act_quant: AttentionActQuant | None
 
     def __init__(
         self,
@@ -649,6 +659,7 @@ class SHSA(eqx.Module):
                 ),
             ]
         )
+        self.act_quant = None
 
     def flatten(self, x: Float[Array, "channels height width"]):
         return rearrange(x, "c h w -> c (h w)")
@@ -665,12 +676,14 @@ class SHSA(eqx.Module):
         qkv = self.qkv(x1)
         q, k, v = jnp.split(qkv, [self.qk_dim, self.qk_dim * 2], axis=0)
         q, k, v = self.flatten(q), self.flatten(k), self.flatten(v)
+        q, k, v = _quantize_attention_operands(self.act_quant, q, k, v)
 
         attn = (
             jnp.einsum("dq,dk->qk", q, k, preferred_element_type=jnp.float32)
             * self.scale
         )
         attn = jax.nn.softmax(attn, axis=-1).astype(x.dtype)
+        attn = _quantize_attention_probs(self.act_quant, attn)
 
         x1 = jnp.einsum("qk,dk->qd", attn, v)
         x1 = rearrange(x1, "(h w) d -> d h w", h=H, w=W, d=self.pdim)
@@ -702,6 +715,7 @@ class SHMA(eqx.Module):
     kv_fused: SingleConvBlock
     proj: SingleConvBlock
     attn_drop: eqx.nn.Dropout
+    act_quant: AttentionActQuant | None
 
     def __init__(
         self,
@@ -766,6 +780,7 @@ class SHMA(eqx.Module):
         )
 
         self.attn_drop = eqx.nn.Dropout(attn_drop)
+        self.act_quant = None
 
     def _calculate_attention(
         self, x, key: PRNGKeyArray | None, inference: bool | None = None
@@ -790,6 +805,7 @@ class SHMA(eqx.Module):
         k = rearrange(k, "(h d) ht wt -> h d (ht wt)", h=self.num_heads)
         v = rearrange(v, "(h d) ht wt -> h d (ht wt)", h=self.num_heads)
         gate = rearrange(gate, "(h d) ht wt -> h d (ht wt)", h=self.num_heads)
+        q, k, v = _quantize_attention_operands(self.act_quant, q, k, v)
 
         attn = (
             jnp.einsum(
@@ -798,6 +814,7 @@ class SHMA(eqx.Module):
             * self.scale
         )
         attn = jax.nn.softmax(attn, axis=-1).astype(x.dtype)
+        attn = _quantize_attention_probs(self.act_quant, attn)
 
         attn = self.attn_drop(attn, key=key_drop, inference=inference)
 
@@ -1300,6 +1317,7 @@ class MMSA(eqx.Module):
     k_norm: eqx.Module
     attn_drop: eqx.nn.Dropout
     proj_drop: eqx.nn.Dropout
+    act_quant: AttentionActQuant | None
 
     def __init__(
         self,
@@ -1348,6 +1366,7 @@ class MMSA(eqx.Module):
 
         self.attn_drop = eqx.nn.Dropout(attn_drop)
         self.proj_drop = eqx.nn.Dropout(proj_drop)
+        self.act_quant = None
 
     def _one_sided_input_children(self) -> tuple[str, ...]:
         # `attn_proj2` reads the softmax over keys.
@@ -1372,6 +1391,7 @@ class MMSA(eqx.Module):
         q, k, v = qkv
         q = jax.vmap(jax.vmap(self.q_norm))(q)
         k = jax.vmap(jax.vmap(self.k_norm))(k)
+        q, k, v = _quantize_attention_operands(self.act_quant, q, k, v)
 
         attn = jnp.einsum(
             "hqd,hkd->hqk", q, k, preferred_element_type=jnp.float32
@@ -1388,6 +1408,9 @@ class MMSA(eqx.Module):
             _apply_linear(self.attn_proj2, attn, key=key, inference=inference, site=2),
             "q k h -> h q k",
         )
+        # The head-mixing projection follows the softmax, so the weights that
+        # multiply the values are its result.
+        attn = _quantize_attention_probs(self.act_quant, attn)
         attn = self.attn_drop(attn, inference=inference, key=key1)
 
         x = jnp.einsum("hqk,hkd->hqd", attn, v)
@@ -1426,6 +1449,7 @@ class SQA(eqx.Module):
     k_norm: eqx.Module
     attn_drop: eqx.nn.Dropout
     proj_drop: eqx.nn.Dropout
+    act_quant: AttentionActQuant | None
 
     def __init__(
         self,
@@ -1470,6 +1494,7 @@ class SQA(eqx.Module):
 
         self.attn_drop = eqx.nn.Dropout(attn_drop)
         self.proj_drop = eqx.nn.Dropout(proj_drop)
+        self.act_quant = None
 
     def _one_sided_input_children(self) -> tuple[str, ...]:
         # `proj2` reads a ReLU.
@@ -1501,11 +1526,13 @@ class SQA(eqx.Module):
         k, v = kv
         q = jax.vmap(jax.vmap(self.q_norm))(q)
         k = jax.vmap(jax.vmap(self.k_norm))(k)
+        q, k, v = _quantize_attention_operands(self.act_quant, q, k, v)
 
         attn = jnp.einsum(
             "hqd,hkd->hqk", q, k, preferred_element_type=jnp.float32
         ) / jnp.sqrt(self.head_dim)
         attn = jax.nn.softmax(attn, axis=-1).astype(x.dtype)
+        attn = _quantize_attention_probs(self.act_quant, attn)
         attn = self.attn_drop(attn, inference=inference, key=key1)
 
         x1 = jnp.einsum("hqk,hkd->hqd", attn, v)
@@ -2122,6 +2149,7 @@ class ConvAttention(eqx.Module):
     qkv: eqx.nn.Sequential
     out_proj: eqx.nn.Conv2d | eqx.nn.Identity
     upsample: eqx.nn.ConvTranspose2d
+    act_quant: AttentionActQuant | None
 
     def __init__(
         self,
@@ -2196,6 +2224,7 @@ class ConvAttention(eqx.Module):
                 groups=in_channels,
                 key=key_upsampling,
             )
+        self.act_quant = None
 
     def __call__(
         self,
@@ -2212,6 +2241,7 @@ class ConvAttention(eqx.Module):
             h=self.num_heads,
             d=self.head_dim,
         )
+        q, k, v = _quantize_attention_operands(self.act_quant, q, k, v)
 
         attn_logits = jnp.matmul(
             q, rearrange(k, "h s d -> h d s"), preferred_element_type=jnp.float32
@@ -2222,6 +2252,7 @@ class ConvAttention(eqx.Module):
             attn = jax.nn.softmax(attn_logits, axis=-1).astype(x.dtype)
         elif self.attention_type == "sigmoid":
             attn = jax.nn.sigmoid(attn_logits).astype(x.dtype)
+        attn = _quantize_attention_probs(self.act_quant, attn)
 
         v = attn @ v
 

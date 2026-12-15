@@ -199,6 +199,14 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
   `FasterNetBlock` (`pw_conv2`), `ATConv` (`kernel_gen`), `ShiftNeck` (`expand`), `ShiftFFN` (`conv2`),
   `ConvNeXtOverlapStem` (`conv2`), `ConvPatchEmbed` (`conv2`), and `SEPatchMerging` (`conv2`, `conv3`). A projection
   behind a wrapper module or inside a tuple cannot be named this way and stays two-sided.
+- `WindowedAttention`, `SHSA`, `SHMA`, `MMSA`, `SQA` and `ConvAttention` declare `act_quant: AttentionActQuant | None`
+  (`None` after construction, so float models gain no PyTree leaves) and quantize `q`, `k`, `v` immediately before the
+  query-key product and the attention weights after the softmax (`ConvAttention`: softmax or sigmoid), before dropout.
+  `SHSA` and `SHMA` operands are channels-first (`(head_dim, tokens)`, `(heads, head_dim, tokens)`), so a quantizer
+  whose scale varies along the last axis varies per token there. `MMSA`'s `probs` slot holds the head-mixed weights
+  after `attn_proj2`, which can leave `[0, 1]`. `LinearAttention`, `LinearAngularAttention` and `RFAttention` have no
+  such products and no slot. `[attention.py:WindowedAttention]`, `[attention.py:SHSA]`, `[attention.py:SHMA]`,
+  `[attention.py:MMSA]`, `[attention.py:SQA]`, `[attention.py:ConvAttention]`
 - Modules are unbatched. Token modules take `[seqlen, dim]`; convolutional modules take channel-first `[C, H, W]`; batch
   with `jax.vmap`. `[convolution.py:SingleConvBlock]`, `[attention.py:WindowedAttention]`
 - Registration lowercases names, raises `ValueError` on a duplicate name unless `force=True`, and raises `TypeError` for

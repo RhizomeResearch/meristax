@@ -200,8 +200,9 @@ for the published configuration in bfloat16 (`G = 72`, `S = 16`, `dim = 256`, ab
   `[interactive.py:MultiplexMaskDecoder]`
 - Memory attention expects the valid keys packed first: spatial keys of each frame, then object pointers, then unused
   keys. RoPE repeats per memory frame and leaves pointers unrotated. Without cuDNN, queries run in blocks of 1,024,
-  because float32 logits against every key would not fit in memory. `[tracker.py:MemoryAttention]`,
-  `[tracker.py:_memory_key_rotary]`, `[tracker.py:_chunked_attention]`
+  because float32 logits against every key would not fit in memory. The attention's `act_quant` is forwarded to
+  `chunked_attention`, and the cuDNN path raises `ValueError` while it is active. `[tracker.py:MemoryAttention]`,
+  `[tracker.py:_memory_key_rotary]`, `[tracker.py:_chunked_attention]`, `[tracker.py:_attend_packed_memory]`
 - Every endpoint that takes `key` and `inference` (`features`, `encode_image`, `detect`, `predict_interactive`,
   `propagate`, `commit`) hands them to every `CrossAttention`, core `Mlp`, memory-fuser `ConvNeXtBlock`, and linear
   called on vectors (through `_apply_linear` with distinct sites, as in `GeometryEncoder`, `DotProductScoring`,

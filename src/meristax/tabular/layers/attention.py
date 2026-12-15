@@ -7,9 +7,15 @@ import jax.random as jr
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from meristax.core.layers._apply import _apply_linear
+from meristax.core.layers._quantize import (
+    AttentionActQuant,
+    _quantize_attention_operands,
+    _quantize_attention_probs,
+)
 from meristax.core.layers._registry import ClassDecorator
 from meristax.core.layers.attention import (
     AttentionImplementation,
+    _check_cudnn_act_quant,
     _check_implementation,
     _fused_attention,
 )
@@ -98,14 +104,17 @@ def _scaled_dot_product_attention(
     scaling: eqx.Module | None = None,
     n: Array | int | None = None,
     implementation: AttentionImplementation = "xla",
+    act_quant: AttentionActQuant | None = None,
 ) -> Float[Array, "heads q_len head_dim"]:
     if scaling is not None:
         q = scaling(q, n)
     if implementation == "cudnn":
+        _check_cudnn_act_quant(act_quant)
         return _fused_attention(q, k, v)
     if k.shape[0] != q.shape[0]:
         k = jnp.repeat(k, q.shape[0] // k.shape[0], axis=0)
         v = jnp.repeat(v, q.shape[0] // v.shape[0], axis=0)
+    q, k, v = _quantize_attention_operands(act_quant, q, k, v)
     scores = jnp.einsum(
         "hqd,hkd->hqk",
         q,
@@ -113,6 +122,7 @@ def _scaled_dot_product_attention(
         preferred_element_type=jnp.promote_types(jnp.result_type(q, k), jnp.float32),
     )
     attn = jax.nn.softmax(scores / jnp.sqrt(head_dim), axis=-1).astype(v.dtype)
+    attn = _quantize_attention_probs(act_quant, attn)
     return jnp.einsum("hqk,hkd->hqd", attn, v)
 
 
@@ -189,6 +199,7 @@ class Attention(eqx.Module):
     k_proj: eqx.nn.Linear
     v_proj: eqx.nn.Linear
     proj: eqx.nn.Linear
+    act_quant: AttentionActQuant | None
 
     def __init__(
         self,
@@ -210,6 +221,7 @@ class Attention(eqx.Module):
         )
         self.num_heads = num_heads
         self.implementation = implementation
+        self.act_quant = None
 
     def cross(
         self,
@@ -251,7 +263,12 @@ class Attention(eqx.Module):
             q = _apply_rope(rope, q)
             k = _apply_rope(rope, k)
         out = _scaled_dot_product_attention(
-            q, k, v, self.head_dim, implementation=self.implementation
+            q,
+            k,
+            v,
+            self.head_dim,
+            implementation=self.implementation,
+            act_quant=self.act_quant,
         )
         out = out.transpose(1, 0, 2).reshape(q_tokens.shape[0], -1)
         return _apply_linear(self.proj, out, key=key, inference=inference, site=3)
@@ -281,6 +298,7 @@ class CrossAttention(eqx.Module):
     v_proj: eqx.nn.Linear
     proj: eqx.nn.Linear
     softmax_scaling: SoftmaxScaling | None
+    act_quant: AttentionActQuant | None
 
     def __init__(
         self,
@@ -304,6 +322,7 @@ class CrossAttention(eqx.Module):
         self.softmax_scaling = softmax_scaling
         self.num_heads = num_heads
         self.implementation = implementation
+        self.act_quant = None
 
     def __call__(
         self,
@@ -348,6 +367,7 @@ class CrossAttention(eqx.Module):
             self.softmax_scaling,
             kv_tokens.shape[0],
             self.implementation,
+            self.act_quant,
         )
         out = out.transpose(1, 0, 2).reshape(q_tokens.shape[0], -1)
         return _apply_linear(self.proj, out, key=key, inference=inference, site=3)
@@ -368,6 +388,7 @@ class InContextAttention(eqx.Module):
     v_proj: eqx.nn.Linear
     proj: eqx.nn.Linear
     softmax_scaling: SoftmaxScaling | None
+    act_quant: AttentionActQuant | None
 
     def __init__(
         self,
@@ -393,6 +414,7 @@ class InContextAttention(eqx.Module):
         self.num_heads = num_heads
         self.num_kv_heads_test = num_kv_heads_test
         self.implementation = implementation
+        self.act_quant = None
 
     def __call__(
         self,
@@ -439,6 +461,7 @@ class InContextAttention(eqx.Module):
                 self.softmax_scaling,
                 n_train,
                 self.implementation,
+                self.act_quant,
             )
         else:
             kv_heads = self.num_kv_heads_test
@@ -450,6 +473,7 @@ class InContextAttention(eqx.Module):
                 self.softmax_scaling,
                 n_train,
                 self.implementation,
+                self.act_quant,
             )
             out_test = _scaled_dot_product_attention(
                 q[:, n_train:],
@@ -459,6 +483,7 @@ class InContextAttention(eqx.Module):
                 self.softmax_scaling,
                 n_train,
                 self.implementation,
+                self.act_quant,
             )
             out = jnp.concatenate([out_train, out_test], axis=1)
 

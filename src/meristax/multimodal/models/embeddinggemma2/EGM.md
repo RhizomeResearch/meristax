@@ -58,6 +58,10 @@ with `O(M)` masked soft-token compaction and prefix-sum splicing, and a single s
   rows when `pad_right > 0`, passing concrete `n_group = (q_heads * seq_len * win_len) // raw_scale.size`, and
   preserving string-identical StableHLO when `act_quant is None`), and reject `cudnn` with active `act_quant`
   [text.py:TextAttention, text.py:\_block_local_sliding_attention, vision.py:VisionAttention].
+- `AudioAttention` declares the same `act_quant` field: `q`, `k`, `v` are quantized after blocking and context
+  extraction, `q` once for both the content and the relative-position product (the position table stays in floating
+  point), and the weights after the masked softmax with the allowed-context mask as `valid_mask`
+  [audio.py:AudioAttention].
 - Only `VisionAttention` carries an `implementation` field, so `with_attention_implementation(model, "cudnn")` switches
   the vision tower only (using `scale=1.0`, 4-byte `key_value_seq_lengths`, and per-block padded-token zeroing) while
   text and audio remain on `"xla"` [vision.py:VisionAttention].
