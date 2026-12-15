@@ -8,7 +8,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from meristax.core._prng import split_for_mode
 from meristax.core.layers._registry import make_get, make_register
-from meristax.core.layers.activation import get_act
+from meristax.core.layers.activation import get_act, is_one_sided_activation
 from meristax.core.layers.generic import Residual
 from meristax.core.layers.norm import get_norm
 from meristax.utils import make_divisible, nearest_power_of_2_divisor
@@ -416,6 +416,11 @@ class ConvNeXtOverlapStem(eqx.Module):
         )
         self.act = get_act(act_layer) if act_layer is not None else None
         self.norm = get_norm(norm_layer)(out_channels, eps=1e-6)
+
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        if self.act is not None and is_one_sided_activation(self.act):
+            return ("conv2",)
+        return ()
 
     def __call__(
         self,

@@ -185,6 +185,10 @@ class AudioSubsampleConvStem(eqx.Module):
         freq_out = ((num_mel_bins + 1) // 2 + 1) // 2
         self.input_proj = eqx.nn.Linear(freq_out * c1, dim, use_bias=False, key=kp)
 
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        # `input_proj` reads the ReLU that ends the last conv stage.
+        return ("input_proj",)
+
     def __call__(
         self,
         audio_features: Float[Array, "T F"],

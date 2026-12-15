@@ -38,6 +38,7 @@ from meristax.finetune.peft.prefix import PrefixAttention
 from meristax.multimodal.models.embeddinggemma2.audio import (
     AudioFeedForward,
     AudioLightConv1d,
+    AudioSubsampleConvStem,
     ClippableLinear,
 )
 from meristax.multimodal.models.embeddinggemma2.text import (
@@ -50,9 +51,19 @@ from meristax.multimodal.models.embeddinggemma2.vision import (
     VisionAxialRotaryEmbedding,
     VisionMLP,
 )
-from meristax.vision.layers.attention import WindowedAttention
-from meristax.vision.layers.convolution import ConvNeXtBlock
+from meristax.vision.layers.attention import MMSA, SQA, WindowedAttention
+from meristax.vision.layers.convolution import (
+    ATConv,
+    ConvNeXtBlock,
+    FasterNetBlock,
+    ShiftFFN,
+    ShiftNeck,
+)
+from meristax.vision.layers.downsample import ConvNeXtOverlapStem
+from meristax.vision.layers.patch import ConvPatchEmbed, SEPatchMerging
+from meristax.vision.layers.squeeze_excite import SEModule
 from meristax.vision.models import VisionTransformer
+from meristax.vision.models.sam3.detector import SegmentationHead
 
 
 def _dyn_q() -> lignax.DynamicQuantizer:
@@ -617,6 +628,145 @@ def test_one_sided_activation_and_children_truth_table():
     assert not hasattr(SwiGlu(16, hidden_dim=32, key=k), "_one_sided_input_children")
     assert not hasattr(TextMLP(16, 32, key=k), "_one_sided_input_children")
     assert not hasattr(VisionMLP(16, 32, key=k), "_one_sided_input_children")
+
+
+def _segmentation_head_pixels(head: SegmentationHead, low: jax.Array) -> jax.Array:
+    k_mid, k_high, k_mem, k_query, k_prompt = jr.split(jr.PRNGKey(71), 5)
+    return head(
+        (jr.normal(k_high, (16, 16, 16)), jr.normal(k_mid, (16, 8, 8)), low),
+        jr.normal(k_mem, (16, 16)),
+        jr.normal(k_query, (3, 16)),
+        jr.normal(k_prompt, (2, 16)),
+        jnp.ones(2, dtype=bool),
+    )
+
+
+# (module factory taking the activation, forward, input shape, children read after it)
+_ONE_SIDED_CHILD_CASES = {
+    "se_module": (
+        lambda act: SEModule(8, key=jr.PRNGKey(72)),
+        lambda m, x: m(x),
+        (8, 6, 6),
+        ("fc2",),
+    ),
+    "sqa": (
+        lambda act: SQA(16, 2, key=jr.PRNGKey(72)),
+        lambda m, x: m(x[1:], x[:1], inference=True),
+        (6, 16),
+        ("proj2",),
+    ),
+    "mmsa": (
+        lambda act: MMSA(16, 2, key=jr.PRNGKey(72)),
+        lambda m, x: m(x, inference=True),
+        (5, 16),
+        ("attn_proj2",),
+    ),
+    "audio_conv_stem": (
+        lambda act: AudioSubsampleConvStem(8, (4, 4), 16, key=jr.PRNGKey(72)),
+        lambda m, x: m(x, jnp.ones(x.shape[0], dtype=bool), inference=True)[0],
+        (16, 8),
+        ("input_proj",),
+    ),
+    "sam3_segmentation_head": (
+        lambda act: SegmentationHead(16, 2, key=jr.PRNGKey(72)),
+        _segmentation_head_pixels,
+        (16, 4, 4),
+        ("instance_proj",),
+    ),
+    "fasternet_block": (
+        lambda act: FasterNetBlock(8, act_layer=act, key=jr.PRNGKey(72)),
+        lambda m, x: m(x, inference=True),
+        (8, 6, 6),
+        ("pw_conv2",),
+    ),
+    "atconv": (
+        lambda act: ATConv(8, act_layer=act, key=jr.PRNGKey(72)),
+        lambda m, x: m(x, inference=True),
+        (8, 6, 6),
+        ("kernel_gen",),
+    ),
+    "shift_neck": (
+        lambda act: ShiftNeck(16, act_layer=act, key=jr.PRNGKey(72)),
+        lambda m, x: m(x, inference=True),
+        (16, 6, 6),
+        ("expand",),
+    ),
+    "shift_ffn": (
+        lambda act: ShiftFFN(8, act_layer=act, key=jr.PRNGKey(72)),
+        lambda m, x: m(x, inference=True),
+        (8, 6, 6),
+        ("conv2",),
+    ),
+    "convnext_overlap_stem": (
+        lambda act: ConvNeXtOverlapStem(
+            3, out_channels=8, act_layer=act, key=jr.PRNGKey(72)
+        ),
+        lambda m, x: m(x),
+        (3, 16, 16),
+        ("conv2",),
+    ),
+    "conv_patch_embed": (
+        lambda act: ConvPatchEmbed(3, 8, 16, act_layer=act, key=jr.PRNGKey(72)),
+        lambda m, x: m(x),
+        (3, 16, 16),
+        ("conv2",),
+    ),
+    "se_patch_merging": (
+        lambda act: SEPatchMerging(8, 16, act_layer=act, key=jr.PRNGKey(72)),
+        lambda m, x: m(x),
+        (8, 8, 8),
+        ("conv2", "conv3"),
+    ),
+}
+# These read a fixed ReLU or softmax; the others follow their configured activation.
+_FIXED_ONE_SIDED = {
+    "se_module",
+    "sqa",
+    "mmsa",
+    "audio_conv_stem",
+    "sam3_segmentation_head",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_ONE_SIDED_CHILD_CASES))
+def test_declared_one_sided_children_read_non_negative_inputs(case: str):
+    factory, forward, shape, children = _ONE_SIDED_CHILD_CASES[case]
+    everywhere = {"include_head": True, "include_embeddings": True}
+    spec = lignax.presets.a8_static_per_tensor
+
+    module = factory(jax.nn.relu)
+    assert module._one_sided_input_children() == children
+    plan = mxq.activation_plan(module, spec, **everywhere)
+    _, report = mxq.calibrate_activations(
+        module, plan, forward, [jr.normal(jr.PRNGKey(73), shape)], mode="static"
+    )
+    sites = {site.path: site for site in plan.sites}
+    stats = {site.path: site for site in report.sites}
+    declared = {f"{child}.quantizer" for child in children}
+    for path in declared:
+        assert sites[path].asymmetry_reason == "one_sided_activation"
+        assert not sites[path].spec.encoding.format.signed
+        # After a ReLU or a softmax nothing is negative, on noise that is.
+        assert stats[path].observed and stats[path].min_val >= 0.0
+        assert stats[path].max_val > 0.0
+    if case == "mmsa":
+        assert stats["attn_proj2.quantizer"].max_val <= 1.0
+    # The module's own first projection reads the signed noise and stays two-sided.
+    signed = [
+        path
+        for path, site in sites.items()
+        if site.kind == "input" and stats[path].min_val < 0.0
+    ]
+    assert signed and declared.isdisjoint(signed)
+    assert all(sites[path].asymmetry_reason == "two_sided" for path in signed)
+
+    if case not in _FIXED_ONE_SIDED:
+        two_sided = factory(jnp.tanh)
+        assert two_sided._one_sided_input_children() == ()
+        tanh_plan = mxq.activation_plan(two_sided, spec, **everywhere)
+        assert {
+            site.asymmetry_reason for site in tanh_plan.sites if site.path in declared
+        } == {"two_sided"}
 
 
 def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():

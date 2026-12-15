@@ -36,8 +36,8 @@ with `O(M)` masked soft-token compaction and prefix-sum splicing, and a single s
   `FeatureSpec("__call__", "BTC", "all", None)`, weight-free `soft_token_mask`, `ClippableLinear` (`buffer()` bounds,
   `_act_quant_target_attr = "linear"`, `_call_batched`, `_call_vector_module`, and `_needs_key`), `AudioFeedForward` /
   `AudioLightConv1d` (implementing `_one_sided_input_children()` returning `("fc2",)` and `("linear_end",)`),
-  `AudioSubsampleConvStem` (`tagged("embedding", "embedding.stem")`), and `AudioRelPositionalEncoding`
-  (`_has_computed_tables = True`, `@static_table`).
+  `AudioSubsampleConvStem` (`tagged("embedding", "embedding.stem")`, `_one_sided_input_children()` returning
+  `("input_proj",)`), and `AudioRelPositionalEncoding` (`_has_computed_tables = True`, `@static_table`).
 - `EmbeddingGemma2TextModel(...)` and `truncate_embeddings(embeddings, dim, *, allowed_dims=(128, 256, 512, 768))`
   [text.py:EmbeddingGemma2TextModel, text.py:truncate_embeddings].
 

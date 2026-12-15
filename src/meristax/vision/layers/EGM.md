@@ -193,6 +193,12 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
 
 ## Invariants
 
+- One-sided input declarations for `meristax.quantize.activation_plan(asymmetry="auto")` (`_one_sided_input_children()`,
+  naming direct children that read a ReLU, a softmax, or the configured activation when `is_one_sided_activation`
+  accepts it): `SEModule` (`fc2`), `SQA` (`proj2`), `MMSA` (`attn_proj2`), and, following their activation,
+  `FasterNetBlock` (`pw_conv2`), `ATConv` (`kernel_gen`), `ShiftNeck` (`expand`), `ShiftFFN` (`conv2`),
+  `ConvNeXtOverlapStem` (`conv2`), `ConvPatchEmbed` (`conv2`), and `SEPatchMerging` (`conv2`, `conv3`). A projection
+  behind a wrapper module or inside a tuple cannot be named this way and stays two-sided.
 - Modules are unbatched. Token modules take `[seqlen, dim]`; convolutional modules take channel-first `[C, H, W]`; batch
   with `jax.vmap`. `[convolution.py:SingleConvBlock]`, `[attention.py:WindowedAttention]`
 - Registration lowercases names, raises `ValueError` on a duplicate name unless `force=True`, and raises `TypeError` for

@@ -107,6 +107,10 @@ class SEModule(eqx.Module):
         )
         self.act = act_layer
 
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        # `fc2` reads the ReLU of the reduced features.
+        return ("fc2",)
+
     def __call__(
         self,
         x: Float[Array, "channels height width"],

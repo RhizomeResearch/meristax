@@ -101,6 +101,9 @@ Meristax's license.
   `FusionEncoder`, `BoxRelativeBias`, `ConceptDecoder`, `DotProductScoring`, `PixelStage`, `SegmentationHead`
   (`detector.py`); `PyramidLevel`, `FeaturePyramid`, `TriNeck` (`encoder.py`); `TwoWayBlock`, `MaskUpsampler`,
   `MaskDecoder`, `InteractiveHead` (`interactive.py`).
+- `SegmentationHead._one_sided_input_children()` returns `("instance_proj",)`: that projection reads the ReLU ending the
+  last `PixelStage`, so `meristax.quantize.activation_plan(asymmetry="auto")` gives it an unsigned quantizer.
+  `[detector.py:SegmentationHead]`
 - `FrameObservation`, the NumPy input of `plan`: `frame_index`, `detection_probabilities` and every `Association` field
   except `iom`. `from_device(frame_index, association, detection_probabilities)` copies them to the host.
   `[video.py:FrameObservation]`

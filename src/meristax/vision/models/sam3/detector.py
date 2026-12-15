@@ -966,6 +966,10 @@ class SegmentationHead(eqx.Module):
         x = self.stages[0](_upsample_nearest(x) + middle)
         return self.stages[1](_upsample_nearest(x) + high)
 
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        # `instance_proj` reads the ReLU that ends the last pixel stage.
+        return ("instance_proj",)
+
     def __call__(
         self,
         pyramid: tuple[jax.Array, jax.Array, jax.Array],

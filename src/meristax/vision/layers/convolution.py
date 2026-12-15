@@ -2479,6 +2479,11 @@ class FasterNetBlock(eqx.Module):
         act_layer = get_act(act_layer) if act_layer is not None else None
         self.act = eqx.nn.Lambda(act_layer) if act_layer else eqx.nn.Identity()
 
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        if is_one_sided_activation(self.act):
+            return ("pw_conv2",)
+        return ()
+
     def __call__(
         self,
         x: Float[Array, "channels height width"],
@@ -2706,6 +2711,11 @@ class ATConv(eqx.Module):
         factor = jax.nn.sigmoid(self.difference_control)
 
         return kernels - factor * mean_kernels
+
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        if is_one_sided_activation(self.kernel_act):
+            return ("kernel_gen",)
+        return ()
 
     def __call__(
         self,
@@ -2966,6 +2976,11 @@ class ShiftNeck(eqx.Module):
             key=key_e,
         )
 
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        if is_one_sided_activation(self.act):
+            return ("expand",)
+        return ()
+
     def __call__(
         self,
         x: Float[Array, "c h w"],
@@ -3039,6 +3054,11 @@ class ShiftFFN(eqx.Module):
             use_bias=True,
             key=key_c2,
         )
+
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        if is_one_sided_activation(self.act):
+            return ("conv2",)
+        return ()
 
     def __call__(
         self,

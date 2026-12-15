@@ -142,11 +142,12 @@ embeddings, norms, biases, and PEFT internals.
   Runtime's `QLinearConv` does (see [ONNX export](export.md)).
 
 - **`asymmetry="auto"` (default):** switches post-Softmax attention `probs` and one-sided post-activation projections
-  (declared via `_one_sided_input_children()` on `Mlp`, ConvNeXt V1 `ConvNeXtBlock`, and `EmbeddingGemma2` audio
-  `AudioFeedForward` / `AudioLightConv1d`) to unsigned asymmetric `uint8` (`MinMax` / `Learned(init="minmax")`),
-  reclaiming the ~50% unused negative integer range while leaving gated (`SwiGlu`, `TextMLP`, `VisionMLP`) and
-  post-norm/GRN (`NormFormer`, ConvNeXt V2) two-sided inputs symmetric `int8`. Pass `asymmetry="from_spec"` or
-  `"symmetric_only"` to override.
+  (declared via `_one_sided_input_children()` on `Mlp`, ConvNeXt V1 `ConvNeXtBlock`, `SEModule`, `SQA`, `MMSA`,
+  `FasterNetBlock`, `ATConv`, `ShiftNeck`, `ShiftFFN`, `ConvNeXtOverlapStem`, `ConvPatchEmbed`, `SEPatchMerging`, SAM 3
+  `SegmentationHead`, and `EmbeddingGemma2` audio `AudioFeedForward` / `AudioLightConv1d` / `AudioSubsampleConvStem`) to
+  unsigned asymmetric `uint8` (`MinMax` / `Learned(init="minmax")`), reclaiming the ~50% unused negative integer range
+  while leaving gated (`SwiGlu`, `TextMLP`, `VisionMLP`) and post-norm/GRN (`NormFormer`, ConvNeXt V2) two-sided inputs
+  symmetric `int8`. Pass `asymmetry="from_spec"` or `"symmetric_only"` to override.
 
 - **Bidirectional order-invariance:** `activation_plan` and `prepare_activations` / `calibrate_activations` compose in
   either order with `weight_plan` (`W <-> A`) and PEFT wrappers (`PEFT <-> A`); `mxq.strip_activations(model)` removes

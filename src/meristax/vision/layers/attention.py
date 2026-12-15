@@ -1349,6 +1349,10 @@ class MMSA(eqx.Module):
         self.attn_drop = eqx.nn.Dropout(attn_drop)
         self.proj_drop = eqx.nn.Dropout(proj_drop)
 
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        # `attn_proj2` reads the softmax over keys.
+        return ("attn_proj2",)
+
     def __call__(
         self,
         x: Float[Array, "seqlen dim"],
@@ -1466,6 +1470,10 @@ class SQA(eqx.Module):
 
         self.attn_drop = eqx.nn.Dropout(attn_drop)
         self.proj_drop = eqx.nn.Dropout(proj_drop)
+
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        # `proj2` reads a ReLU.
+        return ("proj2",)
 
     def __call__(
         self,

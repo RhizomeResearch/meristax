@@ -11,7 +11,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 from meristax.core._quantize import logical_weight_dtype
 from meristax.core.layers._apply import _unwrap_layer
 from meristax.core.layers._registry import make_get, make_register
-from meristax.core.layers.activation import get_act
+from meristax.core.layers.activation import get_act, is_one_sided_activation
 from meristax.core.layers.norm import get_norm
 from meristax.core.layers.weight_init import WeightInit, init_conv
 from meristax.utils import make_2tuple, nearest_power_of_2_divisor
@@ -322,6 +322,11 @@ class ConvPatchEmbed(eqx.Module):
     ) -> Float[Array, "channels height width"]:
         return rearrange(x, "(h w) c -> c h w", h=h, w=w)
 
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        if is_one_sided_activation(self.act):
+            return ("conv2",)
+        return ()
+
     def __call__(
         self, x: Float[Array, "channels height width"]
     ) -> Float[Array, "embed_dim new_height new_width"]:
@@ -555,6 +560,13 @@ class SEPatchMerging(eqx.Module):
             nearest_power_of_2_divisor(out_channels, norm_max_group),
             out_channels,
         )
+
+    def _one_sided_input_children(self) -> tuple[str, ...]:
+        # `conv3` reads the squeeze-excite product of the activation output with a
+        # gate in (0, 1), which keeps its lower bound.
+        if is_one_sided_activation(self.act):
+            return ("conv2", "conv3")
+        return ()
 
     def __call__(
         self, x: Float[Array, "channels height width"]
