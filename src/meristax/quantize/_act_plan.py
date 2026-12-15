@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -29,7 +30,12 @@ from meristax.core.layers._apply import _unwrap_layer
 from meristax.core.layers._quantize import ActQuantized, AttentionActQuant
 from meristax.core.layers.ffn import WeightNormLinear
 from meristax.core.parameters import _module_tags
-from meristax.core.paths import is_path_prefix, path_to_str, str_to_path
+from meristax.core.paths import (
+    get_at_path,
+    is_path_prefix,
+    path_to_str,
+    str_to_path,
+)
 from meristax.core.tags import (
     Path,
     Tagger,
@@ -38,7 +44,14 @@ from meristax.core.tags import (
     resolve_tagger,
 )
 
-from ._plan import _is_excluded_by_tags, _resolve_target_owners
+from ._paths import is_inside, relative_path
+from ._plan import (
+    CONV_TYPES,
+    PROJECTION_TYPES,
+    count_reasons,
+    is_excluded_by_tags,
+    resolve_target_owners,
+)
 
 if TYPE_CHECKING:
     from meristax.finetune.config import TargetSpec
@@ -48,13 +61,11 @@ type AsymmetryPolicy = Literal["auto", "from_spec", "symmetric_only"]
 
 _ATTENTION_SITES: tuple[ActivationSiteKind, ...] = ("q", "k", "v", "probs")
 # Site kind -> ``ActQuantized`` field holding its quantizer.
-_PROJECTION_SLOTS: dict[ActivationSiteKind, str] = {
+PROJECTION_SLOTS: dict[ActivationSiteKind, str] = {
     "input": "quantizer",
     "output": "output_quantizer",
 }
 _LEAF_TREEDEF = jtu.tree_structure(0)
-# Both store their kernel as ``(out, in / groups, *spatial)`` and read channels-first inputs.
-_CONV_TYPES = (eqx.nn.Conv, eqx.nn.ConvTranspose)
 
 
 @dataclass(frozen=True)
@@ -65,6 +76,17 @@ class ActivationSite:
     kind: ActivationSiteKind
     spec: lignax.QSpec
     asymmetry_reason: str
+
+
+def sites_in_block(
+    sites: Iterable[ActivationSite], block_path: str
+) -> dict[ActivationSite, ActivationSite]:
+    """Map each of *sites* inside of a block to the same site as named in the block alone."""
+    return {
+        site: dataclasses.replace(site, path=relative_path(site.path, block_path))
+        for site in sites
+        if is_inside(site.path, (block_path,))
+    }
 
 
 @dataclass(frozen=True)
@@ -132,19 +154,9 @@ def _is_non_consolidated_attention(node: Any) -> bool:
 
 
 def _site_path_for(module_path: Path, kind: ActivationSiteKind) -> str:
-    if kind in _PROJECTION_SLOTS:
-        return path_to_str((*module_path, _PROJECTION_SLOTS[kind]))
+    if kind in PROJECTION_SLOTS:
+        return path_to_str((*module_path, PROJECTION_SLOTS[kind]))
     return path_to_str((*module_path, "act_quant", kind))
-
-
-def _get_at_path(tree: Any, path: Path) -> Any:
-    current = tree
-    for part in path:
-        if isinstance(part, int) or (isinstance(current, dict) and part in current):
-            current = current[part]
-        else:
-            current = getattr(current, part)
-    return current
 
 
 def _projection_candidates(
@@ -162,7 +174,7 @@ def _projection_candidates(
     an operand of a product in its parent.
     """
     module_path = key_path_to_path(key_path)
-    is_conv = isinstance(inner, _CONV_TYPES)
+    is_conv = isinstance(inner, CONV_TYPES)
     input_site = _Candidate(
         key_path=key_path,
         module_path=module_path,
@@ -214,7 +226,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
         if is_act_quant_wrapper(node):
             module_path = key_path_to_path(key_path)
             inner = _unwrap_layer(node)
-            is_conv = isinstance(inner, _CONV_TYPES)
+            is_conv = isinstance(inner, CONV_TYPES)
             has_output_site = is_conv or product_operand
             for kind in ("input", "output") if has_output_site else ("input",):
                 candidates.append(
@@ -232,7 +244,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
                         product_operand=product_operand and kind == "output",
                         pre_skip_reason=(
                             "already_wrapped"
-                            if getattr(node, _PROJECTION_SLOTS[kind]) is not None
+                            if getattr(node, PROJECTION_SLOTS[kind]) is not None
                             else None
                         ),
                     )
@@ -252,7 +264,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
 
         if is_peft_wrapper(node):
             inner = _unwrap_layer(node)
-            if isinstance(inner, (eqx.nn.Linear, *_CONV_TYPES)):
+            if isinstance(inner, PROJECTION_TYPES):
                 candidates.extend(
                     _projection_candidates(
                         key_path,
@@ -306,7 +318,7 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
             )
             return
 
-        if isinstance(node, (eqx.nn.Linear, *_CONV_TYPES)):
+        if isinstance(node, PROJECTION_TYPES):
             candidates.extend(
                 _projection_candidates(
                     key_path,
@@ -514,7 +526,7 @@ def _candidate_tags(
     effective_tagger: Tagger,
 ) -> frozenset[str]:
     tags = _module_tags(model, cand.key_path)
-    if cand.kind in _PROJECTION_SLOTS:
+    if cand.kind in PROJECTION_SLOTS:
         weight = getattr(cand.inner, "weight", None)
         weight_proxy: Any = None
         if weight is not None:
@@ -553,7 +565,7 @@ def _matches_target(
     cand: _Candidate,
     target_owners: frozenset[Path],
 ) -> bool:
-    if cand.kind in _PROJECTION_SLOTS:
+    if cand.kind in PROJECTION_SLOTS:
         return (
             cand.module_path in target_owners or _inner_peft_path(cand) in target_owners
         )
@@ -608,7 +620,7 @@ def activation_plan(
     resolved_tagger = resolve_tagger(model, tagger)
     effective_tagger = resolved_tagger or canonical_tags_for_path
     target_owners: frozenset[Path] | None = (
-        _resolve_target_owners(model, target, resolved_tagger)
+        resolve_target_owners(model, target, resolved_tagger)
         if target is not None
         else None
     )
@@ -635,13 +647,13 @@ def activation_plan(
             reasons["conv_outputs_disabled"] += 1
             continue
 
-        is_projection = cand.kind in _PROJECTION_SLOTS
+        is_projection = cand.kind in PROJECTION_SLOTS
         if is_projection and cand.is_conv and not allow_conv:
             reasons["conv_disabled"] += 1
             continue
 
         tags = _candidate_tags(model, cand, effective_tagger)
-        excluded_reason = _is_excluded_by_tags(
+        excluded_reason = is_excluded_by_tags(
             tags,
             include_head=include_head,
             include_embeddings=include_embeddings,
@@ -685,10 +697,7 @@ def activation_plan(
         )
 
     if not sites:
-        summary = (
-            ", ".join(f"{name}={count}" for name, count in sorted(reasons.items()))
-            or "no activation sites found"
-        )
+        summary = count_reasons(reasons) or "no activation sites found"
         raise ValueError(f"activation_plan matched 0 sites ({summary}).")
 
     return ActivationPlan(sites=tuple(sites), asymmetry=asymmetry)
@@ -726,7 +735,7 @@ def explain_activations(
             reason = "conv_outputs_excluded"
         else:
             tags = _candidate_tags(model, cand, effective_tagger)
-            excluded = _is_excluded_by_tags(
+            excluded = is_excluded_by_tags(
                 tags, include_head=False, include_embeddings=False
             )
             if excluded is not None:
@@ -747,25 +756,40 @@ def explain_activations(
     return ActivationPlanReport(matched=tuple(matched), skipped=tuple(skipped))
 
 
-def _parse_site_target(site: ActivationSite) -> tuple[Path, ActivationSiteKind]:
+def _module_path(site: ActivationSite) -> Path:
     parts = str_to_path(site.path)
-    if site.kind in _PROJECTION_SLOTS:
-        slot = _PROJECTION_SLOTS[site.kind]
+    if site.kind in PROJECTION_SLOTS:
+        slot = PROJECTION_SLOTS[site.kind]
         if not parts or parts[-1] != slot:
             raise ValueError(
                 f"Invalid {site.kind} ActivationSite path {site.path!r}; "
                 f"expected trailing '.{slot}'."
             )
-        return parts[:-1], site.kind
+        return parts[:-1]
     if len(parts) < 2 or parts[-2] != "act_quant" or parts[-1] != site.kind:
         raise ValueError(
             f"Invalid attention ActivationSite path {site.path!r}; "
             f"expected trailing '.act_quant.{site.kind}'."
         )
-    return parts[:-2], site.kind
+    return parts[:-2]
 
 
-def _install_activation_quantizers[M: eqx.Module](
+def locate_site(model: Any, site: ActivationSite) -> tuple[Path, Any]:
+    """Return the projection or attention module that *site* is part of, after its path.
+
+    Raises:
+        ValueError: If *model* has no such module, or the path does not suit the kind.
+    """
+    path = _module_path(site)
+    try:
+        return path, get_at_path(model, path)
+    except (AttributeError, IndexError, KeyError, TypeError) as exc:
+        raise ValueError(
+            f"Activation site path {site.path!r} does not exist in model."
+        ) from exc
+
+
+def install_activation_quantizers[M: eqx.Module](
     model: M,
     site_quantizers: tuple[tuple[ActivationSite, Any], ...],
 ) -> M:
@@ -775,23 +799,22 @@ def _install_activation_quantizers[M: eqx.Module](
     attention_groups: dict[Path, dict[str, Any]] = {}
 
     for site, quantizer in site_quantizers:
-        target_path, kind = _parse_site_target(site)
-        if kind in _PROJECTION_SLOTS:
-            try:
-                _get_at_path(model, target_path)
-            except (AttributeError, IndexError, KeyError, TypeError) as exc:
-                raise ValueError(
-                    f"Activation site path {site.path!r} does not exist in model."
-                ) from exc
-            slots = projection_groups.setdefault(target_path, {})
-            slots[_PROJECTION_SLOTS[kind]] = quantizer
+        path, module = locate_site(model, site)
+        if site.kind in PROJECTION_SLOTS:
+            slots = projection_groups.setdefault(path, {})
+            slots[PROJECTION_SLOTS[site.kind]] = quantizer
+        elif _has_act_quant_field(module):
+            attention_groups.setdefault(path, {})[site.kind] = quantizer
         else:
-            attention_groups.setdefault(target_path, {})[kind] = quantizer
+            raise ValueError(
+                f"Module at {path_to_str(path)!r} ({type(module).__name__}) does not "
+                "declare an act_quant slot."
+            )
 
     def _wrap(path: Path) -> ActQuantized:
         slots = projection_groups[path]
         return ActQuantized(
-            _get_at_path(model, path),
+            get_at_path(model, path),
             slots.get("quantizer"),
             slots.get("output_quantizer"),
         )
@@ -801,39 +824,24 @@ def _install_activation_quantizers[M: eqx.Module](
     elif projection_groups:
         wrapped_paths = list(projection_groups)
         updated = eqx.tree_at(
-            lambda tree: [_get_at_path(tree, p) for p in wrapped_paths],
+            lambda tree: [get_at_path(tree, p) for p in wrapped_paths],
             updated,
             [_wrap(path) for path in wrapped_paths],
         )
 
     if attention_groups:
-        attn_paths: list[Path] = []
-        attn_quants: list[AttentionActQuant] = []
-        for attn_path, slot_map in attention_groups.items():
-            try:
-                attn_mod = _get_at_path(updated, attn_path)
-            except (AttributeError, IndexError, KeyError, TypeError) as exc:
-                raise ValueError(
-                    f"Attention activation site path {path_to_str(attn_path)!r} does not exist in model."
-                ) from exc
-            if not _has_act_quant_field(attn_mod):
-                raise ValueError(
-                    f"Module at {path_to_str(attn_path)!r} ({type(attn_mod).__name__}) "
-                    "does not declare an act_quant slot."
-                )
-            attn_paths.append(attn_path)
-            attn_quants.append(
-                AttentionActQuant(
-                    q=slot_map.get("q"),
-                    k=slot_map.get("k"),
-                    v=slot_map.get("v"),
-                    probs=slot_map.get("probs"),
-                )
-            )
         updated = eqx.tree_at(
-            lambda tree: [_get_at_path(tree, p).act_quant for p in attn_paths],
+            lambda tree: [get_at_path(tree, p).act_quant for p in attention_groups],
             updated,
-            attn_quants,
+            [
+                AttentionActQuant(
+                    q=slots.get("q"),
+                    k=slots.get("k"),
+                    v=slots.get("v"),
+                    probs=slots.get("probs"),
+                )
+                for slots in attention_groups.values()
+            ],
             is_leaf=lambda x: x is None,
         )
 
@@ -871,7 +879,7 @@ def prepare_activations[M: eqx.Module](model: M, plan: ActivationPlan) -> M:
             )
         site_quantizers.append((site, lignax.DynamicQuantizer(spec=site.spec)))
 
-    return _install_activation_quantizers(model, tuple(site_quantizers))
+    return install_activation_quantizers(model, tuple(site_quantizers))
 
 
 def strip_activations[M: eqx.Module](model: M) -> M:
@@ -908,11 +916,16 @@ def strip_activations[M: eqx.Module](model: M) -> M:
 
 
 __all__ = [
+    "PROJECTION_SLOTS",
     "ActivationPlan",
     "ActivationPlanReport",
     "ActivationSite",
+    "AsymmetryPolicy",
     "activation_plan",
     "explain_activations",
+    "install_activation_quantizers",
+    "locate_site",
     "prepare_activations",
+    "sites_in_block",
     "strip_activations",
 ]

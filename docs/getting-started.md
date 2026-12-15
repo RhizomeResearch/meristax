@@ -35,22 +35,22 @@ To work on Meristax itself, clone the [repository](https://github.com/RhizomeRes
 Meristax is organized by modality. Each modality has a `models` package for full architectures and a `layers` package
 for its building blocks; shared layers live in `meristax.core`.
 
-| Namespace                | Contents                                                                                              |
-| ------------------------ | ----------------------------------------------------------------------------------------------------- |
-| `meristax.core`          | Shared layers and registries, float32-safe ops, Deep Equilibrium layers, EMA, parameter masks         |
-| `meristax.vision`        | Vision models (`meristax.vision.models`), vision layers, image loading, segmentation utilities        |
-| `meristax.language`      | Text encoders, the causal text transformer, and tokenizers                                            |
-| `meristax.audio`         | Audio Spectrogram Transformer, audio layers, and pure-NumPy waveform preprocessing                    |
-| `meristax.multimodal`    | Fused multimodal architectures (`EmbeddingGemma2`) and JAX-free host preprocessing                    |
-| `meristax.tabular`       | TabPFN-3 models and tabular layers                                                                    |
-| `meristax.timeseries`    | The T0 forecaster and its layers (experimental)                                                       |
-| `meristax.finetune`      | Trainability plans, heads, PEFT methods, model merging, and fine-tuning recipes                       |
-| `meristax.quantize`      | Weight and activation quantization plans, streaming calibration, rematerialized resolution, and LoftQ |
-| `meristax.onnx`          | Lazy ONNX profile validation, float and quantized (>2 GiB) export, and dual-pass ORT verification     |
-| `meristax.serialization` | Checkpoint saving, inspection, download, and loading                                                  |
-| `meristax.registry`      | The modality-aware model-class registry                                                               |
-| `meristax.catalog`       | Experimental model-variant discovery                                                                  |
-| `meristax.utils`         | Parameter counting, cost analysis, feature visualization helpers                                      |
+| Namespace                | Contents                                                                                          |
+| ------------------------ | ------------------------------------------------------------------------------------------------- |
+| `meristax.core`          | Shared layers and registries, float32-safe ops, Deep Equilibrium layers, EMA, parameter masks     |
+| `meristax.vision`        | Vision models (`meristax.vision.models`), vision layers, image loading, segmentation utilities    |
+| `meristax.language`      | Text encoders, the causal text transformer, and tokenizers                                        |
+| `meristax.audio`         | Audio Spectrogram Transformer, audio layers, and pure-NumPy waveform preprocessing                |
+| `meristax.multimodal`    | Fused multimodal architectures (`EmbeddingGemma2`) and JAX-free host preprocessing                |
+| `meristax.tabular`       | TabPFN-3 models and tabular layers                                                                |
+| `meristax.timeseries`    | The T0 forecaster and its layers (experimental)                                                   |
+| `meristax.finetune`      | Trainability plans, heads, PEFT methods, model merging, and fine-tuning recipes                   |
+| `meristax.quantize`      | Post-training quantization, weight and activation plans, calibration, QAT, LoftQ and CLoQ         |
+| `meristax.onnx`          | Lazy ONNX profile validation, float and quantized (>2 GiB) export, and dual-pass ORT verification |
+| `meristax.serialization` | Checkpoint saving, inspection, download, and loading                                              |
+| `meristax.registry`      | The modality-aware model-class registry                                                           |
+| `meristax.catalog`       | Experimental model-variant discovery                                                              |
+| `meristax.utils`         | Parameter counting, cost analysis, feature visualization helpers                                  |
 
 The package root defines only `meristax.__version__`; import from the submodules. The examples in these guides use these
 aliases:

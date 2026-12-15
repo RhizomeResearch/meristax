@@ -204,8 +204,10 @@ held-out data.
 
 One systematic difference has a fix: `QLinearConv` and `QGemm` round the bias to a multiple of
 `input scale * weight scale`, while float kernels add it as it is. `mxq.calibrate_activations(mode="static")` rounds the
-biases to that grid (see [Quantization](quantization.md)); after QAT, or when the weights are converted after the
-activations are calibrated, call `mxq.align_biases(model)` on the converted model before exporting it.
+biases to that grid, and so does `mxq.quantize_ptq` with static ranges (see
+[Static and learned calibration](quantization.md#static-and-learned-calibration)); after QAT, or when the weights are
+converted after the activations are calibrated, call `mxq.align_biases(model)` on the converted model before exporting
+it.
 
 ### Run on ONNX Runtime integer kernels
 

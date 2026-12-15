@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import subprocess
@@ -534,6 +535,51 @@ def test_quantized_checkpoint_resized_head_with_custom_and_shape_taggers(
         np.asarray(loaded_shape_m4.cls_proj.weight),
         np.asarray(shape_m4.cls_proj.weight),
     )
+
+
+def test_quantized_checkpoint_written_by_lignax_0_1_stays_byte_compatible(
+    tmp_path: Path,
+) -> None:
+    fixture_path = (
+        Path(__file__).parents[1] / "data" / "quantized_checkpoint_v0_1_reference.json"
+    )
+    reference = json.loads(fixture_path.read_text())
+    frozen = tmp_path / "frozen"
+    frozen.mkdir()
+    (frozen / "config.json").write_text(reference["config_json"])
+    (frozen / "model.safetensors").write_bytes(
+        base64.b64decode(reference["model_safetensors_base64"])
+    )
+
+    loaded = load_weights(_TinyMLP(key=jr.key(7)), path=frozen)
+    outputs = mxq.call_resolved(
+        loaded, lambda m: jax.vmap(m)(jnp.asarray(reference["inputs"], jnp.float32))
+    )
+    np.testing.assert_allclose(outputs, reference["outputs"], rtol=0, atol=1e-5)
+
+    resaved = save_model(tmp_path / "resaved", loaded, {})
+
+    def _manifest(config_json: str) -> dict[str, Any]:
+        quantization = json.loads(config_json)["quantization"]
+        for section in ("weights", "activations"):
+            del quantization[section]["lignax_version"]
+        return quantization
+
+    assert _manifest((resaved / "config.json").read_text()) == _manifest(
+        reference["config_json"]
+    )
+
+    def _tensor_bytes(checkpoint: Path) -> dict[str, tuple[str, bytes]]:
+        weights = checkpoint / "model.safetensors"
+        header = read_safetensors_header(weights, CheckpointLimits(), label="test")
+        return read_tensors(
+            weights,
+            header,
+            lambda _name, array: (str(array.dtype), array.tobytes()),
+            label="test",
+        )
+
+    assert _tensor_bytes(resaved) == _tensor_bytes(frozen)
 
 
 def test_quantized_checkpoint_strict_false_and_dtype_override(tmp_path: Path) -> None:

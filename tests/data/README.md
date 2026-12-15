@@ -183,3 +183,57 @@ out = {
 open("/tmp/loftq_peft_reference.json", "w").write(json.dumps(out, sort_keys=True, separators=(",", ":")) + "\n")
 '
 ```
+
+## Quantized checkpoint wire format (`quantized_checkpoint_v0_1_reference.json`)
+
+`quantized_checkpoint_v0_1_reference.json` is a frozen packed `W4A8` checkpoint of the `_TinyMLP` model in
+`tests/quantize/test_quantized_checkpoints.py`, written with `lignax==0.1.2` by the last Meristax revision that depended
+on it. It pins the wire format: later releases must load it, reproduce its outputs, and save it back to the same tensors
+and fingerprint. Replace it only for a deliberate, versioned format change.
+
+Schema:
+
+- `metadata`: `lignax_version` of the writer.
+- `config_json`: exact `config.json` text, with the `quantization` manifest (`schema_version` 1) and its `fingerprint`.
+- `model_safetensors_base64`: exact `model.safetensors` bytes.
+- `inputs`, `outputs`: one float32 `[4, 32]` batch and the `[4, 10]` outputs of the quantized model.
+
+`lignax` 0.1.2 is not on PyPI, so regenerate from its source revision `aab5c04` and from the Meristax sources that
+precede the `lignax>=0.2.0` requirement. Run from the Meristax Git repository with the `lignax` repository beside it:
+
+```bash
+stage="$(mktemp -d)"
+mkdir "$stage/lignax" "$stage/meristax"
+upgrade="$(git log --format=%H -S'lignax>=0.2.0' -- pyproject.toml | tail -n 1)"
+git -C ../lignax archive aab5c04 | tar -x -C "$stage/lignax"
+git archive "$upgrade^" src tests | tar -x -C "$stage/meristax"
+uv pip install --no-deps --target "$stage/site" "$stage/lignax"
+PYTHONPATH="$stage/site:$stage/meristax/src:$stage/meristax" uv run --no-sync python -P - "$stage" <<'PYTHON'
+import base64, json, sys
+from pathlib import Path
+import jax, jax.random as jr, lignax, numpy as np
+import meristax.quantize as mxq
+from meristax.serialization import save_model
+from tests.quantize.test_quantized_checkpoints import _TinyMLP
+
+stage = Path(sys.argv[1])
+model = _TinyMLP(in_dim=32, hidden_dim=32, out_dim=10, key=jr.key(0))
+weights = mxq.weight_plan(model, lignax.presets.w4_per_channel, min_in_features=32)
+model = lignax.convert(lignax.prepare(model, weights))
+activations = mxq.activation_plan(model, lignax.presets.a8_static_per_tensor)
+batches = jr.normal(jr.key(1), (2, 4, 32))
+model, _ = mxq.calibrate_activations(model, activations, lambda m, x: jax.vmap(m)(x), list(batches))
+outputs = mxq.call_resolved(model, lambda m: jax.vmap(m)(batches[0]))
+checkpoint = save_model(stage / "checkpoint", model, {})
+out = {
+    "metadata": {"lignax_version": lignax.__version__},
+    "config_json": (checkpoint / "config.json").read_text(),
+    "model_safetensors_base64": base64.b64encode((checkpoint / "model.safetensors").read_bytes()).decode(),
+    "inputs": np.asarray(batches[0]).tolist(),
+    "outputs": np.asarray(outputs).tolist(),
+}
+path = stage / "quantized_checkpoint_v0_1_reference.json"
+path.write_text(json.dumps(out, sort_keys=True, separators=(",", ":")) + "\n")
+print(path)
+PYTHON
+```

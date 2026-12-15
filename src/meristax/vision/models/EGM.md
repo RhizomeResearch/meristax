@@ -144,10 +144,11 @@ auto-imports every module and merges each module's `__all__` into the package na
   checks both counts and the `prefix + grid + suffix` length of every level and of `rotary`. `decoder_rope=True` stores
   a decoder-owned `rope: VisionRoPE` built from `_DINOV3_LOCAL_ROPE_CFG` (static fields only, no leaves) that replaces
   `features.rotary`; otherwise `rope` is `None`. `PMDAttention` and `Lateral` are decoder internals outside
-  `pmd.__all__`; import them from `pmd`. `Lateral.scale` is tagged `block.layer_scale`, so the default no-decay policy
-  and layer-scale selectors treat it as a layer scale. `[pmd.py:PMTConfig]`, `[pmd.py:PMTFeatures]`,
-  `[pmd.py:PMTOutput]`, `[pmd.py:ReferenceBatchNorm]`, `[pmd.py:PlainMaskDecoder]`, `[pmd.py:PMDAttention]`,
-  `[pmd.py:Lateral]`
+  `pmd.__all__`; import them from `pmd`. `PMDAttention._quant_scale_bridges()` returns `()`, because its separate
+  `value_bias` would not be rescaled with the value rows of `qkv`. `Lateral.scale` is tagged `block.layer_scale`, so the
+  default no-decay policy and layer-scale selectors treat it as a layer scale. `[pmd.py:PMTConfig]`,
+  `[pmd.py:PMTFeatures]`, `[pmd.py:PMTOutput]`, `[pmd.py:ReferenceBatchNorm]`, `[pmd.py:PlainMaskDecoder]`,
+  `[pmd.py:PMDAttention]`, `[pmd.py:Lateral]`
 - Random initialization of the query heads follows the references' PyTorch defaults (tue-mps/eomt 7bd19dd, tue-mps/pmt
   0e80372; neither re-initializes): queries `normal(0, 1)`; class head, mask MLP, PMD laterals, attention and MLP
   linears, and `ScaleBlock` convolutions keep the Equinox draw `uniform(±1/sqrt(fan_in))`; `PMDAttention.query_bias` and

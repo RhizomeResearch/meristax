@@ -50,7 +50,9 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
   intact under `QDoRA + A`) is also subtracted from the keys, so keys carry no constant term: a scale/shift's shift
   never reaches them, and `merge_peft` or `merge_scale_shift` keep the outputs. For LoRA, DoRA, IA3, VeRA and OFT that
   response is zero; for other non-affine wrappers it removes their zero-input constant from the keys too. An unwrapped
-  `qkv` (or a bare `_ResolvedLayer` / `ActQuantized` wrapping an unwrapped linear) skips that extra call.
+  `qkv` (or a bare `_ResolvedLayer` / `ActQuantized` wrapping an unwrapped linear) skips that extra call. It declares
+  the scale bridge of core `Attention` again, because the value rows are not masked, and `_quant_masked_bias_slices()`
+  returns `(("qkv", dim, 2 * dim),)`, the bias rows that bias correction in `meristax.quantize` leaves as they are.
   `[attention.py:MaskedKeyAttention]`, `[attention.py:MaskedKeyAttention._project_qkv]`,
   `[attention.py:_without_key_bias]`
 - Token-sequence (`[seqlen, dim]`) attention: `WindowedAttention` (Swin-v2 MLP relative position bias), `MMSA` (mixed
@@ -109,7 +111,8 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
   `inference=True`. `[convolution.py:GenericGhostModule]`, `[convolution.py:GhostBottleneck]`,
   `[convolution.py:update_ghostnet]`, `[convolution.py:finalize_ghostnet]`
 - `upsample_twofold(conv, x)`: a 2x2 stride-2 `ConvTranspose2d` applied as a per-pixel matmul, equal to the transposed
-  convolution, in the input dtype. `conv` must have a bias, otherwise this raises `AssertionError`.
+  convolution, in the input dtype. `conv` must have a bias, otherwise this raises `AssertionError`. A wrapper around the
+  layer, such as `ActQuantized` or a statistics probe, is called instead, so that it sees the input.
   `[convolution.py:upsample_twofold]`
 
 ### Patch embedding, stems, and downsamplers

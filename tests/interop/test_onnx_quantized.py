@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,8 @@ from meristax.multimodal.models.embeddinggemma2.vision import (
 )
 from meristax.onnx._export import _insert_zeros, _integer_transposed_convolutions
 from meristax.onnx._rounding import shift_rounding_boundaries
+from meristax.quantize._paths import node_at
+from meristax.serialization import load_weights, save_model
 from meristax.tabular.layers.attention import InContextAttention
 from meristax.tabular.layers.decoder import AttentionDecoder
 from meristax.vision.layers.attention import (
@@ -53,6 +56,8 @@ from meristax.vision.layers.attention import (
 )
 from meristax.vision.layers.squeeze_excite import SEModule
 from meristax.vision.models import ConvNeXt
+from support.quantized import weight_formats
+from support.random_models import random_model_case
 
 _QDQ_PRIMITIVES = ("lignax.dequantize_linear", "lignax.quantize_dequantize_linear")
 
@@ -1686,3 +1691,42 @@ def test_rounding_shift_follows_scale_axes_and_nested_graphs():
     _, typed_only = shift_rounding_boundaries(untyped, 0.3)
     # Without a stated type for `per_axis`, the nested quantizers keep their boundaries.
     assert typed_only == 1
+
+
+def test_loaded_checkpoint_runs_in_onnx_runtime_with_integer_weights(tmp_path: Path):
+    model, call, (image,) = random_model_case("vit")
+    model = eqx.nn.inference_mode(model)
+    batch = jnp.stack([image, 2 * image])
+
+    @eqx.filter_jit
+    def _features(model: eqx.Module, x: jax.Array) -> tuple[jax.Array, ...]:
+        return tuple(jax.tree.leaves(jax.vmap(partial(call, model))(x)))
+
+    quantized, _ = mxq.quantize_ptq(
+        model,
+        _features,
+        [batch],
+        weights=mxq.WeightPTQConfig(
+            lignax.presets.w8_per_channel,
+            method="rtn",
+            bias_correction=False,
+            min_in_features=1,
+        ),
+        activations=lignax.presets.a8_static_per_tensor,
+    )
+    path = save_model(tmp_path / "vit", quantized, {})
+    loaded = load_weights(model, path=path)
+    exported = mxonnx.export_onnx(
+        loaded, _features, inputs=[jax.ShapeDtypeStruct(batch.shape, batch.dtype)]
+    )
+    codes = [
+        tuple(array.dims)
+        for array in exported.graph.initializer
+        if array.data_type == TensorProto.INT8 and len(array.dims) == 2
+    ]
+    shapes = [
+        node_at(quantized, name).logical_shape for name in weight_formats(quantized)
+    ]
+    assert sorted(codes) == sorted(shapes)
+    report = mxonnx.verify_onnx(exported, loaded, _features, [(np.asarray(batch),)])
+    assert all(output.max_abs_diff < 1e-3 for output in report.opt_off_vs_jax)

@@ -51,10 +51,10 @@ The design spans five connected surfaces:
 
 The per-directory `EGM.md` contracts describe the code that implements this design (see
 [Implementation Contracts](#implementation-contracts)); this document records the architectural decisions, formats, and
-guarantees. Three planned companion specifications build on this foundation without changing its PyTree or checkpoint
-contracts: activation quantization sites and ONNX export (`04-activation-quantization-and-onnx.md`), calibration
-collectors and cross-layer post-training quantization (PTQ, `05-calibration-and-ptq.md`), and low-precision hardware
-compute wrappers (`06-low-precision-compute.md`).
+guarantees. Three companion specifications build on this foundation without changing its PyTree or checkpoint contracts:
+activation quantization sites and ONNX export (`04-activation-quantization-and-onnx.md`), calibration collectors and
+cross-layer post-training quantization (PTQ, `05-calibration-and-ptq.md`), and low-precision hardware compute wrappers
+(`06-low-precision-compute.md`, planned).
 
 ## The Problem
 
@@ -180,11 +180,11 @@ concrete failures:
 
 - **Activation quantization sites and ONNX export:** Unfused XLA attention consolidation, named
   `StaticQuantizer`/`DynamicQuantizer` activation sites, `config.json["quantization"]["activations"]`, and `jax2onnx`
-  ONNX Q/DQ export belong to planned spec `04-activation-quantization-and-onnx.md`.
+  ONNX Q/DQ export belong to `04-activation-quantization-and-onnx.md`.
 - **Calibration collectors, mixed-precision allocation, and cross-layer PTQ:** Streaming calibration collectors
-  (min-max, histogram, $H = X^\top X$, Fisher diagonal), Conv-BN folding, SmoothQuant, AWQ, RepQ-ViT, calibrated CLoQ
-  QLoRA initialization, mixed-precision `TargetSpec` rule helpers, and model-side drivers for GPTQ / AdaRound / Fisher
-  allocation belong to planned spec `05-calibration-and-ptq.md`.
+  (min-max, histogram, $H = X^\top X$, Fisher diagonal), SmoothQuant, AWQ, RepQ-ViT, calibrated CLoQ QLoRA
+  initialization, mixed-precision `TargetSpec` rule helpers, and model-side drivers for GPTQ / AdaRound / Fisher
+  allocation belong to `05-calibration-and-ptq.md`.
 - **Low-precision hardware compute wrappers:** Batched 2D token hooks, `QuantizedLinear` compute wrappers over Lignax
   `dot_general` (FP8, MXFP8, microscaling FP4 (MXFP4), and 4-bit floating-point two-level microscaling (NVFP4) with
   local inner-dimension Random Hadamard Transforms and unbiased stochastic backward rounding),
@@ -591,9 +591,9 @@ LOAD / INSPECT: from_pretrained / from_pretrained_with_state / load_weights / in
 ```
 
 - **Schema and fail-closed validation:** `config.json["quantization"]` enforces exact keys
-  `{"schema_version", "weights", "fingerprint"}` (reserving `"activations"` and `"compute"` for planned specs `04` and
-  `06`), `schema_version == 1`, non-empty manifest, and matching `PlanManifest.fingerprint()`. `CheckpointInfo` exposes
-  `quantization: dict[str, Any] | None = None`.
+  `{"schema_version", "weights", "fingerprint"}` (spec `04` adds `"activations"`, and `"compute"` is reserved for
+  planned spec `06`), `schema_version == 1`, non-empty manifest, and matching `PlanManifest.fingerprint()`.
+  `CheckpointInfo` exposes `quantization: dict[str, Any] | None = None`.
 - **Zero-GPU-staging placement and PEFT guard:** Host codecs operate in 8-bit host buffers and place logical shapes
   straight onto target devices or replicated sharding without staging on GPU 0. Detecting `_is_peft_wrapper` strictly
   when quantized nodes exist rejects unreloadable quantized PEFT checkpoints without importing `meristax.finetune` or
@@ -732,7 +732,7 @@ LOAD / INSPECT: from_pretrained / from_pretrained_with_state / load_weights / in
 - **Cons:** Each excluded algorithm listed in [Non-Goals](#non-goals) (CLE, global residual rotations, $\log_2$ ONNX
   softmax grids, gradient-based ApiQ, and KV-cache quantization) either conflicts mathematically with Meristax's
   GELU/SiLU/`LayerScale`/2D RoPE backbones, lacks a native ONNX Q/DQ operator or causal decoder target, or is superseded
-  by closed-form CLoQ (planned in `05-calibration-and-ptq.md`) and EfficientQAT.
+  by closed-form CLoQ (`05-calibration-and-ptq.md`) and EfficientQAT.
 - **Reason for Rejection:** Scope core quantization strictly to architecture-compatible methods with clear numerical
   contracts and upstream parity fixtures where applicable (`LoftQ`).
 
@@ -858,12 +858,12 @@ ______________________________________________________________________
 
 ## Future Improvements
 
-- **Activation sites and ONNX export (`04-activation-quantization-and-onnx.md`, planned):** Extends
+- **Activation sites and ONNX export (`04-activation-quantization-and-onnx.md`, implemented):** Extends
   `config.json["quantization"]` with an `"activations"` key while reusing this spec's `QArray` PyTree and checkpoint
   loading pipeline.
-- **Calibration collectors and cross-layer PTQ (`05-calibration-and-ptq.md`, planned):** Reuses `apply_loftq`'s stripped
-  base + delta lineage contract for closed-form calibrated CLoQ initialization and builds mixed-precision `QuantPlan`
-  rule helpers atop `mxq.weight_plan`.
+- **Calibration collectors and cross-layer PTQ (`05-calibration-and-ptq.md`, implemented):** Reuses `apply_loftq`'s
+  stripped base + delta lineage contract for closed-form calibrated CLoQ initialization and builds mixed-precision
+  `QuantPlan` rule helpers atop `mxq.weight_plan`.
 - **Low-precision hardware compute wrappers (`06-low-precision-compute.md`, planned):** Extends
   `config.json["quantization"]` with a `"compute"` key and introduces hardware-native `QuantizedLinear` compute wrappers
   without colliding with this spec's canonical `eqx.nn.Linear(weight=QArray)` PyTree.

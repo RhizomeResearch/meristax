@@ -123,7 +123,7 @@ def prepare_fixed_codes[M](
         )
 
     def prepare(weight):
-        weight._check_integrity()
+        lignax.validate_node_integrity(weight)
         if (
             not isinstance(weight.encoding.format, lignax.IntFormat)
             or weight.scale.dtype != jnp.float32
@@ -150,3 +150,9 @@ def freeze_codes[M](model: M) -> M:
         model,
         is_leaf=is_fixed_code_weight,
     )
+
+
+__all__ = [
+    "freeze_codes",
+    "prepare_fixed_codes",
+]

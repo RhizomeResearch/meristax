@@ -7,7 +7,12 @@ import jax.random as jr
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from meristax.core._prng import split_for_mode
-from meristax.core.layers._apply import _apply_linear, _apply_module_last_dim
+from meristax.core.layers._apply import (
+    _apply_linear,
+    _apply_module_last_dim,
+    _unwrap_layer,
+)
+from meristax.core.layers._quantize import QuantScaleBridges
 from meristax.core.layers._registry import make_get, make_register
 from meristax.core.layers.activation import get_act, is_one_sided_activation
 from meristax.core.layers.norm import get_norm
@@ -406,6 +411,10 @@ class SwiGlu(eqx.Module):
         self.drop1 = eqx.nn.Dropout(dropout_rate)
         self.drop2 = eqx.nn.Dropout(dropout_rate)
 
+    def _quant_scale_bridges(self) -> QuantScaleBridges:
+        # w1 feeds the SiLU gate, so only w2 can trade scale with w3.
+        return (("w2", ("w3",), None),)
+
     def __call__(
         self,
         x: Float[Array, "seqlen in_dim"],
@@ -516,6 +525,14 @@ class SwiGluFused(eqx.Module):
 
         self.drop1 = eqx.nn.Dropout(dropout_rate)
         self.drop2 = eqx.nn.Dropout(dropout_rate)
+
+    def _quant_scale_bridges(self) -> QuantScaleBridges:
+        # Only the second half of w12 is linear in the gated product.
+        projection = _unwrap_layer(self.w12)
+        if not isinstance(projection, eqx.nn.Linear):
+            return ()
+        hidden = projection.out_features // 2
+        return (("w12", ("w3",), (hidden, 2 * hidden)),)
 
     def __call__(
         self,

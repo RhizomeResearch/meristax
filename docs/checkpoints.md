@@ -299,7 +299,40 @@ one leaf at a time on the host.
   `QArray(packed=True)`, and any quantized model still holding PEFT wrappers (merge/strip or save adapter deltas with
   `meristax.finetune.save_delta`).
 
-See the [quantization guide](quantization.md#packed-safetensors-checkpoints) for complete examples.
+`mxq.quantize_ptq` returns a report of how it quantized each weight and activation. Store it as `provenance`, and read
+it back without loading any weights:
+
+```python
+import lignax
+
+import meristax.quantize as mxq
+
+images = jr.normal(jr.PRNGKey(4), (8, 3, 32, 32))  # use real images
+
+
+def forward(model, images):
+    return jax.vmap(lambda image: model(image, inference=True))(images)
+
+
+weights = mxq.WeightPTQConfig(spec=lignax.presets.w4_per_channel, min_in_features=16)
+quantized, report = mxq.quantize_ptq(model, forward, [(images,)], weights=weights)
+quantized_path = save_model(
+    Path("tiny_vit_w4"), quantized, config, provenance=report.to_provenance_dict()
+)
+print(inspect_checkpoint(quantized_path).provenance["stages_executed"])  # ['weights']
+
+
+@eqx.filter_jit
+def predict(model, images):
+    return mxq.call_resolved(model, lambda m: forward(m, images))
+
+
+reloaded = meristax.from_pretrained(quantized_path)
+assert jnp.array_equal(predict(reloaded, images), predict(quantized, images))
+```
+
+See the [quantization guide](quantization.md#save-load-and-export) for published models, activation quantizers and
+adapters, and [Calibration data](calibration.md) for real images.
 
 ## Earlier Archive Formats
 

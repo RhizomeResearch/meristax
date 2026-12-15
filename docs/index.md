@@ -42,8 +42,11 @@ pick a method:
 ## Infrastructure
 
 - [Checkpoints](checkpoints.md): saving, inspecting, and loading models with digest verification and resource limits.
-- [Quantization](quantization.md): weight and activation quantization (`W8A8`/`W4A8`), streaming activation calibration,
-  QAT and fixed-code scale tuning, QLoRA, QDoRA, LoftQ, and packed quantized checkpoints.
+- [Quantization](quantization.md): post-training quantization with measured results (GPTQ, scale migration, mixed
+  precision, learned rounding, `W8A8`/`W4A8` activations), QAT and fixed-code scale tuning, QLoRA, QDoRA, LoftQ, CLoQ,
+  and packed quantized checkpoints.
+- [Calibration data](calibration.md): which examples quantization needs, the form of batches, and loaders of public
+  datasets for images, text, audio, image-text pairs, time series and tables.
 - [Customization and registries](customization.md): registering custom layers and models, `BlockChunk`, and model
   variants.
 - [Mixed precision](precision.md): `bfloat16` inference and training, EMA, numerically sensitive operations, and cuDNN

@@ -315,6 +315,10 @@ class PMDAttention(Attention):
         self.query_bias = jr.uniform(query_key, (dim,), minval=-bound, maxval=bound)
         self.value_bias = jr.uniform(value_key, (dim,), minval=-bound, maxval=bound)
 
+    def _quant_scale_bridges(self) -> tuple[()]:
+        # Scaling the value rows of qkv would leave value_bias unscaled.
+        return ()
+
     def _project_qkv(
         self,
         x: jax.Array,

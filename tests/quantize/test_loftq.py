@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import os
-import subprocess
-import sys
 from pathlib import Path
 
 import equinox as eqx
@@ -15,9 +12,11 @@ import jax.numpy as jnp
 import jax.random as jr
 import jax.tree_util as jtu
 import lignax
+import numpy as np
 import pytest
 
 import meristax.quantize as mxq
+from meristax.core.layers import ActQuantized
 from meristax.finetune.config import TargetSpec
 from meristax.finetune.peft.lora import (
     AdaLoRAConfig,
@@ -31,6 +30,7 @@ from meristax.finetune.peft.lora import (
     StaticRankMaskedLoRAConfig,
     apply_lora,
 )
+from support.subprocesses import assert_succeeds, start_python
 
 _FIXTURE_PATH = (
     Path(__file__).resolve().parents[1] / "data" / "loftq_peft_reference.json"
@@ -122,6 +122,26 @@ def test_loftq_full_svd_matches_huggingface_peft_reference():
                 jnp.float32
             ) + w_scaled.scaling * (w_scaled.lora_B @ w_scaled.lora_A)
             assert jnp.allclose(recon_scaled, ref_recon, atol=1e-4)
+
+
+def test_loftq_with_2_bit_codes_leaves_only_the_smallest_singular_values():
+    """CUDA cannot compile a program that reads codes of this shape and runs an SVD."""
+    w8 = lignax.presets.w8_per_channel
+    encoding = dataclasses.replace(w8.encoding, format=lignax.IntFormat(bits=2))
+    w2 = dataclasses.replace(w8, encoding=encoding)
+    lin = eqx.nn.Linear(384, 384, use_bias=False, key=jr.PRNGKey(0))
+    plan = mxq.weight_plan(lin, w2)
+    config = LoRAConfig(rank=8, target=TargetSpec(include=("weight",)))
+    wrapped = mxq.apply_loftq(lin, plan, config, svd="full")
+
+    weight = np.asarray(lin.weight)
+    scale = np.max(np.abs(weight), axis=1, keepdims=True)
+    codes = np.clip(np.rint(weight / scale), -1, 1)
+    np.testing.assert_array_equal(wrapped.base.weight.values.astype(jnp.int8), codes)
+    error = weight - codes * scale
+    residual = error - np.asarray(wrapped.delta_weight())
+    dropped = np.linalg.svd(error, compute_uv=False)[8:]
+    assert np.linalg.norm(residual) == pytest.approx(np.linalg.norm(dropped), rel=1e-5)
 
 
 def test_loftq_lowrank_svd_mse_projection_segments_and_fan_in_fan_out():
@@ -322,6 +342,28 @@ def test_loftq_four_partitions_compute_dtype_and_device_placement():
     assert out_fp32_cd.proj.weight.compute_dtype == "float32"
 
 
+def test_loftq_plan_matches_before_and_after_preparing_activations():
+    nf4 = lignax.presets.make_nf4(block_size=16)
+    model = {
+        name: eqx.nn.Linear(16, 16, key=jr.PRNGKey(seed))
+        for seed, name in enumerate(("proj", "qkv"))
+    }
+    wrapped = mxq.prepare_activations(
+        model, mxq.activation_plan(model, lignax.presets.a8_dynamic_per_token)
+    )
+    cfg = LoRAConfig(rank=4, target=TargetSpec(include=("qkv.*weight",)))
+
+    plans = [mxq.weight_plan(m, nf4, min_in_features=16) for m in (model, wrapped)]
+    expected = mxq.apply_loftq(model, plans[0], cfg, svd="full")
+    for plan in plans:
+        out = mxq.apply_loftq(wrapped, plan, cfg, svd="full")
+        assert isinstance(out["qkv"], ActQuantized)
+        assert isinstance(out["qkv"].layer, LoRALinear)
+        assert isinstance(out["proj"], ActQuantized)
+        assert isinstance(out["proj"].layer.weight, lignax.QArray)
+        assert eqx.tree_equal(mxq.strip_activations(out), expected)
+
+
 def test_loftq_upfront_validation_guards():
     k = jr.PRNGKey(30)
     nf4 = lignax.presets.make_nf4(block_size=16)
@@ -495,16 +537,4 @@ with jax.default_device(d0):
     assert out_none.big.lora_A.devices() == {d1}
     assert out_none.big.base.weight.values.devices() == {d1}
 """
-    env = {
-        **os.environ,
-        "JAX_PLATFORMS": "cpu",
-        "XLA_FLAGS": "--xla_force_host_platform_device_count=2",
-    }
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
+    assert_succeeds(start_python(script, devices=2))

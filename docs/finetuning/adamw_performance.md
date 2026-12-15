@@ -178,7 +178,7 @@ encoder features from three body-acceleration channels over 128 time samples.
 For the tabular probe, the external readout maps TabPFN's class logits. The T0 full-training plan updates the
 classification readout and encoder, leaving the unused forecasting decoder out of the optimizer. Self-contained Python
 loaders for Fashion-MNIST, UCI Spoken Arabic Digit, UCI SMS Spam Collection, and UCI HAR are shown in
-[Loading datasets across modalities](../quantization.md#loading-datasets-across-modalities).
+[Calibration data](../calibration.md#datasets-on-this-page).
 
 ### One versus two GPUs
 

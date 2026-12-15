@@ -28,6 +28,8 @@ from meristax.core.layers._apply import (
     _unwrap_layer,
 )
 
+from ._plan import PROJECTION_TYPES
+
 _LEAF_TREEDEF = jtu.tree_structure(0)
 
 
@@ -59,8 +61,15 @@ class _ResolvedLayer(eqx.Module):
         inner = _unwrap_layer(object.__getattribute__(self, "layer"))
         if dataclasses.is_dataclass(inner):
             for field in dataclasses.fields(inner):
-                if field.name == name and field.metadata.get("static", False):
+                if field.name != name:
+                    continue
+                if field.metadata.get("static", False):
                     return getattr(inner, name)
+                raise AttributeError(
+                    f"The model reads {name!r} of the quantized layer {self.prefix!r} "
+                    "directly. Its weight is only dequantized while the layer runs, so "
+                    "call the layer, or keep its weight in float."
+                )
         raise AttributeError(
             f"{type(self).__name__!r} object has no attribute {name!r}"
         )
@@ -123,14 +132,14 @@ class _ResolvedLayer(eqx.Module):
 def _should_select_node(node: Any) -> bool:
     return (
         bool(getattr(node, "_reads_base_weight", False))
-        or isinstance(node, (eqx.nn.Linear, eqx.nn.Conv))
+        or isinstance(node, PROJECTION_TYPES)
     ) and has_unwrapped_quantized_weights(node)
 
 
 def _stash_selected_projections(
     tree: Any,
 ) -> tuple[Any, list[tuple[str | None, Any]]]:
-    import lignax.errors
+    import lignax
 
     selected: list[tuple[str | None, Any]] = []
 
@@ -150,7 +159,7 @@ def _stash_selected_projections(
             allow_select = False
         elif allow_select and _should_select_node(node):
             idx = len(selected)
-            selected.append((lignax.errors.format_key_path(key_path), node))
+            selected.append((lignax.paths.key_path_to_str(key_path), node))
             return _SelectedSlot(idx)
         children_with_path, treedef = jtu.tree_flatten_with_path(
             node, is_leaf=lambda x: x is not node
@@ -183,8 +192,8 @@ def call_resolved[M: eqx.Module, R](
     ``checkpoint=False`` (default), all unwrapped quantized weights are
     materialized via ``lignax.resolve`` before calling ``fn``, while preserving
     any existing resolution wrappers installed by an outer ``call_resolved``.
-    With ``checkpoint=True``, quantized ``Linear``, ``Conv``, and
-    ``_reads_base_weight`` PEFT wrappers outside ``DEQBlock``/``DEQCell`` are
+    With ``checkpoint=True``, quantized ``Linear``, ``Conv``,
+    ``ConvTranspose``, and ``_reads_base_weight`` PEFT wrappers outside ``DEQBlock``/``DEQCell`` are
     ephemerally wrapped in per-layer rematerializing scopes so dequantized
     weight matrices are discarded between layers during training without
     recomputing base matrix multiplications on QLoRA/QDoRA.
@@ -231,4 +240,6 @@ def call_resolved[M: eqx.Module, R](
     return fn(wrapped)
 
 
-__all__ = ["_ResolvedLayer", "call_resolved"]
+__all__ = [
+    "call_resolved",
+]

@@ -22,11 +22,12 @@ The subpackages layer as follows:
   preprocessing (`multimodal/preprocessing.py`) lazy and JAX-free outside `multimodal/models/`.
 - `finetune` operates on any of those models: trainable selection, PEFT wrappers, heads, merging, and delta
   serialization.
-- `quantize` integrates with `lignax` (`>=0.1.2,<0.2.0`): Equinox-aware `weight_plan`, `activation_plan`,
-  `explain_activations`, `prepare_activations`, `strip_activations`, streaming O(1)-memory `calibrate_activations`,
-  per-layer rematerialized `call_resolved`, fixed-code tuning with `prepare_fixed_codes` and `freeze_codes`, and
-  streamed `apply_loftq`. Imported explicitly as `meristax.quantize` (`mxq`); `import meristax` and pure-float paths
-  never import `lignax`.
+- `quantize` integrates with `lignax` (`>=0.2.0,<0.3.0`): Equinox-aware `weight_plan`, `activation_plan`,
+  `explain_activations`, `prepare_activations`, `strip_activations`, streaming `calibrate_activations`, post-training
+  quantization (`quantize_ptq`, or its stages `collect_input_stats`, `migrate_scales`, `score_sensitivity`,
+  `quantize_weights`, `reconstruct_blocks`), per-layer rematerialized `call_resolved`, fixed-code tuning with
+  `prepare_fixed_codes` and `freeze_codes`, and QLoRA initialization with `apply_loftq` and `apply_cloq`. Imported
+  explicitly as `meristax.quantize` (`mxq`); `import meristax` and pure-float paths never import `lignax`.
 - `onnx` is a lazy leaf subpackage (`meristax.onnx`, `mxonnx`) behind the `meristax[onnx]` extra providing offline
   profile validation (`validate_onnx_profile`), float and quantized ONNX export with >2 GiB external-data staging
   (`export_onnx`), and dual-pass ONNX Runtime verification with `Q/DQ` fusion telemetry (`verify_onnx`). Never imported
@@ -136,8 +137,8 @@ only writer of `_hub_manifest.json`.
   for an already registered `(name, modality)` pair unless `force=True`.
 - `[registry.py:get_model_cls]` raises `ValueError` for an unknown key, for an unknown modality on that key, and for an
   ambiguous key when `modality=None` and several modalities share the name.
-- `[registry.py:_SAFE_IDENTIFIER_RE]` and `[serialization.py:_validate_identifier]` allow only `[a-zA-Z0-9_-]` in
-  identifiers, which prevents path traversal and URL injection.
+- `[registry.py:_SAFE_IDENTIFIER_RE]` allows only `[a-zA-Z0-9_-]` in registered names, which prevents path traversal and
+  URL injection.
 - `[catalog.py:_load_catalog]` raises `ValueError` on duplicate keys. `[catalog.py:_resolve_model]` accepts an exact key
   or a unique bare variant name, and otherwise raises `ValueError` with suggestions.
 - Checkpoint format (`[serialization.py:_FORMAT]`, `[serialization.py:_FORMAT_VERSION]`,
@@ -277,8 +278,10 @@ only writer of `_hub_manifest.json`.
   probes, recipes, regularization, calibration, model merging, and delta and bundle serialization.
 - quantize: [./quantize/EGM.md](./quantize/EGM.md) - `lignax` weight and activation planning (`weight_plan`,
   `activation_plan`, `explain_activations`, `prepare_activations`, `strip_activations`), streaming calibration
-  (`calibrate_activations`), per-layer weight-rematerialized forward resolution (`call_resolved`), fixed-code tuning
-  (`prepare_fixed_codes`, `freeze_codes`), and host-streamed LoftQ initialization (`apply_loftq`).
+  (`calibrate_activations`), post-training quantization in one call (`quantize_ptq`, `explain_ptq`) or by stage
+  (`collect_input_stats`, `migrate_scales`, `score_sensitivity`, `quantize_weights`, `reconstruct_blocks`), per-layer
+  weight-rematerialized forward resolution (`call_resolved`), fixed-code tuning (`prepare_fixed_codes`, `freeze_codes`),
+  and QLoRA initialization (`apply_loftq`, `apply_cloq`).
 - onnx: [./onnx/EGM.md](./onnx/EGM.md) - lazy ONNX deployment profile validation (`validate_onnx_profile`), float and
   quantized ONNX export with >2 GiB external-data staging (`export_onnx`), and dual-pass ORT verification with `Q/DQ`
   fusion telemetry (`verify_onnx`).

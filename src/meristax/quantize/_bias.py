@@ -12,13 +12,16 @@ import numpy as np
 from meristax.core._quantize import is_qarray, is_static_quantizer
 from meristax.core.layers._quantize import ActQuantized
 
+from ._placement import place_like, replicate
+from ._plan import PROJECTION_TYPES
+
 _INT32_CODES = 2.0**31
 
 
 def _aligned_bias(node: ActQuantized) -> Any:
     """Return the bias of ``node.layer`` on its accumulator grid, or ``None`` to keep it."""
     layer = node.layer
-    if not isinstance(layer, (eqx.nn.Linear, eqx.nn.Conv, eqx.nn.ConvTranspose)):
+    if not isinstance(layer, PROJECTION_TYPES):
         return None
     bias, weight = layer.bias, layer.weight
     if bias is None or bias.dtype != jnp.float32:
@@ -27,8 +30,11 @@ def _aligned_bias(node: ActQuantized) -> Any:
         return None
     if not is_static_quantizer(node.quantizer):
         return None
-    input_scale = np.asarray(node.quantizer.scale, dtype=np.float32)
-    weight_scale = np.asarray(weight.scale, dtype=np.float32)
+    # NumPy cannot read an array of which other processes hold a shard.
+    bias_values, weight_scale, input_scale = (
+        np.asarray(array, dtype=np.float32)
+        for array in replicate((bias, weight.scale, node.quantizer.scale))
+    )
     per_output = weight_scale.size == weight_scale.shape[0] == bias.shape[0]
     if input_scale.size != 1 or not (weight_scale.size == 1 or per_output):
         return None
@@ -37,11 +43,11 @@ def _aligned_bias(node: ActQuantized) -> Any:
         (-1,) + (1,) * (bias.ndim - 1)
     )
     with np.errstate(divide="ignore", invalid="ignore"):
-        codes = np.rint(np.asarray(bias) / step)
+        codes = np.rint(bias_values / step)
     # A zero scale gives no grid, and the runtime stores these codes as int32.
     if not np.all(np.abs(codes) < _INT32_CODES):
         return None
-    return jnp.asarray(codes * step, dtype=bias.dtype)
+    return place_like(jnp.asarray(codes * step, dtype=bias.dtype), bias)
 
 
 def align_biases[M: eqx.Module](model: M) -> M:

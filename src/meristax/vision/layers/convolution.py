@@ -47,8 +47,11 @@ def upsample_twofold(
     The windows do not overlap, so this equals the transposed convolution
     followed by depth-to-space. Lowering it as a convolution sends its bfloat16
     weight gradient to an untuned cuDNN kernel that dominates training steps at
-    larger batch sizes, and leaves export gaps.
+    larger batch sizes, and leaves export gaps. A wrapper around the layer, such as
+    one that quantizes its input, is called instead, because it must see the input.
     """
+    if type(conv) is not eqx.nn.ConvTranspose2d:
+        return conv(x)
     assert conv.bias is not None
     _, height, width = x.shape
     # Equinox correlates the stored kernel with the dilated input.

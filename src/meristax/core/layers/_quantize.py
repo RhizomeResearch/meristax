@@ -17,6 +17,13 @@ from ._apply import (
     _unwrap_layer,
 )
 
+# Result of ``_quant_scale_bridges()``, which a module defines to tell
+# ``meristax.quantize`` that a scale per channel can move between two of its own
+# projections without changing its output. Each entry names the upstream projection,
+# the downstream ones, and the slice of upstream rows it covers, or None for all rows.
+# A subclass that overrides a method of the module must define it again.
+type QuantScaleBridges = tuple[tuple[str, tuple[str, ...], tuple[int, int] | None], ...]
+
 
 def _reject_stochastic_quantizer(quantizer: Any, *, site: str) -> None:
     spec = getattr(quantizer, "spec", None)
@@ -186,6 +193,7 @@ class AttentionActQuant(eqx.Module):
 __all__ = [
     "ActQuantized",
     "AttentionActQuant",
+    "QuantScaleBridges",
     "_apply_act_quant",
     "_quantize_attention_operands",
     "_quantize_attention_probs",

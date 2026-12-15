@@ -64,8 +64,8 @@ The architecture spans five connected surfaces:
   digest integration.
 - **Streaming O(1)-memory activation calibration (`mxq.calibrate_activations`):** Unifies static PTQ calibration and
   `LSQ`/`LSQ+` QAT range warm-start over an `Iterable` of batches via a batch-reducing `DebugEffect` primitive built
-  solely on public JAX APIs (16 bytes transferred per per-tensor site per batch), composing through `jax.jit`, nested
-  `jax.vmap`, `jax.checkpoint`, `lax.map`, `lax.cond`, `DEQBlock`, and multi-host meshes.
+  solely on public JAX APIs (a few scalars transferred per per-tensor site per batch), composing through `jax.jit`,
+  nested `jax.vmap`, `jax.checkpoint`, `lax.map`, `lax.cond`, `DEQBlock`, and multi-host meshes.
 - **Symmetric `config.json["quantization"]["activations"]` checkpoints:** Extends `format_version = 1` `config.json`
   with an optional `"activations"` manifest alongside optional `"weights"` (omitted on float checkpoints; weight-only
   checkpoints stay byte-identical), reconstructing containers directly from manifest paths with `dtype=` scale
@@ -76,9 +76,9 @@ The architecture spans five connected surfaces:
   profiler-based `Q/DQ` fusion telemetry behind `meristax[onnx]` (omitting CPU `onnxruntime` to avoid `onnxruntime-gpu`
   package conflicts).
 
-Two planned companion specifications build on this foundation without changing its containers or checkpoint schema:
-calibration collectors and cross-layer PTQ (`05-calibration-and-ptq.md`) and hardware-native low-precision compute
-wrappers (`06-low-precision-compute.md`).
+Two companion specifications build on this foundation without changing its containers or checkpoint schema: calibration
+collectors and cross-layer PTQ (`05-calibration-and-ptq.md`) and hardware-native low-precision compute wrappers
+(`06-low-precision-compute.md`, planned).
 
 ## The Problem
 
@@ -166,9 +166,9 @@ activation quantization and ONNX deployment:
     vision encoder cache digests, `utils.cost_analysis`, and model-merging guards.
 - **Streaming O(1)-memory activation calibration (`mxq.calibrate_activations`):**
   - Capture per-site `(r_min, r_max, sample_count, nonfinite_count)` on-device via a batch-reducing `DebugEffect`
-    primitive built on public JAX APIs (`method="minmax"` default seam for `05-calibration-and-ptq.md`), supporting
-    `jit`, nested `vmap`, `jax.checkpoint`, `lax.map` with padded tail-row masking, `DEQBlock`, and active multi-host
-    `process_allgather` reduction, returning `(calibrated_model, CalibrationReport)`.
+    primitive built on public JAX APIs (`method="minmax"` by default; `05-calibration-and-ptq.md` specifies the others),
+    supporting `jit`, nested `vmap`, `jax.checkpoint`, `lax.map` with padded tail-row masking, `DEQBlock`, and active
+    multi-host `process_allgather` reduction, returning `(calibrated_model, CalibrationReport)`.
 - **Symmetric `safetensors` checkpoint persistence:**
   - Support optional `"weights"` and optional `"activations"` in `config.json["quantization"]` (`format_version = 1`,
     omitted on float checkpoints, keeping weight-only fingerprints identical to
@@ -285,10 +285,10 @@ All five architectural questions were resolved prior to implementation:
     `AudioFeedForward.fc2.linear` / `AudioLightConv1d.linear_end.linear`, and ConvNeXt V1 `pwconv2`, while keeping
     `SwiGlu.w3`, `EmbeddingGemma2` `TextMLP.down` / `VisionMLP.down`, NormFormer `Mlp.fc2`, and ConvNeXt V2 `pwconv2`
     symmetric `int8`.
-  - `_calibration_emit_p` reduces `(r_min, r_max, sample_count, nonfinite_count)` on-device across `jax.vmap` and
-    transfers 4×32-bit scalars (16 bytes) once per per-tensor site per batch, excludes padded tail query rows and masked
-    attention positions in both `chunked_attention` and `_block_local_sliding_attention`, synchronizes across hosts when
-    `jax.process_count() > 1`, and keeps device memory O(1).
+  - `_emit_p` reduces the extrema and the counts of samples, nonfinite values, rows and all-zero rows on-device across
+    `jax.vmap` and transfers these few scalars once per per-tensor site per batch, excludes padded tail query rows and
+    masked attention positions in both `chunked_attention` and `_block_local_sliding_attention`, synchronizes across
+    hosts when `jax.process_count() > 1`, and keeps device memory O(1).
   - Every `StaticQuantizer` receives zero-inclusive 0D `()` FP32 scales and full-range integer codes eligible for ONNX
     `QuantizeLinear`, and `report.to_dict()` records per-site `sample_count`, `min_val`, `max_val`, `scale`,
     `zero_point`, and `eps_clamped`.
@@ -394,7 +394,7 @@ module invariants implementing this design. This specification does not repeat t
   `Mlp._one_sided_input_children` (`ffn.py`), and `_unfused_dot_product_attention`, `chunked_attention`, and cuDNN
   guards (`attention.py`).
 - [src/meristax/quantize/EGM.md](../../src/meristax/quantize/EGM.md): `activation_plan`, `explain_activations`,
-  `prepare_activations`, `strip_activations`, streaming O(1)-memory `calibrate_activations` (`_calibration_emit_p`),
+  `prepare_activations`, `strip_activations`, streaming O(1)-memory `calibrate_activations` (`_emit_p`),
   `_ResolvedLayer._call_batched` and `ActQuantized` recursion in `call_resolved`, and `apply_loftq` guards.
 - [src/meristax/onnx/EGM.md](../../src/meristax/onnx/EGM.md): lazy `meristax.onnx` (`mxonnx`) facade,
   `validate_onnx_profile`, `StateInput`-lifted `export_onnx` with >2 GiB external-data staging, and dual-pass
@@ -810,8 +810,8 @@ v (pre-padding in sliding attn) ─► [act_quant.v] ─┴──► einsum(prob
 
 #### 3.2 `activation_plan` and Modality-Agnostic `asymmetry="auto"` Protocol
 
-`meristax.quantize` shares `_is_excluded_by_tags`, `_escape_lignax_path`, and `TargetSpec` resolution between
-`weight_plan` and `activation_plan`:
+`meristax.quantize` shares `is_excluded_by_tags` and `TargetSpec` resolution between `weight_plan` and
+`activation_plan`:
 
 - `activation_plan(model, spec, *, target=None, allow_conv=True, include_head=False, include_embeddings=False, include_attention_probs=True, include_qkv_inputs=False, include_conv_outputs=False, asymmetry: Literal["auto", "from_spec", "symmetric_only"] = "auto", min_in_features=1, tagger=None) -> ActivationPlan`:
   - Defaults `include_attention_probs=True` (bounded `[0, 1]` post-Softmax tensor internal to attention) and
@@ -866,14 +866,14 @@ batches: Iterable[tuple[Array, ...]]
 mxq.call_resolved(probed_model, lambda m: fn(m, *batch))
    │
    ├─ at each ActQuantized / AttentionActQuant site:
-   │    _CalibrationProbe(x, valid_mask=optional_mask)
+   │    _RangeProbe(x, valid_mask=optional_mask)
    │      1. On-device float32 reduction along reduce_axes (ZERO activations transferred to host):
-   │           r_min, r_max, sample_count (same shape as r_min), nonfinite_count
-   │      2. _calibration_emit_p.bind(r_min, r_max, sample_count, nonfinite_count, callback=site_cb)
+   │           min_val, max_val, sample_count (same shape as min_val), nonfinite_count, row_count, zero_row_count
+   │      2. emit(x, reducer=_RangeReducer, tag=site_path, sink=site_cb)  (binds _emit_p)
    │           - Public-API DebugEffect; vmap batcher reduces min/max/sum/sum on-device across batch axes
    │             (scaling unmapped counts by mapped batch size B)
    │           - Lowers to 1 jax.debug.callback(..., ordered=False) per site per batch (site_id closed over on host:
-   │             strictly 4x32-bit = 16 bytes for per-tensor sites)
+   │             two float32 extrema, four 64-bit counts and one mask flag for per-tensor sites)
    │      3. Return x unchanged
    │
    ▼  (after batches exhaust)
@@ -887,7 +887,7 @@ Host & multi-host finalizer:
 
 Signature and guarantees:
 
-- `calibrate_activations(model, plan, fn, batches, *, mode: Literal["static", "learned"] = "static", method: Literal["minmax"] = "minmax", allow_unobserved: bool = False, align_biases: bool = True) -> tuple[Model, CalibrationReport]`:
+- `calibrate_activations(model, plan, fn, batches, *, mode: Literal["static", "learned"] = "static", method: Literal["minmax", "percentile", "mse"] = "minmax", allow_unobserved: bool = False, align_biases: bool = True, ...) -> tuple[Model, CalibrationReport]`:
   - **Biases on the accumulator grid (`align_biases(model) -> Model`):** an integer kernel (`QLinearConv`, `QGemm`)
     stores its bias as `int32` codes on the grid `s_x * s_w` of its accumulator, so ONNX Runtime rounds a float bias to
     that grid when it fuses the layer. The JAX model and the unoptimized ONNX graph add the bias as it is. The two
@@ -901,10 +901,11 @@ Signature and guarantees:
     applies it to its result unless `align_biases=False`; `mode="learned"` does not, because training still moves the
     scales. The model changes, not the export: `export_onnx` stays a faithful lowering of the model it is given, so Pass
     A keeps comparing identical computations.
-  - `method="minmax"` establishes a forward-compatible observer parameter for `05-calibration-and-ptq.md`
-    (`"percentile"`, `"mse"`, `"histogram"`), raising `ValueError` on unknown methods.
+  - `method="minmax"` keeps the observed extrema. `"percentile"` and `"mse"`, and the arguments left out here, are
+    specified in [05-calibration-and-ptq.md](05-calibration-and-ptq.md#32-activation-ranges). Unknown methods raise a
+    `ValueError`.
   - **Zero `jax._src` imports and full transform compatibility:**
-    `_DEBUG_EFFECTS = jax.make_jaxpr(lambda: jax.debug.callback(lambda: None, ordered=False))().effects` obtains
+    `DEBUG_EFFECTS = jax.make_jaxpr(lambda: jax.debug.callback(lambda: None, ordered=False))().effects` obtains
     `DebugEffect` strictly via public JAX APIs, composing through `jax.jit`, nested `jax.vmap`, `jax.checkpoint`,
     `lax.map`, `lax.cond`, and `DEQBlock`'s `banax` `@eqx.filter_custom_vjp` fixed-point solver without `vmap` callback
     amplification. On-device reductions use `initial=jnp.inf`/`-jnp.inf` (handling empty batches cleanly) and saturating
@@ -1222,9 +1223,9 @@ def verify_onnx(
   `custom_vjp` fixed-point loops) couples Meristax to private JAX jaxpr internals across JAX releases, while freezing a
   multi-method calibrator protocol before designing `05-calibration-and-ptq.md` risks an early mismatch with histogram,
   MSE, and `RepQ-ViT` requirements.
-- **Reason for Rejection:** A batch-reducing `DebugEffect` primitive built solely on public JAX APIs transfers 16 bytes
-  per per-tensor site per batch across all JAX transforms and `DEQBlock`, while `method="minmax"` reserves a clean
-  signature seam for `05-calibration-and-ptq.md`.
+- **Reason for Rejection:** A batch-reducing `DebugEffect` primitive built solely on public JAX APIs transfers a few
+  scalars per per-tensor site per batch across all JAX transforms and `DEQBlock`, while `method="minmax"` reserves a
+  clean signature seam for `05-calibration-and-ptq.md`.
 
 ### Alternative F: Storing Separate `"attention_sites"` and `"projection_wrappers"` Lists or Splitting `ActivationManifest` Across Repositories
 
@@ -1315,9 +1316,9 @@ def verify_onnx(
 - **Min-max outlier sensitivity on Vision Transformers:** Min-max PTQ calibration captures extreme outlier/register
   tokens on `DINOv2`/`DINOv3` and unmasked padding tokens if `fn` feeds padded sequences to projections. *Mitigation:*
   Documented in `docs/quantization.md`, pointing users to `mode="learned"` `LSQ`/`LSQ+` QAT or dynamic per-token
-  activations until `05-calibration-and-ptq.md` adds percentile/histogram/`RepQ-ViT` calibrators. Attention probability
-  sites add to it on long sequences, where most of a row is below one step of an 8-bit grid over `[0, 1]`: on the
-  pretrained TIPS ViT-B/14 at 448 px (1026 tokens) the cosine similarity between static min-max W8A8 features and
+  activations, or to the percentile, MSE, and `RepQ-ViT` calibration of `05-calibration-and-ptq.md`. Attention
+  probability sites add to it on long sequences, where most of a row is below one step of an 8-bit grid over `[0, 1]`:
+  on the pretrained TIPS ViT-B/14 at 448 px (1026 tokens) the cosine similarity between static min-max W8A8 features and
   floating-point features is 0.97 without probability sites and 0.88 with them.
 
 ______________________________________________________________________
@@ -1329,9 +1330,9 @@ ______________________________________________________________________
 - **Zero inactive attention overhead:** `jax.jit(...).lower(...).as_text("stablehlo")` is string-identical before vs.
   after attention edits across `core.Attention`, `core.CrossAttention`, `PrefixAttention`, `chunked_attention`, and
   `EmbeddingGemma2` `TextAttention`/`VisionAttention` when `act_quant is None`.
-- **O(1)-memory batch-reduced calibration:** `_calibration_emit_p` reduces mapped batch axes on-device and transfers
-  4×32-bit scalars (16 bytes per per-tensor site, or $O(C)$ per-channel) once per site per batch with constant peak
-  device memory across dataset sizes.
+- **O(1)-memory batch-reduced calibration:** `_emit_p` reduces mapped batch axes on-device and transfers a few scalars
+  per per-tensor site, or $O(C)$ per-channel, once per site per batch with constant peak device memory across dataset
+  sizes.
 - **QLoRA + activation QAT memory and FLOP conservation:** Keeping `_ResolvedLayer` strictly around the inner
   weight-owning projection preserves depth-invariant transient weight memory without recomputing `LoRALinear` adapter
   matmuls during backward.
@@ -1395,10 +1396,10 @@ ______________________________________________________________________
 
 ## Future Improvements
 
-- **Calibration collectors and outlier-resistant PTQ ([05-calibration-and-ptq.md](05-calibration-and-ptq.md), draft):**
-  Extends `calibrate_activations(..., method=...)` with histogram, percentile, and MSE observers and adds `SmoothQuant`,
-  `AWQ`, `RepQ-ViT`, `GPTQ`, `QEP`/`GPTAQ`, `MagR`, `AdaRound`/`FIMA-Q`, mixed-precision allocation, and `CLoQ` without
-  changing `ActQuantized`, `AttentionActQuant`, or `config.json["quantization"]`.
+- **Calibration collectors and outlier-resistant PTQ ([05-calibration-and-ptq.md](05-calibration-and-ptq.md),
+  implemented):** Extends `calibrate_activations(..., method=...)` with histogram, percentile, and MSE observers and
+  adds `SmoothQuant`, `AWQ`, `RepQ-ViT`, `GPTQ`, `QEP`/`GPTAQ`, `MagR`, `AdaRound`/`FIMA-Q`, mixed-precision allocation,
+  and `CLoQ` without changing `ActQuantized`, `AttentionActQuant`, or `config.json["quantization"]`.
 - **Low-precision hardware compute wrappers (`06-low-precision-compute.md`, planned):** Reuses
   `meristax.core.layers._apply._call_batched`, introduces backward stochastic rounding on hardware `FP8`, `MXFP8`, and
   `NVFP4`/`MXFP4` `dot_general` wrappers, and populates the reserved `"compute"` key in `config.json["quantization"]`.

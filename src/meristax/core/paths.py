@@ -45,6 +45,17 @@ def str_to_path(path: str) -> Path:
     return tuple(_decode_path_part(part) for part in _split_path(path))
 
 
+def get_at_path(tree: Any, path: Path) -> Any:
+    """Return the node of *tree* at *path*."""
+
+    for part in path:
+        if isinstance(part, int) or (isinstance(tree, dict) and part in tree):
+            tree = tree[part]
+        else:
+            tree = getattr(tree, part)
+    return tree
+
+
 def is_path_prefix(prefix: Path, path: Path) -> bool:
     """Return whether ``prefix`` identifies ``path`` or one of its parents."""
 

@@ -4,7 +4,8 @@ Calibration collectors accumulate the activation statistics that EVA initializat
 bounded memory and without a training loop. They are pure state transitions: you run the model, capture the inputs of
 the layers you care about, and feed them to `update_calibration_collector`; Meristax installs no hooks and never calls
 the model. The finalized `CalibrationArtifact`s carry their provenance (checkpoint hash, data fingerprint, sample count)
-and can be saved as pickle-free `calibration.json` and `calibration.safetensors` files.
+and can be saved as pickle-free `calibration.json` and `calibration.safetensors` files. To calibrate a model for
+quantization, see [Calibration data](../calibration.md) instead.
 
 ## Collector kinds
 

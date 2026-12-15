@@ -75,20 +75,21 @@ its submodule.
   `is_static_quantizer`, `is_learned_quantizer`, `is_dynamic_quantizer`, `is_activation_quantizer`, `has_peft_wrappers`,
   `has_quantized_weights`, `has_quantized_activations`, `has_quantized_nodes`
   (`has_quantized_weights or has_quantized_activations`), `has_unwrapped_quantized_weights`,
-  `strip_act_quant_layer_path`, `is_inside_activation_quantizer`, `resolve_unwrapped` (resolves unwrapped quantized
-  weights via `lignax.resolve` while preserving existing resolution wrappers and differentiating the scales of
-  fixed-code weights), `require_unpacked_qarray`, `logical_weight_shape`, `logical_weight_dtype` (returns `weight.dtype`
-  for plain arrays and `ShapeDtypeStruct`, `weight.compute_dtype` for unpacked `QArray`s, `weight.compute_dtype` else
-  `weight.weight.dtype` for `FakeQuantized`, and recurses on `weight.base` for fixed-code weights),
-  `logical_owner_slot`, `evaluate_tagger` (strips `ActQuantized`'s `"layer"` segment on both float and quantized weights
-  before tagger evaluation, and strips `"weight"`, `"bias"`, and projection-slot tags `"attention.*"`,
-  `"block.attention.*"`, `"mlp.*"`, `"block.mlp.*"` on leaves inside standalone activation quantizers while preserving
-  block-depth, `"head"`, `"multimodal.*"`, and `"quant.*"` tags), `logical_param_count` (counts trainable standalone
-  `LearnedQuantizer` `raw_scale`/`raw_zero_point` and counts frozen `StaticQuantizer` leaves and `base_scale` as `0`),
-  `materialize_weight_deterministic`, `canonical_quantized_bytes`, and `extract_quantization_fingerprint` (treating
-  standalone activation quantizers as `is_leaf` nodes with structural headers, appending child array byte chunks
-  strictly in `canonical_quantized_bytes(..., include_values=True)` while keeping `extract_quantization_fingerprint`
-  purely structural).
+  `strip_act_quant_layer_path` (drops the `"layer"` segments that `ActQuantized` and resolution wrappers add to a path),
+  `is_inside_activation_quantizer`, `resolve_unwrapped` (resolves unwrapped quantized weights via `lignax.resolve` while
+  preserving existing resolution wrappers and differentiating the scales of fixed-code weights),
+  `require_unpacked_qarray`, `logical_weight_shape`, `logical_weight_dtype` (returns `weight.dtype` for plain arrays and
+  `ShapeDtypeStruct`, `weight.compute_dtype` for unpacked `QArray`s, `weight.compute_dtype` else `weight.weight.dtype`
+  for `FakeQuantized`, and recurses on `weight.base` for fixed-code weights), `logical_owner_slot`, `evaluate_tagger`
+  (strips `ActQuantized`'s `"layer"` segment on both float and quantized weights before tagger evaluation, and strips
+  `"weight"`, `"bias"`, and projection-slot tags `"attention.*"`, `"block.attention.*"`, `"mlp.*"`, `"block.mlp.*"` on
+  leaves inside standalone activation quantizers while preserving block-depth, `"head"`, `"multimodal.*"`, and
+  `"quant.*"` tags), `logical_param_count` (counts trainable standalone `LearnedQuantizer` `raw_scale`/`raw_zero_point`
+  and counts frozen `StaticQuantizer` leaves and `base_scale` as `0`), `materialize_weight_deterministic`,
+  `canonical_quantized_bytes`, and `extract_quantization_fingerprint` (treating standalone activation quantizers as
+  `is_leaf` nodes with structural headers, appending child array byte chunks strictly in
+  `canonical_quantized_bytes(..., include_values=True)` while keeping `extract_quantization_fingerprint` purely
+  structural).
 - `[factory.py:build_model_variant]`:
   `build_model_variant(model_cls, registry, variant, *, pretrained=False, inference_mode=True, key=None, deepcopy_cfg=False, pretrained_identifiers=None, pretrained_label=None, allow_pretrained_overrides=True, dtype=None, device=None, ignore_mismatched_head=False, verify=None, revision=None, limits=None, **overrides)`.
   - It builds `model_cls(**(base_cfg | variant_cfg | overrides), key=key)`, where `registry[variant]` is the pair
@@ -99,16 +100,16 @@ its submodule.
     `meristax.serialization._load_built` with that identifier, `inference_mode` and the loading options (`dtype`,
     `device`, `ignore_mismatched_head`, `verify`, `revision`, `limits`); weights resolve only through
     `_hub.pinned_source`, never a local path. `pretrained_label` names the family in the pretrained error messages.
-- `[paths.py]`: `path_to_str`/`str_to_path` (the dotted path strings of selectors and bundles), `is_path_prefix`,
-  `tensor_name` (a checkpoint tensor name from a JAX key path), `named_arrays(tree, prefix=())` (every array leaf by
-  tensor name), `state_index_paths(model)`, `state_arrays(paths, state)` and `bind_state(paths, state, arrays)` (an
-  `eqx.nn.State` stored as `{tensor_name(StateIndex path + subpath): array}` and bound back), `require_state` (the
-  `TypeError` check the others share, which `serialization.py` runs before fetching), `is_state_index`,
-  `static_table(method)` (a `property` wrapper evaluating a static-config table under `jax.ensure_compile_time_eval()`
-  so compiled and exported graphs hold the table as a constant without storing it as a leaf), and
-  `computed_value_settings(model)`, which lists the static fields of modules declaring `_has_computed_tables` for
-  identity hashes. `meristax.finetune.paths` re-exports the path helpers. `serialization.py`,
-  `finetune/serialization.py`, `finetune/peft/_compat.py` and `vision/_encoder_identity.py` use it.
+- `[paths.py]`: `path_to_str`/`str_to_path` (the dotted path strings of selectors and bundles),
+  `get_at_path(tree, path)`, `is_path_prefix`, `tensor_name` (a checkpoint tensor name from a JAX key path),
+  `named_arrays(tree, prefix=())` (every array leaf by tensor name), `state_index_paths(model)`,
+  `state_arrays(paths, state)` and `bind_state(paths, state, arrays)` (an `eqx.nn.State` stored as
+  `{tensor_name(StateIndex path + subpath): array}` and bound back), `require_state` (the `TypeError` check the others
+  share, which `serialization.py` runs before fetching), `is_state_index`, `static_table(method)` (a `property` wrapper
+  evaluating a static-config table under `jax.ensure_compile_time_eval()` so compiled and exported graphs hold the table
+  as a constant without storing it as a leaf), and `computed_value_settings(model)`, which lists the static fields of
+  modules declaring `_has_computed_tables` for identity hashes. `meristax.finetune.paths` re-exports the path helpers.
+  `serialization.py`, `finetune/serialization.py`, `finetune/peft/_compat.py` and `vision/_encoder_identity.py` use it.
 - `[tags.py:resolve_tagger]`: taggers may receive `leaf=None`, for a module that computes tables, when identity hashes
   ask whether it belongs to the head; they must then decide from the path alone.
 - `[intermediates.py:intermediate_indices]`:

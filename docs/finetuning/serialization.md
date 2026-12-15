@@ -225,7 +225,7 @@ Limits protect the reader; they do not establish where a checkpoint came from. C
 
 ## Quantized bases and PEFT deltas
 
-Delta bundles also work on frozen `lignax.QArray` bases (QLoRA, QDoRA, and LoftQ):
+Delta bundles also work on frozen `lignax.QArray` bases (QLoRA, QDoRA, LoftQ, and CLoQ):
 
 - `save_delta` records `lineage.quantization_fingerprint` from the base model's quantized weights (excluding
   `compute_dtype`) and marks the bundle non-mergeable (`metadata["mergeable"] is False`). `load_delta` verifies
@@ -233,6 +233,6 @@ Delta bundles also work on frozen `lignax.QArray` bases (QLoRA, QDoRA, and LoftQ
   mismatch (including float-vs-quantized mismatches).
 - Quantized models still carrying PEFT wrappers cannot be saved directly with `save_model`; save the adapter delta with
   `save_delta`, and save the stripped quantized base (`mxft.strip_lora(model)`) with `save_model` when needed (for
-  example LoftQ with `num_iters >= 2`, whereas `num_iters == 1` shares the standard quantized base).
+  example CLoQ, or LoftQ with `num_iters >= 2`, whereas `num_iters == 1` shares the standard quantized base).
 
 See the [quantization guide](../quantization.md#loftq-initialization) for the full QLoRA and LoftQ save/reload flow.

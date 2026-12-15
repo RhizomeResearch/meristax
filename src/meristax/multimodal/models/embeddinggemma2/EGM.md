@@ -40,6 +40,9 @@ with `O(M)` masked soft-token compaction and prefix-sum splicing, and a single s
   `("input_proj",)`), and `AudioRelPositionalEncoding` (`_has_computed_tables = True`, `@static_table`).
 - `EmbeddingGemma2TextModel(...)` and `truncate_embeddings(embeddings, dim, *, allowed_dims=(128, 256, 512, 768))`
   [text.py:EmbeddingGemma2TextModel, text.py:truncate_embeddings].
+- `TextMLP` and `VisionMLP` declare `_quant_scale_bridges()` from `up` to `down`, so that scale migration in
+  `meristax.quantize` can move scales between them; `gate` feeds the activation and is left out \[text.py:TextMLP,
+  vision.py:VisionMLP\].
 
 ## Invariants
 

@@ -164,8 +164,8 @@ See [serialization](serialization.md) for bundle contents, lineage checks, and s
 ## QLoRA, QDoRA, and LoftQ
 
 To train LoRA or DoRA adapters on top of a frozen 4-bit `lignax.QArray` backbone, quantize the model with
-`meristax.quantize` (`mxq`), apply `apply_lora` / `apply_dora` (or joint SVD initialization via `mxq.apply_loftq`), and
-run forward passes through `mxq.call_resolved`:
+`meristax.quantize` (`mxq`), apply `apply_lora` / `apply_dora` (or initialize adapters that cancel part of the rounding
+error, with `mxq.apply_loftq` or `mxq.apply_cloq`), and run forward passes through `mxq.call_resolved`:
 
 ```python
 import lignax
@@ -184,4 +184,4 @@ assert qlora_out.shape == (10,)
 `DoRAConfig(norm_impl="auto")` (the default) switches to factored row norms on `QArray` bases so QDoRA stays memory
 efficient under `mxq.call_resolved(..., checkpoint=True)`. Merging adapters into a frozen `QArray` base raises
 `ValueError`; save quantized adapters as deltas with `mxft.save_delta`. See the [quantization guide](../quantization.md)
-for QAT, QDoRA, LoftQ, and packed quantized checkpoints.
+for QAT, QDoRA, LoftQ, CLoQ, and packed quantized checkpoints.

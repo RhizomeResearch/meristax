@@ -1,10 +1,11 @@
-"""Modality-agnostic ``lignax.QuantPlan`` construction for Equinox models."""
+"""Modality-agnostic ``lignax.QuantPlan`` construction for Equinox models, and plain rounding."""
 
 from __future__ import annotations
 
 import dataclasses
-import glob
+import functools
 from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 import equinox as eqx
@@ -12,15 +13,14 @@ import jax
 import jax.numpy as jnp
 import jax.tree_util as jtu
 import lignax
-import lignax.errors
-import lignax.paths
+from jax.typing import DTypeLike
 
 from meristax.core._quantize import (
     evaluate_tagger,
     has_quantized_weights,
     is_peft_wrapper,
+    is_qarray,
 )
-from meristax.core.layers.ffn import WeightNormLinear
 from meristax.core.parameters import _module_tags
 from meristax.core.tags import (
     Tagger,
@@ -31,6 +31,13 @@ from meristax.core.tags import (
 
 if TYPE_CHECKING:
     from meristax.finetune.config import TargetSpec
+
+# Both store their kernel as ``(out, in / groups, *spatial)`` and read channels-first inputs.
+CONV_TYPES = (eqx.nn.Conv, eqx.nn.ConvTranspose)
+PROJECTION_TYPES = (eqx.nn.Linear, *CONV_TYPES)
+
+# One scale per tensor fits any shape, so a plan for this spec depends on its filters alone.
+ANY_SHAPE_SPEC = lignax.presets.a8_per_tensor
 
 _ALWAYS_EXCLUDED_TAGS: frozenset[str] = frozenset(
     {
@@ -68,7 +75,7 @@ _EXCLUDED_TAG_PREFIXES: tuple[str, ...] = (
 )
 
 
-def _is_excluded_by_tags(
+def is_excluded_by_tags(
     tags: frozenset[str],
     *,
     include_head: bool,
@@ -89,7 +96,7 @@ def _is_excluded_by_tags(
     return None
 
 
-def _adapt_conv_spec(spec: lignax.QSpec, ndim: int) -> lignax.QSpec | None:
+def adapt_conv_spec(spec: lignax.QSpec, ndim: int) -> lignax.QSpec | None:
     """Adapt linear per-channel granularity for ``ndim > 2`` Conv weights, or return ``None`` to skip."""
 
     for level in spec.encoding.scales:
@@ -116,18 +123,69 @@ def _adapt_conv_spec(spec: lignax.QSpec, ndim: int) -> lignax.QSpec | None:
     return spec
 
 
-def _escape_lignax_path(canonical_path: str) -> str:
-    segments = lignax.paths.split_unescaped_dots(canonical_path)
-    return ".".join(glob.escape(segment) for segment in segments)
+@functools.partial(jax.jit, static_argnames=("spec", "compute_dtype"))
+def round_to_nearest(
+    weight: jax.Array, spec: lignax.QSpec, *, compute_dtype: DTypeLike | None = None
+) -> lignax.QArray:
+    """Quantize *weight* on its own, also if *spec* has a learned or fixed range.
+
+    ``lignax.quantize`` rejects those. Here they start from the range of the weight. A
+    weight that is not finite gets scales that are not finite either.
+    """
+    params = lignax.calibrate.estimate_scales(weight, spec)
+    return params.quantize(weight, spec, compute_dtype=compute_dtype)
 
 
-def _is_float_weight_leaf(leaf: Any) -> bool:
+@functools.partial(jax.jit, static_argnums=1)
+def dequantize(weights: Any, dtype: DTypeLike | None = None) -> Any:
+    """Return the weights of a PyTree in *dtype*, by default the one a model computes in.
+
+    This is a program of its own, because XLA may skip the rounding to bfloat16 in one that
+    converts back to float32, and because reading 2-bit codes in a program that reduces them
+    can give wrong results on CUDA.
+    """
+    return jax.tree.map(lambda q: q.dequantize(dtype), weights, is_leaf=is_qarray)
+
+
+def as_rows(weight: jax.Array) -> jax.Array:
+    """Return one float32 row per output, like the input vectors that it multiplies."""
+    return weight.reshape(weight.shape[0], -1).astype(jnp.float32)
+
+
+def exact_path_plan(
+    selected: Iterable[tuple[str, lignax.QSpec]],
+) -> lignax.QuantPlan:
+    """Build a plan matching exactly the *selected* leaf paths, with one rule per spec."""
+    grouped: list[tuple[lignax.QSpec, list[lignax.Pattern]]] = []
+    for path, spec in selected:
+        pattern = lignax.Pattern(lignax.paths.escape_glob_path(path))
+        for existing_spec, patterns in grouped:
+            if existing_spec == spec:
+                patterns.append(pattern)
+                break
+        else:
+            grouped.append((spec, [pattern]))
+
+    return lignax.QuantPlan(
+        rules=tuple(
+            lignax.Rule(
+                predicate=patterns[0]
+                if len(patterns) == 1
+                else lignax.Or(tuple(patterns)),
+                spec=spec,
+            )
+            for spec, patterns in grouped
+        )
+    )
+
+
+def is_float_weight_leaf(leaf: Any) -> bool:
     if not isinstance(leaf, (jax.Array, jax.ShapeDtypeStruct)):
         return False
     return bool(jnp.issubdtype(leaf.dtype, jnp.floating))
 
 
-def _resolve_target_owners(
+def resolve_target_owners(
     model: eqx.Module,
     target: TargetSpec,
     resolved_tagger: Tagger | None,
@@ -143,6 +201,38 @@ def _resolve_target_owners(
         allow_empty=True,
     )
     return frozenset(resolved_targets.paths)
+
+
+def count_reasons(reasons: Iterable[str]) -> str:
+    """Summarize *reasons*, which may be counted already, as ``name=count`` pairs."""
+    counts = sorted(Counter(reasons).items())
+    return ", ".join(f"{name}={count}" for name, count in counts)
+
+
+def describe_unselected(reasons: Mapping[str, str]) -> list[str]:
+    """Return the line of a summary about weights that no plan selects, if there are any."""
+    if not reasons:
+        return []
+    counts = count_reasons(reasons.values())
+    return [f"weights left in float by the settings: {len(reasons)} ({counts})"]
+
+
+def weight_leaves(
+    model: Any,
+) -> Iterator[tuple[jtu.KeyPath, str, jax.Array, tuple[Any, ...]]]:
+    """Yield each float ``weight`` of a module of *model*, as ``iter_tree_leaves`` does.
+
+    Vectors, such as the scales of a norm, are no candidates for quantization.
+    """
+    for key_path, path, leaf, ancestors in lignax.paths.iter_tree_leaves(model):
+        if (
+            ancestors
+            and is_float_weight_leaf(leaf)
+            and leaf.ndim > 1
+            and isinstance(key_path[-1], jtu.GetAttrKey)
+            and key_path[-1].name == "weight"
+        ):
+            yield key_path, path, leaf, ancestors
 
 
 def weight_plan(
@@ -168,7 +258,31 @@ def weight_plan(
         ValueError: If *min_in_features* is not a positive integer, *model* already holds
             quantized nodes, or zero weights survive filtering.
     """
+    plan, _ = select_weights(
+        model,
+        spec,
+        target=target,
+        min_in_features=min_in_features,
+        allow_conv=allow_conv,
+        include_head=include_head,
+        include_embeddings=include_embeddings,
+        tagger=tagger,
+    )
+    return plan
 
+
+def select_weights(
+    model: eqx.Module,
+    spec: lignax.QSpec,
+    *,
+    target: TargetSpec | None,
+    min_in_features: int,
+    allow_conv: bool,
+    include_head: bool,
+    include_embeddings: bool,
+    tagger: Tagger | None,
+) -> tuple[lignax.QuantPlan, dict[str, str]]:
+    """Return :func:`weight_plan`, and why each of the other :func:`weight_leaves` is out."""
     if type(min_in_features) is not int or min_in_features < 1:
         raise ValueError(
             f"min_in_features must be an int >= 1, got {min_in_features!r}."
@@ -184,114 +298,92 @@ def weight_plan(
     resolved_tagger = resolve_tagger(model, tagger)
     effective_tagger = resolved_tagger or canonical_tags_for_path
     target_owners: frozenset[tuple[str | int, ...]] | None = (
-        _resolve_target_owners(model, target, resolved_tagger)
+        resolve_target_owners(model, target, resolved_tagger)
         if target is not None
         else None
     )
 
-    reasons: Counter[str] = Counter()
-    grouped: list[tuple[lignax.QSpec, list[str]]] = []
+    reasons: dict[str, str] = {}
+    selected: list[tuple[str, lignax.QSpec]] = []
 
-    def _add_path(rule_spec: lignax.QSpec, escaped_path: str) -> None:
-        for existing_spec, paths in grouped:
-            if existing_spec == rule_spec:
-                paths.append(escaped_path)
-                return
-        grouped.append((rule_spec, [escaped_path]))
-
-    for key_path, canonical_path, leaf, ancestors in lignax.paths.iter_tree_leaves(
-        model
-    ):
-        if not _is_float_weight_leaf(leaf):
-            continue
-        if (
-            not key_path
-            or not isinstance(key_path[-1], jtu.GetAttrKey)
-            or key_path[-1].name != "weight"
-            or not ancestors
-        ):
-            continue
+    for key_path, path, leaf, ancestors in weight_leaves(model):
         if any(is_peft_wrapper(ancestor) for ancestor in ancestors):
-            reasons["peft_wrapper"] += 1
+            reasons[path] = "peft_wrapper"
             continue
 
         owner = ancestors[-1]
-        if isinstance(owner, WeightNormLinear):
-            reasons["unsupported_module"] += 1
-            continue
-
         if isinstance(owner, eqx.nn.Linear):
             in_features = int(owner.in_features)
             is_conv = False
-        elif isinstance(owner, (eqx.nn.Conv, eqx.nn.ConvTranspose)):
+        elif isinstance(owner, CONV_TYPES):
             if not allow_conv:
-                reasons["conv_disabled"] += 1
+                reasons[path] = "conv_disabled"
                 continue
             in_features = int(owner.in_channels)
             is_conv = True
         else:
-            reasons["non_projection"] += 1
+            reasons[path] = "non_projection"
             continue
 
         tags = _module_tags(model, key_path) | evaluate_tagger(
             model, key_path_to_path(key_path), leaf, effective_tagger
         )
-        excluded_reason = _is_excluded_by_tags(
+        excluded_reason = is_excluded_by_tags(
             tags,
             include_head=include_head,
             include_embeddings=include_embeddings,
         )
         if excluded_reason is not None:
-            reasons[excluded_reason] += 1
+            reasons[path] = excluded_reason
             continue
 
         if target_owners is not None:
             owner_path = key_path_to_path(key_path[:-1])
             if owner_path not in target_owners:
-                reasons["target_mismatch"] += 1
+                reasons[path] = "target_mismatch"
                 continue
 
         if in_features < min_in_features:
-            reasons["min_in_features"] += 1
+            reasons[path] = "min_in_features"
             continue
 
         adapted_spec: lignax.QSpec | None = spec
         if is_conv and len(leaf.shape) > 2:
-            adapted_spec = _adapt_conv_spec(spec, len(leaf.shape))
+            adapted_spec = adapt_conv_spec(spec, len(leaf.shape))
             if adapted_spec is None:
-                reasons["conv_spatial_block"] += 1
+                reasons[path] = "conv_spatial_block"
                 continue
 
         try:
             adapted_spec.encoding.layout(tuple(leaf.shape), leaf.dtype)
         except (TypeError, ValueError):
-            reasons["incompatible_layout"] += 1
+            reasons[path] = "incompatible_layout"
             continue
 
-        escaped = _escape_lignax_path(
-            canonical_path or lignax.errors.format_key_path(key_path)
-        )
-        _add_path(adapted_spec, escaped)
+        selected.append((path, adapted_spec))
 
-    if not grouped:
-        summary = (
-            ", ".join(f"{name}={count}" for name, count in sorted(reasons.items()))
-            or "no projection weights found"
-        )
+    if not selected:
+        summary = count_reasons(reasons.values()) or "no projection weights found"
         raise ValueError(f"weight_plan matched 0 weights ({summary}).")
 
-    rules = tuple(
-        lignax.Rule(
-            predicate=(
-                lignax.Pattern(paths[0])
-                if len(paths) == 1
-                else lignax.Or(tuple(lignax.Pattern(path) for path in paths))
-            ),
-            spec=rule_spec,
-        )
-        for rule_spec, paths in grouped
-    )
-    return lignax.QuantPlan(rules=rules)
+    return exact_path_plan(selected), reasons
 
 
-__all__ = ["weight_plan"]
+__all__ = [
+    "ANY_SHAPE_SPEC",
+    "CONV_TYPES",
+    "PROJECTION_TYPES",
+    "adapt_conv_spec",
+    "as_rows",
+    "count_reasons",
+    "dequantize",
+    "describe_unselected",
+    "exact_path_plan",
+    "is_excluded_by_tags",
+    "is_float_weight_leaf",
+    "resolve_target_owners",
+    "round_to_nearest",
+    "select_weights",
+    "weight_leaves",
+    "weight_plan",
+]

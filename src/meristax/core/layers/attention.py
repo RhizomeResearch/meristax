@@ -11,7 +11,11 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from meristax.core._prng import split_for_mode
 from meristax.core.layers._apply import _apply_linear, _apply_module_last_dim
-from meristax.core.layers._quantize import AttentionActQuant, _apply_act_quant
+from meristax.core.layers._quantize import (
+    AttentionActQuant,
+    QuantScaleBridges,
+    _apply_act_quant,
+)
 from meristax.core.layers._registry import make_get, make_register
 from meristax.core.layers.activation import get_act
 from meristax.core.layers.dropout import DropPathAdd, split_drop_path
@@ -97,6 +101,13 @@ def _check_cudnn_act_quant(act_quant: AttentionActQuant | None) -> None:
             "quantization (act_quant); switch back to XLA via "
             "`with_attention_implementation(model, 'xla')`."
         )
+
+
+def _quantizes_attended_values(act_quant: AttentionActQuant | None) -> bool:
+    """Whether a quantizer acts on the values or on the probabilities weighting them."""
+    return act_quant is not None and (
+        act_quant.v is not None or act_quant.probs is not None
+    )
 
 
 def _validate_chunked_probs_quantizer(
@@ -667,6 +678,11 @@ class Attention(eqx.Module):
         self.proj_drop = eqx.nn.Dropout(proj_drop)
         self.act_quant = None
 
+    def _quant_scale_bridges(self) -> QuantScaleBridges:
+        if _quantizes_attended_values(self.act_quant):
+            return ()
+        return (("qkv", ("proj",), (2 * self.dim, 3 * self.dim)),)
+
     def __call__(
         self,
         x: Float[Array, "... seqlen dim"],
@@ -811,6 +827,11 @@ class CrossAttention(eqx.Module):
     @property
     def head_dim(self) -> int:
         return self.internal_dim // self.num_heads
+
+    def _quant_scale_bridges(self) -> QuantScaleBridges:
+        if _quantizes_attended_values(self.act_quant):
+            return ()
+        return (("v", ("proj",), None),)
 
     def __call__(
         self,

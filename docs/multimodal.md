@@ -309,10 +309,13 @@ retrieval, image-caption, audio, and pre-decoded video datasets. Use explicit pa
 `audio_pad_multiple=128`) and fixed vision soft-token budgets so XLA reuses a small set of compiled executables across
 batches:
 
-```python docs-test:network docs-test:requires=datasets,tokenizers,PIL
+```python docs-test:network docs-test:requires=datasets,tokenizers,PIL,soundfile
+import io
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import soundfile
 from datasets import Audio, load_dataset
 
 import meristax.multimodal.models as mxmm
@@ -363,20 +366,26 @@ img_examples = [
 img_batch = jax.tree.map(jnp.asarray, collate_inputs(img_examples, text_pad_multiple=64))
 img_embeddings = encode_batch(eg2_model, img_batch)
 
-# 3. Audio dataset (decode to 16 kHz mono float arrays via datasets.Audio)
+# 3. Audio dataset. `datasets` 4 and later decode audio with `torchcodec`, which needs PyTorch and FFmpeg.
+# With `decode=False`, `soundfile` can decode the bytes instead. These clips are 16 kHz mono.
 aud_ds = (
     load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation", streaming=True)
-    .cast_column("audio", Audio(sampling_rate=16_000))
+    .cast_column("audio", Audio(decode=False))
 )
 aud_rows = list(aud_ds.take(2))
+waveforms = []
+for row in aud_rows:
+    waveform, sampling_rate = soundfile.read(io.BytesIO(row["audio"]["bytes"]), dtype="float32")
+    assert sampling_rate == 16_000
+    waveforms.append(waveform)
 aud_examples = [
     prepare_input(
         text=f"<|audio|> {row['text']}",
-        audio=row["audio"]["array"],
+        audio=waveform,
         audio_pad_multiple=128,
         tokenizer=tokenizer,
     )
-    for row in aud_rows
+    for row, waveform in zip(aud_rows, waveforms)
 ]
 # Cast audio features to bfloat16 on the host before transfer to halve PCIe bytes.
 aud_batch = jax.tree.map(
@@ -396,7 +405,7 @@ decoded_video_clips = [
     {
         "frames": [img_rows[1]["image"].convert("RGB"), img_rows[1]["image"].convert("RGB")],
         "timestamps_s": [0.0, 1.0],
-        "audio": aud_rows[0]["audio"]["array"],  # optional 16 kHz mono soundtrack
+        "audio": waveforms[0],  # optional 16 kHz mono soundtrack
         "caption": "audio-visual clip",
     },
 ]

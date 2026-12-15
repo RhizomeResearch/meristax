@@ -63,6 +63,14 @@ names that are not re-exported there.
 - `[_quantize.py:AttentionActQuant]` (re-exported in `meristax.core.layers.__all__`): `lignax`-free 4-field `eqx.Module`
   (`_is_attention_act_quant = True`, `q`/`k`/`v`/`probs` tagged `"quant.activation"` + `"quant.activation.<site>"`,
   defaulting to `None`). Rejects all-`None` `(q, k, v, probs)` and forward `rounding == "stochastic"` (`ValueError`).
+- `[_quantize.py:QuantScaleBridges]` (not re-exported): result type of the optional method `_quant_scale_bridges()`,
+  with which a module tells `meristax.quantize` that a positive scale per channel can move between two of its own
+  projections without changing its output. Each entry is `(upstream, (downstream, ...), (start, stop) | None)`, where
+  the slice names the rows of the upstream projection, or `None` all of them. A subclass that overrides a method of the
+  declaring class has no bridge until it defines the hook again. `Attention` (value rows of `qkv` to `proj`) and
+  `CrossAttention` (`v` to `proj`) declare one unless `act_quant` quantizes `v` or `probs`
+  `[attention.py:_quantizes_attended_values]`; `SwiGlu` declares `w2` to `w3`, and `SwiGluFused` the second half of
+  `w12` to `w3`, because the first half feeds the SiLU gate.
 - `[_quantize.py:_quantize_attention_operands]`, `[_quantize.py:_quantize_attention_probs]` (not re-exported): apply
   `act_quant.{q,k,v}` and `act_quant.probs` (with an optional `valid_mask`) and return their inputs unchanged when
   `act_quant is None`. Attention layers with their own bodies (`meristax.vision.layers`, `meristax.tabular.layers`,

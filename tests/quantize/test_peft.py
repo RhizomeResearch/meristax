@@ -1343,20 +1343,9 @@ def test_activation_quantization_qlora_qdora_lifecycle_and_loftq(tmp_path: Path)
     )
     assert jnp.allclose(out_mk_f, out_mk_t, atol=1e-5)
 
-    # apply_loftq stale pre-ActQuantized plan raises actionable error; rebuilt plan succeeds
-    stale_w_plan = mxq.weight_plan(vit, nf4, min_in_features=16)
-    with pytest.raises(ValueError, match="Rebuild weight_plan"):
-        mxq.apply_loftq(
-            vit_act,
-            stale_w_plan,
-            LoRAConfig(rank=4, target=qkv_target),
-            svd="full",
-            key=jr.PRNGKey(78),
-        )
-    fresh_w_plan = mxq.weight_plan(vit_act, nf4, min_in_features=16)
     loftq_act = mxq.apply_loftq(
         vit_act,
-        fresh_w_plan,
+        mxq.weight_plan(vit_act, nf4, min_in_features=16),
         LoRAConfig(rank=4, target=qkv_target),
         svd="full",
         key=jr.PRNGKey(78),

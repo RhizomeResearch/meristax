@@ -12,9 +12,13 @@ coverage.
 module, and tests of top-level modules (serialization, catalog, registry, utilities, pretrained metadata, documentation
 snippets, distribution, package metadata, upstream reference parity) sit directly in `tests/`. Cross-cutting export
 checks over every model family (ONNX export, PRNG-free inference) live in `interop/`. Shared helpers are imported from
-`support/` (`support.optional`, `support.pathlike`, `support.jaxpr`), the model, layer, and fine-tuning inventories from
-`cases/`, and checked-in fixtures are read from `data/`. Every test directory is a package, and fine-tuning fixtures
-import as `finetune.fixtures`.
+`support/` (`support.optional`, `support.pathlike`, `support.jaxpr`, `support.random_models`), the model, layer, and
+fine-tuning inventories from `cases/`, and checked-in fixtures are read from `data/`. Every test directory is a package,
+and fine-tuning fixtures import as `finetune.fixtures`.
+
+Tests that need some values, but not those of an initializer, take them from `support.random_models`: `normal` draws
+inputs, and `random_module` and `random_model_case` fill a module or a tiny production model. They use NumPy, while each
+initializer and each new shape of `jax.random.normal` compiles a program of its own, in every worker.
 
 ## Test tiers
 

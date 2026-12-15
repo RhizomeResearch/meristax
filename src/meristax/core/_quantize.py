@@ -306,7 +306,9 @@ def logical_weight_shape(weight: Any) -> tuple[int, ...]:
         require_unpacked_qarray(weight)
         return tuple(int(dim) for dim in weight.logical_shape)
     if is_fake_quantized(weight):
-        weight._check_integrity()
+        import lignax
+
+        lignax.validate_node_integrity(weight)
         return tuple(int(dim) for dim in weight.weight.shape)
     if isinstance(weight, (jax.Array, jax.ShapeDtypeStruct)):
         return tuple(int(dim) for dim in weight.shape)
@@ -327,7 +329,9 @@ def logical_weight_dtype(weight: Any) -> jnp.dtype:
     if is_fake_quantized(weight):
         if weight.compute_dtype:
             return jnp.dtype(weight.compute_dtype)
-        weight._check_integrity()
+        import lignax
+
+        lignax.validate_node_integrity(weight)
         return jnp.dtype(weight.weight.dtype)
     if isinstance(weight, (jax.Array, jax.ShapeDtypeStruct)):
         return jnp.dtype(weight.dtype)
@@ -363,13 +367,15 @@ def _try_get_path(root: Any, path: Path) -> Any:
 
 
 def strip_act_quant_layer_path(root: Any, path: Path) -> Path:
-    """Remove ``'layer'`` segments immediately beneath ``ActQuantized`` wrappers."""
+    """Remove ``'layer'`` segments beneath ``ActQuantized`` and resolution wrappers."""
     if "layer" not in path:
         return path
     node: Any = root
     stripped: list[str | int] = []
     for part in path:
-        if part == "layer" and is_act_quant_wrapper(node):
+        if part == "layer" and (
+            is_act_quant_wrapper(node) or is_resolution_wrapper(node)
+        ):
             node = _step_path(node, part)
             continue
         stripped.append(part)
@@ -581,12 +587,12 @@ def _canonical_array_bytes(arr: Any) -> bytes:
 def canonical_quantized_bytes(node: Any, *, include_values: bool) -> bytes:
     """Encode a ``QArray`` or ``FakeQuantized`` node into canonical length-framed bytes."""
 
-    import lignax.errors
+    import lignax
 
     arrays: list[Any] = []
     if is_qarray(node):
         require_unpacked_qarray(node)
-        node._check_integrity()
+        lignax.validate_node_integrity(node)
         header: dict[str, Any] = {
             "kind": "qarray",
             "encoding": node.encoding.to_dict(),
@@ -595,7 +601,7 @@ def canonical_quantized_bytes(node: Any, *, include_values: bool) -> bytes:
         if include_values:
             arrays = [leaf for _, leaf in jtu.tree_leaves_with_path(node)]
     elif is_fake_quantized(node):
-        node._check_integrity()
+        lignax.validate_node_integrity(node)
         spec_dict = node.quantizer.spec.to_dict()
         quantizer_leaves = jtu.tree_leaves_with_path(node.quantizer)
         header = {
@@ -608,7 +614,7 @@ def canonical_quantized_bytes(node: Any, *, include_values: bool) -> bytes:
             ],
             "leaves": [
                 [
-                    lignax.errors.format_key_path(kp),
+                    lignax.paths.key_path_to_str(kp),
                     [int(dim) for dim in leaf.shape],
                     str(jnp.dtype(leaf.dtype)),
                 ]
@@ -618,8 +624,7 @@ def canonical_quantized_bytes(node: Any, *, include_values: bool) -> bytes:
         if include_values:
             arrays = [node.weight, *(leaf for _, leaf in quantizer_leaves)]
     elif is_activation_quantizer(node):
-        if hasattr(node, "_check_integrity"):
-            node._check_integrity()
+        lignax.validate_node_integrity(node)
         quantizer_leaves = jtu.tree_leaves_with_path(node)
         header = {
             "kind": "activation_quantizer",
@@ -627,7 +632,7 @@ def canonical_quantized_bytes(node: Any, *, include_values: bool) -> bytes:
             "spec": node.spec.to_dict(),
             "leaves": [
                 [
-                    lignax.errors.format_key_path(kp),
+                    lignax.paths.key_path_to_str(kp),
                     [int(dim) for dim in leaf.shape],
                     str(jnp.dtype(leaf.dtype)),
                 ]
@@ -673,14 +678,14 @@ def extract_quantization_fingerprint(
     if not quantized_nodes:
         return None
 
-    import lignax.errors
+    import lignax
 
     entries: list[dict[str, Any]] = []
     for key_path, leaf in quantized_nodes:
-        path_str = lignax.errors.format_key_path(key_path)
+        path_str = lignax.paths.key_path_to_str(key_path)
         if is_qarray(leaf):
             require_unpacked_qarray(leaf)
-            leaf._check_integrity(path=path_str)
+            lignax.validate_node_integrity(leaf, path=path_str)
             entry: dict[str, Any] = {
                 "path": path_str,
                 "kind": "qarray",
@@ -691,7 +696,7 @@ def extract_quantization_fingerprint(
                 entry["compute_dtype"] = str(leaf.compute_dtype)
             entries.append(entry)
         elif is_fake_quantized(leaf):
-            leaf._check_integrity(path=path_str)
+            lignax.validate_node_integrity(leaf, path=path_str)
             entry = {
                 "path": path_str,
                 "kind": "fake_quantized",
@@ -704,8 +709,7 @@ def extract_quantization_fingerprint(
                 entry["compute_dtype"] = str(leaf.compute_dtype)
             entries.append(entry)
         else:
-            if hasattr(leaf, "_check_integrity"):
-                leaf._check_integrity(path=path_str)
+            lignax.validate_node_integrity(leaf, path=path_str)
             quantizer_leaves = jtu.tree_leaves_with_path(leaf)
             entry = {
                 "path": path_str,
@@ -714,7 +718,7 @@ def extract_quantization_fingerprint(
                 "spec": leaf.spec.to_dict(),
                 "leaves": [
                     [
-                        lignax.errors.format_key_path(kp),
+                        lignax.paths.key_path_to_str(kp),
                         [int(dim) for dim in arr.shape],
                         str(jnp.dtype(arr.dtype)),
                     ]

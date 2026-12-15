@@ -23,10 +23,12 @@ to its rights holders and is not covered by Meristax's licenses.*
   TabPFN-3, and T0, downloaded on demand with pinned digests ([pretrained models](docs/pretrained.md)).
 - **Segmentation.** EoMT and PMT mask transformers, query-segmentation losses, and SAM 3.1 concept segmentation,
   interactive prompts, and video tracking ([segmentation](docs/segmentation.md), [SAM 3.1](docs/sam3.md)).
-- **Quantization (W8A8/W4A8, Calibration, QAT, QLoRA, QDoRA, LoftQ).** Declarative `lignax` weight and activation plans
-  (`meristax.quantize`), streaming O(1)-memory activation calibration, per-layer rematerialized resolution,
-  learned-scale QAT and fixed-code tuning, QLoRA/QDoRA/LoftQ adapters, and host-streamed packed `safetensors`
-  checkpoints ([quantization](docs/quantization.md)).
+- **Quantization (PTQ, W8A8/W4A8, QAT, QLoRA, QDoRA, LoftQ, CLoQ).** Post-training quantization in one call
+  (`meristax.quantize.quantize_ptq`), with GPTQ, scale migration, mixed precision, learned rounding, and models larger
+  than the GPU. Also declarative `lignax` weight and activation plans, streaming O(1)-memory activation calibration,
+  per-layer rematerialized resolution, learned-scale QAT and fixed-code tuning, QLoRA/QDoRA/LoftQ/CLoQ adapters, and
+  host-streamed packed `safetensors` checkpoints ([quantization](docs/quantization.md),
+  [calibration data](docs/calibration.md)).
 - **Fine-tuning on any Equinox model.** Trainability plans, layer-wise learning-rate decay, LoRA, DoRA, adapters,
   prompts and other PEFT methods, heads and probes, regularizers, model merging, and delta checkpoints
   ([fine-tuning](docs/finetuning/index.md)).
@@ -141,6 +143,29 @@ backbone = meristax.from_pretrained("dinov3_vits16_pretrain_lvd1689m", dtype=jnp
 text_encoder = meristax.from_pretrained("RhizomeResearch/tips-vits14-hr", subfolder="text")
 ```
 
+Post-training quantization needs a few example inputs and no training. This stores the DINOv2 weights in 4 bits, which
+shrinks the model from 84 MiB to 13 MiB (see the [measured quality](docs/quantization.md#measured-results)):
+
+```python docs-test:network
+import equinox as eqx
+import lignax
+import meristax.quantize as mxq
+
+forward = eqx.filter_jit(lambda m, images: jax.vmap(lambda x: m(x, inference=True))(images))
+images = jr.normal(jr.key(0), (32, 3, 518, 518))  # use about 128 real images
+batches = [(images[i : i + 8],) for i in range(0, 32, 8)]
+w4_model, report = mxq.quantize_ptq(dinov2, forward, batches, weights=lignax.presets.w4_per_channel)
+print(report.summary())
+
+
+@eqx.filter_jit
+def embed(model, images):
+    return mxq.call_resolved(model, lambda m: forward(m, images))
+
+
+embeddings = embed(w4_model, images[:4])
+```
+
 [Getting started](docs/getting-started.md) covers these conventions in depth.
 
 ## Documentation
@@ -150,7 +175,7 @@ text_encoder = meristax.from_pretrained("RhizomeResearch/tips-vits14-hr", subfol
 | Start here     | [Documentation index](docs/index.md), [Getting started](docs/getting-started.md), [Pretrained models](docs/pretrained.md)                                                                                                                            |
 | Modalities     | [Vision](docs/vision.md), [Segmentation](docs/segmentation.md), [SAM 3.1](docs/sam3.md), [Language](docs/language.md), [Audio](docs/audio.md), [Multimodal](docs/multimodal.md), [Tabular](docs/tabular.md), [time-series guide](docs/timeseries.md) |
 | Fine-tuning    | [Overview](docs/finetuning/index.md), [Tutorial](docs/finetuning/tutorial.md), [PEFT methods](docs/finetuning/peft_methods.md), [Optax](docs/finetuning/with_optax.md), [Auxinax](docs/finetuning/with_auxinax.md)                                   |
-| Infrastructure | [Checkpoints](docs/checkpoints.md), [Quantization](docs/quantization.md), [Customization and registries](docs/customization.md), [Mixed precision](docs/precision.md), [ONNX export](docs/export.md)                                                 |
+| Infrastructure | [Checkpoints](docs/checkpoints.md), [Quantization](docs/quantization.md), [Calibration data](docs/calibration.md), [Customization and registries](docs/customization.md), [Mixed precision](docs/precision.md), [ONNX export](docs/export.md)        |
 | Upgrading      | [v3 migration guide](docs/migration-v3.md) (Equimo 2.x to Meristax 3.0), [v2 migration guide](docs/migration-v2.md), [stability policy](docs/stability.md), [changelog](CHANGELOG.md)                                                                |
 
 ## Contributing

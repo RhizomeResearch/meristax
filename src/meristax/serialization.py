@@ -1864,7 +1864,7 @@ def _validate_quantized_model_for_save(model: Any) -> None:
             act_path = tensor_name(key_path)
             _parse_activation_entry_path(act_path)
             if isinstance(leaf, lignax.StaticQuantizer):
-                leaf._check_integrity()
+                lignax.validate_node_integrity(leaf)
                 if len(leaf.spec.encoding.scales) != 1:
                     raise ValueError(
                         f"StaticQuantizer at {act_path!r} uses multi-level scales, "
@@ -1958,7 +1958,6 @@ def _prepare_quantized_save(
 
 def _validate_activation_manifest(payload: Any, *, label: str) -> _ActivationManifest:
     import lignax
-    import lignax.quantizer
 
     if not isinstance(payload, dict):
         raise ValueError(
@@ -2035,9 +2034,7 @@ def _validate_activation_manifest(payload: Any, *, label: str) -> _ActivationMan
                     f"{label} static activation entry {path!r} has invalid scale_shape {raw_shape!r}."
                 )
             scale_shape = tuple(raw_shape)
-            lignax.quantizer._validate_static_scale_structure(
-                spec.encoding, scale_shape, None, None
-            )
+            lignax.StaticQuantizer.validate_scale_structure(spec.encoding, scale_shape)
             entries[path] = _ActivationEntry(
                 kind="static", spec=spec, scale_shape=scale_shape
             )

@@ -12,7 +12,7 @@ from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray, UInt8
 
 from meristax.core._prng import split_optional_key
 from meristax.core.layers._apply import _apply_linear, _layer_compute_dtype
-from meristax.core.layers._quantize import AttentionActQuant
+from meristax.core.layers._quantize import AttentionActQuant, QuantScaleBridges
 from meristax.core.layers.attention import (
     AttentionImplementation,
     _check_cudnn_act_quant,
@@ -108,6 +108,9 @@ class VisionMLP(eqx.Module):
         self.gate = eqx.nn.Linear(dim, intermediate_size, use_bias=False, key=k1)
         self.up = eqx.nn.Linear(dim, intermediate_size, use_bias=False, key=k2)
         self.down = eqx.nn.Linear(intermediate_size, dim, use_bias=False, key=k3)
+
+    def _quant_scale_bridges(self) -> QuantScaleBridges:
+        return (("up", ("down",), None),)
 
     def __call__(
         self,

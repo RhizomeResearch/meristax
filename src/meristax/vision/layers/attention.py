@@ -13,6 +13,7 @@ from meristax.core._quantize import is_act_quant_wrapper, is_resolution_wrapper
 from meristax.core.layers._apply import _apply_linear, _apply_module_last_dim
 from meristax.core.layers._quantize import (
     AttentionActQuant,
+    QuantScaleBridges,
     _quantize_attention_operands,
     _quantize_attention_probs,
 )
@@ -68,6 +69,13 @@ class MaskedKeyAttention(Attention):
     input subtracted out, so merging the wrapper, which folds that constant
     into the bias, leaves the outputs unchanged.
     """
+
+    def _quant_scale_bridges(self) -> QuantScaleBridges:
+        # Masking the key bias leaves the value rows of qkv as they are.
+        return super()._quant_scale_bridges()
+
+    def _quant_masked_bias_slices(self) -> tuple[tuple[str, int, int], ...]:
+        return (("qkv", self.dim, 2 * self.dim),)
 
     def _project_qkv(
         self,

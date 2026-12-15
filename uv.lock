@@ -770,7 +770,7 @@ wheels = [
 
 [[package]]
 name = "lignax"
-version = "0.1.2"
+version = "0.2.0"
 source = { editable = "../lignax" }
 dependencies = [
     { name = "jax" },
@@ -781,7 +781,9 @@ dependencies = [
 requires-dist = [
     { name = "jax", specifier = ">=0.11.1" },
     { name = "ml-dtypes", specifier = ">=0.5.0" },
+    { name = "scipy", marker = "extra == 'milp'", specifier = ">=1.14.1" },
 ]
+provides-extras = ["milp"]
 
 [package.metadata.requires-dev]
 dev = [

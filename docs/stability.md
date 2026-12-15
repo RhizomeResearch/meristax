@@ -37,6 +37,9 @@ Fused cuDNN attention, selected with `meristax.core.layers.with_attention_implem
 is experimental. Its supported dtypes, masks, and module coverage follow cuDNN and `jax.nn.dot_product_attention` and
 may change in a minor release. The default `implementation="xla"` is stable.
 
+Two settings of `meristax.quantize` are experimental and may change in a minor release: `WeightPTQConfig(magr=True)`,
+with `magr_alpha` and `magr_iters`, and `ReconstructionConfig(loss="fim")`, with `fim_rank`. Both are off by default.
+
 SAM 3.1 is covered in two tiers. The image endpoints (`Sam3.features`, `encode_image`, `detect`, `predict_interactive`,
 `decode_concepts`, `encode_concept`), the `sam31_text` model and `ClipBpeTokenizer` are stable. `TrackerState`,
 `CommitPlan`, `propagate`, `associate`, `commit`, and the video driver and policy in `meristax.vision.models.sam3.video`

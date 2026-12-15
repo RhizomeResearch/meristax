@@ -843,8 +843,8 @@ qlora_trainable, qlora_state, info = qlora_step(
 assert bool(info.update_applied) and jnp.isfinite(info.value)
 ```
 
-See the [quantization guide](../quantization.md) for QDoRA, LoftQ, packed quantized checkpoints, and real dataset
-loading examples across all five modalities.
+See the [quantization guide](../quantization.md) for QDoRA, LoftQ, CLoQ, and packed quantized checkpoints, and
+[Calibration data](../calibration.md) for loaders of real datasets for each modality.
 
 ## Related pages
 
