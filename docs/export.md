@@ -224,6 +224,10 @@ that, so part of a default W8A8 export stays in floating point. With `profile="o
 | `include_embeddings=True` on both plans           | Patch and token embedding projections.                                                                     |
 | `weight_plan(..., min_in_features=1)`             | Projections narrower than the default of 64 input features.                                                |
 
+Quantize the kernel of every convolution whose input and result are quantized, with `allow_conv=True` (and
+`include_embeddings=True` for patch embeddings). ONNX Runtime converts a kernel left in floating point to `int8` itself,
+which changes the results, and `verify_onnx` then reports that the optimized session differs.
+
 Every switch adds quantizers, so measure accuracy again after turning one on. `float_kernel_ops` then tells what is
 left:
 
@@ -302,6 +306,11 @@ options = ort.SessionOptions()
 options.add_session_config_entry("session.qdqisint8allowed", "1")
 session = ort.InferenceSession("vit_w8a8.onnx", options, providers=["CPUExecutionProvider"])
 ```
+
+At opset 21 or later, ONNX Runtime 1.27 to 1.32 can refuse to load such a model with
+`output_dtype INT8 does not match y_zero_point type UINT8`
+([microsoft/onnxruntime#34457](https://github.com/microsoft/onnxruntime/issues/34457)), for example when a transposed
+convolution has a quantized input. The same session option avoids the error, and so does `opset=20` for 8-bit models.
 
 ## Attention implementation
 
