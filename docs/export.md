@@ -127,13 +127,14 @@ and activation `QSpec`s will lower cleanly after `lignax.convert()`. During expo
 `"onnx_qdq"` when quantized nodes pass validation and `jax2onnx` registers the `lignax.*` `Q/DQ` plugins, falling back
 to `"plain_onnx"` otherwise. Explicit `profile="onnx_qdq"` or `"ort_cpu"` fails closed. `"ort_cpu"` writes signed 8-bit
 activation quantizers with unsigned codes on the same grid (zero point + 128), because a default ONNX Runtime session
-fuses a signed activation only while a single operator reads it; results do not change. On `Q/DQ` graphs,
-`verify_onnx(..., require_qdq_fusion=True)` parses ORT's execution profile JSON to confirm fused quantized operators
-(`MatMulIntegerToFloat`, `QLinearMatMul`, `QLinearConv`, `MatMulNBits`) while pinning
-`session.qdq_matmulnbits_accuracy_level="0"`. The check passes as soon as one operator is fused, so read the report's
-`fused_quant_ops` and `float_kernel_ops` to see how much of the graph runs on integers: the second counts the `Conv`,
-`ConvTranspose`, `MatMul`, `Gemm` and `Einsum` kernels (and their `Fused*` forms) that still ran in floating point. Both
-count nodes, so an operator inside a `Loop` counts once however many iterations run it:
+fuses a signed activation only while a single operator reads it; results do not change. It writes signed 8-bit weights
+the same way: on x86 CPUs without VNNI, ONNX Runtime saturates the products of unsigned activations and signed weights,
+and multiplies unsigned weights exactly. On `Q/DQ` graphs, `verify_onnx(..., require_qdq_fusion=True)` parses ORT's
+execution profile JSON to confirm fused quantized operators (`MatMulIntegerToFloat`, `QLinearMatMul`, `QLinearConv`,
+`MatMulNBits`) while pinning `session.qdq_matmulnbits_accuracy_level="0"`. The check passes as soon as one operator is
+fused, so read the report's `fused_quant_ops` and `float_kernel_ops` to see how much of the graph runs on integers: the
+second counts the `Conv`, `ConvTranspose`, `MatMul`, `Gemm` and `Einsum` kernels (and their `Fused*` forms) that still
+ran in floating point. Both count nodes, so an operator inside a `Loop` counts once however many iterations run it:
 
 ```python docs-test:requires=jax2onnx,onnx,onnx_ir,onnxruntime
 import lignax
@@ -295,9 +296,9 @@ Some operators stay in floating point whatever the plan:
 - quantized layers that a solver loop evaluates, as in `DEQ`: their kernels and biases reach the loop body as loop
   inputs, and ONNX Runtime does not fuse such a convolution.
 
-`profile="onnx_qdq"` keeps signed activation codes, the form TensorRT expects. A default ONNX Runtime session then fuses
-an activation only while a single operator reads it. The session option `session.qdqisint8allowed` recovers part of
-those kernels, fewer than the unsigned codes of `ort_cpu`:
+`profile="onnx_qdq"` keeps signed activation and weight codes, the form TensorRT expects. A default ONNX Runtime session
+then fuses an activation only while a single operator reads it. The session option `session.qdqisint8allowed` recovers
+part of those kernels, fewer than the unsigned codes of `ort_cpu`:
 
 ```python docs-test:skip
 import onnxruntime as ort
@@ -306,6 +307,11 @@ options = ort.SessionOptions()
 options.add_session_config_entry("session.qdqisint8allowed", "1")
 session = ort.InferenceSession("vit_w8a8.onnx", options, providers=["CPUExecutionProvider"])
 ```
+
+On x86 CPUs with AVX2 or AVX-512 but without VNNI, ONNX Runtime's integer kernels saturate on the signed weights of such
+a model, and the optimized session returns other values than JAX. The session option `session.x64quantprecision` set to
+`"1"` avoids that for weights stored as constants of the graph, not for a weight that a `lax.map` or `lax.scan` body
+closes over. `ort_cpu` needs neither option.
 
 At opset 21 or later, ONNX Runtime 1.27 to 1.32 can refuse to load such a model with
 `output_dtype INT8 does not match y_zero_point type UINT8`

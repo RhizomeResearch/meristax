@@ -29,15 +29,17 @@ Public exports (lazily resolved via PEP 562 `__getattr__` in [`__init__.py`](./_
   `fn(model, *inputs)` via `jax.tree_util.Partial`, lifting deduplicated non-empty `QArray.values` via
   `jax2onnx.StateInput(..., overridable=False)` with `allow_unused_state=True` strictly under `mode="qdq"`, exports
   signed full-range 8-bit `StaticQuantizer` activations as `uint8` on the same grid (zero point + 128) under
-  `profile="ort_cpu"` so that ONNX Runtime fuses them whatever reads them, under the same profile replaces an
-  `ActQuantized(eqx.nn.ConvTranspose)` whose input, kernel and result are quantized by the equal convolution over the
-  zero-filled input (`_integer_transposed_convolutions`: any stride, zero padding only, not `"SAME"`, no cropping
-  padding; quantizing after the zeros are inserted is exact because a quantizer maps zero to zero) since ONNX Runtime
-  has no integer `ConvTranspose`, stamps canonical `meristax.*` provenance on `ir_model.metadata_props`, recursively
-  sums constant tensor bytes across initializers, attributes, subgraphs, and functions, and writes either a single file
-  via `meristax._io.atomic_file` or a crash-ordered external-data pair (`<name>.onnx.data` replaced before
-  `<name>.onnx`, emitting `meristax.onnx.external_data_file` only when the external payload is non-empty) via
-  `onnx_ir.save`.
+  `profile="ort_cpu"` so that ONNX Runtime fuses them whatever reads them, under the same profile exports signed 8-bit
+  integer `QArray` weights as `uint8` on the same grid (`_unsigned_weight_codes`: codes and zero point + 128, a shared
+  `values` array converted once) because ONNX Runtime saturates `uint8` × `int8` products on x86 CPUs without VNNI and
+  multiplies `uint8` × `uint8` exactly, under the same profile replaces an `ActQuantized(eqx.nn.ConvTranspose)` whose
+  input, kernel and result are quantized by the equal convolution over the zero-filled input
+  (`_integer_transposed_convolutions`: any stride, zero padding only, not `"SAME"`, no cropping padding; quantizing
+  after the zeros are inserted is exact because a quantizer maps zero to zero) since ONNX Runtime has no integer
+  `ConvTranspose`, stamps canonical `meristax.*` provenance on `ir_model.metadata_props`, recursively sums constant
+  tensor bytes across initializers, attributes, subgraphs, and functions, and writes either a single file via
+  `meristax._io.atomic_file` or a crash-ordered external-data pair (`<name>.onnx.data` replaced before `<name>.onnx`,
+  emitting `meristax.onnx.external_data_file` only when the external payload is non-empty) via `onnx_ir.save`.
 - `OutputDiffStats(output_name, max_abs_diff, max_rel_diff, mean_abs_diff, rmse, cosine_similarity)` and
   `OnnxVerificationReport(profile, opset, batches_tested, raw_qdq_ops, fused_quant_ops, float_kernel_ops, remaining_qdq_ops, opt_off_vs_jax, opt_on_vs_opt_off, rounding_margin=0.0, opt_off_vs_jax_rounding_batches=0, opt_on_vs_opt_off_rounding_batches=0)`
   `[_verify.py:OutputDiffStats]` `[_verify.py:OnnxVerificationReport]`.

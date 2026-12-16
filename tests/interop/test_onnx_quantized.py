@@ -40,7 +40,11 @@ from meristax.multimodal.models.embeddinggemma2.audio import (
 from meristax.multimodal.models.embeddinggemma2.vision import (
     EmbeddingGemma2VisionTower,
 )
-from meristax.onnx._export import _insert_zeros, _integer_transposed_convolutions
+from meristax.onnx._export import (
+    _insert_zeros,
+    _integer_transposed_convolutions,
+    _unsigned_weight_codes,
+)
 from meristax.onnx._rounding import shift_rounding_boundaries
 from meristax.quantize._paths import node_at
 from meristax.serialization import load_weights, save_model
@@ -1037,8 +1041,27 @@ def _activation_zero_points(proto: Any) -> list[np.ndarray]:
     ]
 
 
+def _weight_codes_and_zero_points(proto: Any) -> dict[str, tuple[Any, Any]]:
+    """Return the stored codes of each lifted ``QArray`` and the zero point they are read with."""
+    initializers = {
+        init.name: onnx.numpy_helper.to_array(init) for init in proto.graph.initializer
+    }
+    producers = {node.output[0]: node for node in proto.graph.node}
+    weights = {}
+    for node in proto.graph.node:
+        if node.op_type != "DequantizeLinear":
+            continue
+        # The export transposes the codes of a kernel that a MatMul reads.
+        source = node.input[0]
+        while source in producers and producers[source].op_type == "Transpose":
+            source = producers[source].input[0]
+        if source.startswith("mx_q_"):
+            weights[source] = (initializers[source], initializers[node.input[2]])
+    return weights
+
+
 @requires_qdq_plugins
-def test_ort_cpu_profile_exports_unsigned_activation_codes_on_the_same_grid():
+def test_ort_cpu_profile_exports_unsigned_codes_on_the_same_grid():
     def forward(m: Any, x: jax.Array) -> jax.Array:
         return jax.vmap(m)(x)
 
@@ -1068,12 +1091,23 @@ def test_ort_cpu_profile_exports_unsigned_activation_codes_on_the_same_grid():
             opset=21,
         )
 
-    (signed_zero_point,) = _activation_zero_points(export("onnx_qdq"))
+    signed_proto = export("onnx_qdq")
+    (signed_zero_point,) = _activation_zero_points(signed_proto)
     assert signed_zero_point.dtype == np.int8 and signed_zero_point == 0
+    signed_weights = _weight_codes_and_zero_points(signed_proto)
+    assert len(signed_weights) == 2
 
     proto = export("ort_cpu")
     (zero_point,) = _activation_zero_points(proto)
     assert zero_point.dtype == np.uint8 and zero_point == 128
+    weights = _weight_codes_and_zero_points(proto)
+    assert weights.keys() == signed_weights.keys()
+    for name, (codes, weight_zero_point) in weights.items():
+        signed_codes, signed_weight_zero_point = signed_weights[name]
+        assert signed_codes.dtype == np.int8 and not signed_weight_zero_point.any()
+        assert codes.dtype == weight_zero_point.dtype == np.uint8
+        np.testing.assert_array_equal(codes, signed_codes.astype(np.int16) + 128)
+        np.testing.assert_array_equal(weight_zero_point, 128)
 
     # Inputs beyond the calibrated range saturate at both ends of the code range.
     batches = [
@@ -1090,6 +1124,32 @@ def test_ort_cpu_profile_exports_unsigned_activation_codes_on_the_same_grid():
     assert report.opt_off_vs_jax[0].max_abs_diff < 1e-4
     assert sum(report.fused_quant_ops.values()) == 2
     assert report.float_kernel_ops == {}
+
+
+def test_unsigned_weight_codes_keep_the_values_and_a_shared_kernel_shared():
+    kernel = lignax.quantize(
+        jr.normal(jr.PRNGKey(31), (8, 16)), lignax.presets.w8_per_channel
+    )
+    four_bits = lignax.QSpec(
+        encoding=lignax.Encoding(
+            format=lignax.formats.get("int4"),
+            scales=(lignax.ScaleLevel(lignax.per_channel_linear()),),
+        ),
+        range=lignax.absmax,
+    )
+    low_bit = lignax.quantize(jr.normal(jr.PRNGKey(32), (8, 16)), four_bits)
+    model = {"first": kernel, "second": kernel, "low_bit": low_bit}
+
+    unsigned = _unsigned_weight_codes(model)
+
+    assert unsigned["first"].values.dtype == jnp.uint8
+    np.testing.assert_array_equal(
+        unsigned["first"].values, np.asarray(kernel.values, np.int16) + 128
+    )
+    np.testing.assert_array_equal(unsigned["first"].dequantize(), kernel.dequantize())
+    # The export stores a kernel once per values array.
+    assert unsigned["second"].values is unsigned["first"].values
+    assert unsigned["low_bit"] is low_bit
 
 
 @jax2onnx.onnx_function

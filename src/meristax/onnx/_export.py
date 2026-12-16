@@ -162,6 +162,52 @@ def _unsigned_activation_codes[M: eqx.Module](model: M) -> M:
     return jtu.tree_map(to_unsigned, model, is_leaf=is_static_quantizer)
 
 
+def _unsigned_weight_codes[M: eqx.Module](model: M) -> M:
+    """Give signed 8-bit weights unsigned codes on the same grid.
+
+    On x86 CPUs without VNNI, ONNX Runtime adds the products of unsigned
+    activations and signed weights in 16 bits, and large sums saturate. Its
+    session entry ``session.x64quantprecision`` avoids that for weights that are
+    constants of the graph, not for one that a loop body receives. Unsigned
+    weights are multiplied exactly on every CPU. Shifting the codes and the
+    zero point by 128 leaves every dequantized value unchanged.
+    """
+    import lignax
+
+    # Layers that share a kernel keep sharing it, so the file stores it once.
+    converted: dict[int, Any] = {}
+
+    def to_unsigned(node: Any) -> Any:
+        if not is_qarray(node) or node.values is None:
+            return node
+        encoding = node.encoding
+        fmt = encoding.format
+        if not (isinstance(fmt, lignax.IntFormat) and fmt.bits == 8 and fmt.signed):
+            return node
+        if id(node.values) not in converted:
+            signed_zero_point = (
+                jnp.zeros(node.scale.shape, jnp.int16)
+                if node.zero_point is None
+                else node.zero_point.astype(jnp.int16)
+            )
+            level = dataclasses.replace(encoding.scales[0], symmetric=False)
+            converted[id(node.values)] = lignax.QArray.from_parts(
+                (node.values.astype(jnp.int16) + 128).astype(jnp.uint8),
+                node.scale,
+                dataclasses.replace(
+                    encoding,
+                    format=dataclasses.replace(fmt, signed=False, narrow=False),
+                    scales=(level, *encoding.scales[1:]),
+                ),
+                zero_point=(signed_zero_point + 128).astype(jnp.uint8),
+                global_scale=node.global_scale,
+                compute_dtype=node.compute_dtype,
+            )
+        return converted[id(node.values)]
+
+    return jtu.tree_map(to_unsigned, model, is_leaf=is_qarray)
+
+
 def _insert_zeros(x: jax.Array, stride: tuple[int, ...]) -> jax.Array:
     """Put ``stride - 1`` zeros between neighbours along each spatial axis of ``x``."""
     for axis, step in enumerate(stride, start=1):
@@ -292,7 +338,8 @@ def export_onnx(
     ``jax2onnx.StateInput(..., overridable=False)`` so scales fold into 0D/1D
     constants while weights remain un-folded ``DequantizeLinear`` inputs.
     ``profile="ort_cpu"`` exports signed 8-bit static activations with unsigned
-    codes on the same grid, which ONNX Runtime fuses whatever reads them.
+    codes on the same grid, which ONNX Runtime fuses whatever reads them, and
+    signed 8-bit weights likewise, which it multiplies exactly on every CPU.
     """
     if profile not in ("auto", "plain_onnx", "onnx_qdq", "ort_cpu"):
         raise ValueError(
@@ -366,7 +413,9 @@ def export_onnx(
         import lignax
 
         traced_model = (
-            _integer_transposed_convolutions(_unsigned_activation_codes(model))
+            _unsigned_weight_codes(
+                _integer_transposed_convolutions(_unsigned_activation_codes(model))
+            )
             if resolved_profile == "ort_cpu"
             else model
         )

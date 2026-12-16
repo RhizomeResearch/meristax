@@ -1013,11 +1013,11 @@ Invariants:
 
 `OnnxProfileName = Literal["plain_onnx", "onnx_qdq", "ort_cpu"]`:
 
-| Profile        | Lowering Mode  | Min Opset | Guarantees & Constraints                                                                                                                                                                                                                                              |
-| :------------- | :------------- | :-------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `"plain_onnx"` | `"plain_onnx"` | 18        | Portable float & fake-quant arithmetic (supports float models, `DynamicQuantizer`, `NF4`, `NVFP4`, and all `QArray`/`StaticQuantizer` formats on `jax2onnx 0.19.0`).                                                                                                  |
-| `"onnx_qdq"`   | `"qdq"`        | 18        | Official ONNX `QuantizeLinear` / `DequantizeLinear` compliance up to opset 25 (`onnx_lowering_params` + opset table; `bf16`/`f16` `compute_dtype` exports as `DequantizeLinear` in the scale dtype plus `Cast`).                                                      |
-| `"ort_cpu"`    | `"qdq"`        | 18        | ORT CPU executable/fusable subset: `int8`/`uint8`/`int8_narrow` `Tensor`/`Channel` weights, `int4`/`uint4` `Linear` weights (`opset >= 21`), `Tensor()` `int8`/`uint8` static activations (exported as `uint8`), FP32 compute (rejects `fp4_e2m1fn`, `e8m0`, `bf16`). |
+| Profile        | Lowering Mode  | Min Opset | Guarantees & Constraints                                                                                                                                                                                                                                                                    |
+| :------------- | :------------- | :-------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `"plain_onnx"` | `"plain_onnx"` | 18        | Portable float & fake-quant arithmetic (supports float models, `DynamicQuantizer`, `NF4`, `NVFP4`, and all `QArray`/`StaticQuantizer` formats on `jax2onnx 0.19.0`).                                                                                                                        |
+| `"onnx_qdq"`   | `"qdq"`        | 18        | Official ONNX `QuantizeLinear` / `DequantizeLinear` compliance up to opset 25 (`onnx_lowering_params` + opset table; `bf16`/`f16` `compute_dtype` exports as `DequantizeLinear` in the scale dtype plus `Cast`).                                                                            |
+| `"ort_cpu"`    | `"qdq"`        | 18        | ORT CPU executable/fusable subset: `int8`/`uint8`/`int8_narrow` `Tensor`/`Channel` weights (exported as `uint8`), `int4`/`uint4` `Linear` weights (`opset >= 21`), `Tensor()` `int8`/`uint8` static activations (exported as `uint8`), FP32 compute (rejects `fp4_e2m1fn`, `e8m0`, `bf16`). |
 
 ```python
 def validate_onnx_profile(
@@ -1078,14 +1078,18 @@ def export_onnx(
    `inference=True` hint. Under `"ort_cpu"`, the traced model is a copy in which every signed full-range 8-bit
    `StaticQuantizer` (scale `s`, zero point `z`) is replaced by the unsigned asymmetric one with scale `s` and zero
    point `z + 128`: the same grid, so results do not change, and a pair that ONNX Runtime fuses whatever reads it (a
-   default session fuses a signed pair only while one operator reads it). `"onnx_qdq"` keeps signed codes for engines
-   that expect symmetric `int8`. Under `"ort_cpu"` too, an `ActQuantized(eqx.nn.ConvTranspose)` whose input, kernel and
-   result are quantized is replaced by the convolution that equals it: zeros are inserted between neighbouring input
-   positions (none with a stride of one), the input quantizer runs after the insertion (it maps zero to zero, so the
-   values are the same), and a stride-1 `eqx.nn.Conv` with the same kernel and padding `d (k - 1) - p` reads the result.
-   ONNX Runtime has no integer `ConvTranspose`; this form fuses into `QLinearConv`. Layers with `"SAME"` or circular
-   padding, or with a padding that would crop the zero-filled input, keep `ConvTranspose`. The fingerprint below still
-   describes the caller's model.
+   default session fuses a signed pair only while one operator reads it). Every signed 8-bit integer `QArray` (codes
+   `q`, zero point `z`, zero when absent) is replaced the same way by the unsigned one with codes `q + 128` and zero
+   point `z + 128`, a shared `values` array once: on x86 CPUs without VNNI, ORT's integer kernels saturate the 16-bit
+   pair sums of `uint8` × `int8` products, `session.x64quantprecision` repairs only weights stored as graph constants
+   (not one that a `Loop` body receives), and `uint8` weights are multiplied exactly on every CPU. `"onnx_qdq"` keeps
+   signed codes for engines that expect symmetric `int8`. Under `"ort_cpu"` too, an `ActQuantized(eqx.nn.ConvTranspose)`
+   whose input, kernel and result are quantized is replaced by the convolution that equals it: zeros are inserted
+   between neighbouring input positions (none with a stride of one), the input quantizer runs after the insertion (it
+   maps zero to zero, so the values are the same), and a stride-1 `eqx.nn.Conv` with the same kernel and padding
+   `d (k - 1) - p` reads the result. ONNX Runtime has no integer `ConvTranspose`; this form fuses into `QLinearConv`.
+   Layers with `"SAME"` or circular padding, or with a padding that would crop the zero-filled input, keep
+   `ConvTranspose`. The fingerprint below still describes the caller's model.
 1. **Canonical provenance `metadata_props`:** Stamp `meristax.version`, `meristax.jax2onnx_version`,
    `meristax.model_class`, `meristax.onnx.profile` (resolved name), `meristax.onnx.lowering_mode`,
    `meristax.onnx.opset`, and—when quantized—`meristax.lignax_version` and `meristax.quantization.fingerprint`
