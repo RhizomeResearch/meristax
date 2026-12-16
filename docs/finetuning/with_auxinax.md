@@ -54,6 +54,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import optax
+import auxinax as ax
 import auxinax.finetune as axft
 
 import meristax.finetune as mxft
@@ -268,15 +269,17 @@ as `axft.SOAPConfig()`, `axft.ShampooConfig()`, `axft.AdafactorConfig()`, `axft.
 `auxinax.integrations.meristax.adapter_method_from_plan(plan, "lora_pro")` returns the paired LoRA-Pro method for a LoRA
 plan, and `"lora_fa"` the LoRA-FA method for an `mxft.apply_lora_fa` plan. Auxinax marks the Aurora, PRISM, Kron, and
 Muon builders experimental, and their `optim.report.warnings` say so. `adamw8_from_plan` always enables quantization;
-`StateQuantizationConfig` sets `block_size`, `min_size` (leaves with fewer elements keep float32 moments), and
-`keep_fp32_tags`. The report's `state_policy` column shows which groups were quantized:
+its `ax.Blockwise8Codec` sets `block_size` and `min_size` (leaves with fewer elements keep float32 moments), and
+`StateQuantizationConfig` sets `keep_fp32_tags`. The report's `state_policy` column shows which groups were quantized:
 
 ```python docs-test:requires=auxinax,optax
 optim8 = axft.adamw8_from_plan(
     plan,
     total_steps=20,
     base_lr=3e-3,
-    state_quantization=axft.StateQuantizationConfig(enabled=True, block_size=256, min_size=256),
+    state_quantization=axft.StateQuantizationConfig(
+        enabled=True, codec=ax.Blockwise8Codec(block_size=256, min_size=256)
+    ),
 )
 opt_state8 = optim8.init(plan.trainable)
 for row in optim8.report.group_table():
