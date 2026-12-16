@@ -313,10 +313,10 @@ a model, and the optimized session returns other values than JAX. The session op
 `"1"` avoids that for weights stored as constants of the graph, not for a weight that a `lax.map` or `lax.scan` body
 closes over. `ort_cpu` needs neither option.
 
-At opset 21 or later, ONNX Runtime 1.27 to 1.32 can refuse to load such a model with
+At opset 21 or later, ONNX Runtime 1.27 to 1.32 can refuse to load an `onnx_qdq` model with
 `output_dtype INT8 does not match y_zero_point type UINT8`
-([microsoft/onnxruntime#34457](https://github.com/microsoft/onnxruntime/issues/34457)), for example when a transposed
-convolution has a quantized input. The same session option avoids the error, and so does `opset=20` for 8-bit models.
+([microsoft/onnxruntime#34457](https://github.com/microsoft/onnxruntime/issues/34457)), for example when a max pooling
+has a quantized input. `session.qdqisint8allowed` avoids the error, and so does `opset=20` for 8-bit models.
 
 ## Attention implementation
 
