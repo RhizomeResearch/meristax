@@ -16,7 +16,10 @@ import numpy as np
 from lignax.ptq import InputStats
 from loguru import logger
 
-from meristax.core._quantize import has_quantized_activations
+from meristax.core._quantize import (
+    has_quantized_activations,
+    require_no_compute_layers,
+)
 
 from ._collector_rt import Batches
 from ._configs import MigrationConfig, MigrationMethod
@@ -656,6 +659,7 @@ def migrate_scales[M: eqx.Module](
             *config*), the statistics lack what the method needs, or they come from other
             parameter values (unless *allow_stale* is set).
     """
+    require_no_compute_layers(model, "migrate_scales")
     if not isinstance(config, MigrationConfig):
         config = MigrationConfig(method=config)
     if config.method == "awq" and plan is None:

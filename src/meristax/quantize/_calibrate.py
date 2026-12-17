@@ -17,7 +17,10 @@ import numpy as np
 from lignax.calibrate import CalibratedParams, Histogram
 from loguru import logger
 
-from meristax.core._quantize import has_quantized_activations
+from meristax.core._quantize import (
+    has_quantized_activations,
+    require_no_compute_layers,
+)
 from meristax.core.layers._apply import _unwrap_layer
 
 from ._act_plan import (
@@ -579,6 +582,7 @@ def calibrate_activations[M: eqx.Module](
     cannot be a single-use iterator. The other sites are observed by calling *fn* on the
     model where it is, and the returned model stays there.
     """
+    require_no_compute_layers(model, "calibrate_activations")
     accumulators = plan_calibration(
         model,
         plan,

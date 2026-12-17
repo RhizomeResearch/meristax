@@ -1589,3 +1589,333 @@ def test_conv_output_quantizer_checkpoints_roundtrip_and_unknown_slots_are_rejec
 
     with pytest.raises(ValueError, match="Invalid activation manifest path"):
         save_model(tmp_path / "stray_slot", _Stray(conv, out_q), {})
+
+
+def test_compute_checkpoint_load_matrix_limits_and_cards(tmp_path: Path) -> None:
+    import dataclasses
+
+    import lignax.compute as lc
+
+    from meristax.core._quantize import has_compute_layers
+    from meristax.core.layers import ComputeLinear
+
+    vit_cfg = {
+        "img_size": 32,
+        "patch_size": 16,
+        "in_channels": 3,
+        "dim": 32,
+        "depths": [1],
+        "num_heads": [4],
+        "num_classes": 4,
+    }
+    vit = VisionTransformer(**vit_cfg, key=jr.PRNGKey(60))
+    img = jr.normal(jr.PRNGKey(61), (3, 32, 32), dtype=jnp.float32)
+
+    # 1) Float-weight compute checkpoint (2 policies: fp8_rowwise + nvfp4)
+    p_attn = mxq.compute_plan(
+        vit,
+        lc.presets.fp8_rowwise,
+        target=mxft.TargetSpec(include=("*attn*",)),
+        min_in_features=16,
+        min_out_features=16,
+    )
+    p_mlp = mxq.compute_plan(
+        vit,
+        lc.presets.nvfp4,
+        target=mxft.TargetSpec(include=("*mlp*",)),
+        min_in_features=16,
+        min_out_features=16,
+    )
+    merged_plan = mxq.ComputePlan.merge(p_attn, p_mlp)
+    vit_comp = mxq.prepare_compute(vit, merged_plan, backend="emulated")
+    vit_comp_bound = mxq.bind_compute_keys(vit_comp, jr.PRNGKey(62))
+
+    # Bound quant_key is stripped automatically; repeated saves are byte-identical
+    dir_a = save_model(tmp_path / "vit_comp_a", vit_comp, vit_cfg)
+    dir_b = save_model(tmp_path / "vit_comp_b", vit_comp_bound, vit_cfg)
+    assert (dir_a / "config.json").read_bytes() == (dir_b / "config.json").read_bytes()
+    assert (dir_a / "model.safetensors").read_bytes() == (
+        dir_b / "model.safetensors"
+    ).read_bytes()
+
+    # Non-bool compute= rejected eagerly with TypeError
+    with pytest.raises(TypeError, match="compute must be a bool"):
+        load_weights(vit, path=dir_a, compute=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="compute must be a bool"):
+        from_pretrained(dir_a, compute="true")  # type: ignore[arg-type]
+
+    # inspect_checkpoint counts & zero-lignax verification
+    info = inspect_checkpoint(dir_a)
+    assert info.compute_layer_count == len(merged_plan.sites)
+    assert info.compute_policy_count == 2
+    assert inspect_checkpoint(dir_a, model=vit).compute_layer_count == len(
+        merged_plan.sites
+    )
+    assert inspect_checkpoint(dir_a, model=vit_comp_bound).compute_policy_count == 2
+
+    # Unwrapped float + compute=True -> reconstructs ComputeLinear(native, require_hardware=False)
+    loaded_fp = from_pretrained(dir_a)
+    assert has_compute_layers(loaded_fp)
+    assert isinstance(loaded_fp.blocks[0].blocks[0].attn.qkv, ComputeLinear)
+    assert loaded_fp.blocks[0].blocks[0].attn.qkv.backend == "native"
+    assert loaded_fp.blocks[0].blocks[0].attn.qkv.require_hardware is False
+    assert loaded_fp.blocks[0].blocks[0].attn.qkv.policy == lc.presets.fp8_rowwise
+    assert loaded_fp.blocks[0].blocks[0].mlp.fc1.policy == lc.presets.nvfp4
+
+    # Unwrapped float + compute=False -> plain eqx.nn.Linear
+    loaded_plain = from_pretrained(dir_a, compute=False)
+    assert not has_compute_layers(loaded_plain)
+    assert isinstance(loaded_plain.blocks[0].blocks[0].attn.qkv, eqx.nn.Linear)
+
+    # Pre-prepared compute template + compute=True -> enforces policy equality, preserves runtime fields
+    loaded_pre = load_weights(vit_comp_bound, path=dir_a, compute=True)
+    assert loaded_pre.blocks[0].blocks[0].attn.qkv.backend == "emulated"
+    assert loaded_pre.blocks[0].blocks[0].attn.qkv.quant_key is None
+    assert jnp.allclose(
+        mxq.bind_compute_keys(loaded_pre, jr.PRNGKey(62))(img, inference=True),
+        vit_comp_bound(img, inference=True),
+        atol=1e-5,
+    )
+
+    # Policy mismatch rejected under compute=True, ignored under compute=False
+    wrong_policy_tmpl = mxq.prepare_compute(
+        vit,
+        mxq.compute_plan(
+            vit,
+            lc.presets.mxfp8,
+            target=mxft.TargetSpec(include=("*attn*", "*mlp*")),
+            min_in_features=16,
+            min_out_features=16,
+        ),
+        backend="emulated",
+    )
+    with pytest.raises(ValueError, match="policy mismatch"):
+        load_weights(wrong_policy_tmpl, path=dir_a, compute=True)
+    with pytest.raises(ValueError, match="policy mismatch"):
+        inspect_checkpoint(dir_a, model=wrong_policy_tmpl)
+    loaded_keep_tmpl = load_weights(wrong_policy_tmpl, path=dir_a, compute=False)
+    assert loaded_keep_tmpl.blocks[0].blocks[0].attn.qkv.policy == lc.presets.mxfp8
+    assert loaded_keep_tmpl.blocks[0].blocks[0].attn.qkv.backend == "emulated"
+
+    # Pre-prepared compute template path mismatch: strict=True raises, strict=False skips
+    partial_tmpl = mxq.prepare_compute(vit, p_attn, backend="emulated")
+    with pytest.raises(ValueError, match="pre-prepared compute template paths"):
+        load_weights(partial_tmpl, path=dir_a, compute=True, strict=True)
+    loaded_nonstrict = load_weights(
+        partial_tmpl, path=dir_a, compute=True, strict=False
+    )
+    assert isinstance(loaded_nonstrict.blocks[0].blocks[0].attn.qkv, ComputeLinear)
+    assert isinstance(loaded_nonstrict.blocks[0].blocks[0].mlp.fc1, eqx.nn.Linear)
+
+    # Pre-prepared compute template + plain float checkpoint -> preserves ComputeLinear
+    plain_dir = save_model(tmp_path / "vit_plain", vit, vit_cfg)
+    assert inspect_checkpoint(plain_dir).compute_layer_count == 0
+    loaded_from_plain = load_weights(vit_comp, path=plain_dir)
+    assert isinstance(loaded_from_plain.blocks[0].blocks[0].attn.qkv, ComputeLinear)
+    assert loaded_from_plain.blocks[0].blocks[0].attn.qkv.backend == "emulated"
+
+    # dtype=float64 rejected before reading shards; dtype=bfloat16 succeeds
+    with pytest.raises(ValueError, match="Unsupported dtype"):
+        from_pretrained(dir_a, dtype=jnp.float64)
+    loaded_bf16 = from_pretrained(dir_a, dtype=jnp.bfloat16)
+    assert loaded_bf16.blocks[0].blocks[0].attn.qkv.weight.dtype == jnp.bfloat16
+
+    # ignore_mismatched_head preserves resized head when checkpoint has compute head
+    mlp = _CustomTaggedMLP(in_dim=32, hidden_dim=32, out_dim=16, key=jr.PRNGKey(63))
+    mlp_plan = mxq.compute_plan(
+        mlp,
+        lc.presets.fp8_rowwise,
+        min_in_features=16,
+        min_out_features=16,
+        include_head=True,
+    )
+    mlp_comp = mxq.prepare_compute(mlp, mlp_plan, backend="emulated")
+    mlp_dir = save_model(tmp_path / "mlp_comp", mlp_comp, {})
+    mlp_small_head = _CustomTaggedMLP(
+        in_dim=32, hidden_dim=32, out_dim=8, key=jr.PRNGKey(64)
+    )
+    loaded_resized = load_weights(
+        mlp_small_head, path=mlp_dir, ignore_mismatched_head=True
+    )
+    assert isinstance(loaded_resized.fc1, ComputeLinear)
+    assert isinstance(loaded_resized.cls_proj, eqx.nn.Linear)
+    assert loaded_resized.cls_proj.weight.shape == (8, 32)
+
+    # 2) QArray compute checkpoint + post-Pass B QArray compatibility validation
+    mlp_q = _TinyMLP(in_dim=32, hidden_dim=32, out_dim=16, key=jr.PRNGKey(65))
+    q_w1 = lignax.quantize(
+        mlp_q.fc1.weight.astype(jnp.bfloat16),
+        lignax.presets.nvfp4_2d,
+        compute_dtype=jnp.bfloat16,
+    )
+    mlp_q_d03 = eqx.tree_at(lambda m: m.fc1.weight, mlp_q, q_w1)
+    d03_dir = save_model(tmp_path / "mlp_d03", mlp_q_d03, {})
+    q_comp = ComputeLinear(
+        q_w1,
+        mlp_q.fc1.bias.astype(jnp.bfloat16),
+        policy=lc.presets.nvfp4,
+        backend="emulated",
+    )
+    mlp_q_comp = eqx.tree_at(lambda m: m.fc1, mlp_q, q_comp)
+    q_comp_dir = save_model(tmp_path / "mlp_q_comp", mlp_q_comp, {})
+
+    # Unwrapped float + compute=True reconstructs ComputeLinear(weight=QArray)
+    reloaded_q_comp = load_weights(mlp_q, path=q_comp_dir, compute=True)
+    assert isinstance(reloaded_q_comp.fc1, ComputeLinear)
+    assert isinstance(reloaded_q_comp.fc1.weight, lignax.QArray)
+    reloaded_q_comp_f16 = load_weights(
+        mlp_q, path=q_comp_dir, compute=True, dtype=jnp.float16
+    )
+    assert reloaded_q_comp_f16.fc1.weight.compute_dtype == "float16"
+
+    # Unwrapped float + compute=False loads Design 03 eqx.nn.Linear(weight=QArray)
+    reloaded_q_plain = load_weights(mlp_q, path=q_comp_dir, compute=False)
+    assert isinstance(reloaded_q_plain.fc1, eqx.nn.Linear)
+    assert isinstance(reloaded_q_plain.fc1.weight, lignax.QArray)
+
+    # Pre-prepared ComputeLinear(nvfp4) + Design 03 QArray checkpoint validates QArray compatibility
+    tmpl_nvfp4 = mxq.prepare_compute(
+        mlp_q,
+        mxq.compute_plan(
+            mlp_q,
+            lc.presets.nvfp4,
+            target=mxft.TargetSpec(include=("fc1.weight",)),
+            min_in_features=16,
+            min_out_features=16,
+        ),
+        backend="native",
+    )
+    loaded_d03_compat = load_weights(tmpl_nvfp4, path=d03_dir)
+    assert isinstance(loaded_d03_compat.fc1, ComputeLinear)
+    assert isinstance(loaded_d03_compat.fc1.weight, lignax.QArray)
+
+    # Incompatible 1D nvfp4 Design 03 checkpoint fails post-Pass B check!
+    q_1d = lignax.quantize(
+        mlp_q.fc1.weight.astype(jnp.bfloat16),
+        lignax.presets.nvfp4,
+        compute_dtype=jnp.bfloat16,
+    )
+    d03_incompat_dir = save_model(
+        tmp_path / "mlp_d03_1d", eqx.tree_at(lambda m: m.fc1.weight, mlp_q, q_1d), {}
+    )
+    with pytest.raises(ValueError, match="incompatible QArray"):
+        load_weights(tmpl_nvfp4, path=d03_incompat_dir)
+
+    # 3) Save guards: PEFT wrapper and non-serializable custom OperandQuantizer
+    lora_comp = apply_lora(
+        mlp_comp,
+        LoRAConfig(rank=4, target=mxft.TargetSpec(include=("fc1.weight",))),
+        key=jr.PRNGKey(66),
+    )
+    with pytest.raises(ValueError, match="PEFT wrappers"):
+        save_model(tmp_path / "peft_comp", lora_comp, {})
+
+    @dataclasses.dataclass(frozen=True)
+    class _UnserializableQ:
+        encoding: lignax.Encoding = lc.presets.fp8_tensorwise.fprop.lhs.encoding
+        requires_key: bool = False
+        contracting_multiple: int = 1
+
+        def quantize_operand(self, x_canon, *, key, ctx):
+            del key
+            return lc.QSpecQuantizer(lignax.QSpec(self.encoding)).quantize_operand(
+                x_canon, key=None, ctx=ctx
+            )
+
+    custom_comp = ComputeLinear.from_linear(
+        mlp_q.fc1,
+        lc.Policy(
+            fprop=lc.GemmSpec(_UnserializableQ(), _UnserializableQ()),
+            grad_lhs=lc.HIGH_PRECISION,
+            grad_rhs=lc.HIGH_PRECISION,
+        ),
+    )
+    with pytest.raises(TypeError, match="strip_compute"):
+        save_model(tmp_path / "custom_comp", custom_comp, {})
+
+    # 4) Untrusted header/manifest checks & CheckpointLimits
+    with pytest.raises(ValueError, match="max_tensor_count"):
+        inspect_checkpoint(dir_a, limits=CheckpointLimits(max_tensor_count=1))
+
+    tampered_kind = tmp_path / "tampered_kind"
+    save_model(tampered_kind, mlp_comp, {})
+    _rebind_checkpoint_files(
+        tampered_kind,
+        config_mutator=lambda c: (
+            c["quantization"]["compute"]["entries"]["fc1"].__setitem__("kind", "conv3d")
+            or c
+        ),
+    )
+    with pytest.raises(ValueError, match="unsupported kind"):
+        inspect_checkpoint(tampered_kind)
+
+    tampered_unref = tmp_path / "tampered_unref"
+    save_model(tampered_unref, mlp_comp, {})
+    _rebind_checkpoint_files(
+        tampered_unref,
+        config_mutator=lambda c: (
+            c["quantization"]["compute"]["policies"].__setitem__(
+                "p99", c["quantization"]["compute"]["policies"]["p0"]
+            )
+            or c
+        ),
+    )
+    with pytest.raises(ValueError, match="unreferenced policy"):
+        inspect_checkpoint(tampered_unref)
+
+    # 5) Hub render_model_card (float-compute, QArray-compute, stateful, hybrid)
+    float_comp_cfg = json.loads((dir_a / "config.json").read_bytes())
+    card_float = _hub.render_model_card("org/vit-fp8-nvfp4", float_comp_cfg, None)
+    assert "- quantized" not in card_float
+    assert "bind_compute_keys" in card_float
+    assert "model(x)" in card_float
+    assert "call_resolved" not in card_float
+    assert "with_compute_backend" in card_float
+    assert "strip_compute" in card_float
+
+    q_comp_cfg = json.loads((q_comp_dir / "config.json").read_bytes())
+    q_comp_cfg["modality"] = "vision"
+    card_q = _hub.render_model_card("org/mlp-nvfp4", q_comp_cfg, None)
+    assert "- quantized" in card_q
+    assert "model(x)" in card_q
+    assert "call_resolved" not in card_q
+
+    q_comp_stateful = dict(q_comp_cfg, has_state=True)
+    card_state = _hub.render_model_card("org/mlp-nvfp4-state", q_comp_stateful, None)
+    assert "from_pretrained_with_state" in card_state
+    assert "model(x, state)" in card_state
+
+    # Hybrid checkpoint (extra QArray outside compute entries) falls back to call_resolved
+    hybrid_cfg = json.loads((q_comp_dir / "config.json").read_bytes())
+    hybrid_cfg["modality"] = "vision"
+    hybrid_cfg["quantization"]["weights"]["entries"]["fc2.weight"] = hybrid_cfg[
+        "quantization"
+    ]["weights"]["entries"]["fc1.weight"]
+    card_hybrid = _hub.render_model_card("org/mlp-hybrid", hybrid_cfg, None)
+    assert "- quantized" in card_hybrid
+    assert "call_resolved" in card_hybrid
+
+    # 6) Clean-subprocess zero-lignax-import check for inspect_checkpoint, compute=False, render_model_card
+    probe = f"""
+import json, sys
+from pathlib import Path
+import meristax
+from meristax import _hub
+from meristax.serialization import inspect_checkpoint, from_pretrained
+ckpt = Path({str(dir_a)!r})
+info = inspect_checkpoint(ckpt)
+assert info.compute_layer_count == {len(merged_plan.sites)}
+assert info.compute_policy_count == 2
+loaded = from_pretrained(ckpt, compute=False)
+assert inspect_checkpoint(ckpt, model=loaded).compute_layer_count == {len(merged_plan.sites)}
+cfg = json.loads((ckpt / "config.json").read_bytes())
+_hub.render_model_card("org/probe", cfg, None)
+assert "lignax" not in sys.modules, sorted(k for k in sys.modules if "lignax" in k)
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr

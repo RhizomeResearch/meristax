@@ -11,8 +11,11 @@ import jax.tree_util as jtu
 import numpy as np
 
 from meristax.core._quantize import (
+    canonical_compute_descriptor,
     canonical_quantized_bytes,
+    clear_compute_keys,
     is_activation_quantizer,
+    is_compute_layer,
     is_quantized_weight,
 )
 from meristax.core.paths import computed_value_settings
@@ -26,10 +29,11 @@ def encoder_array_digest(encoder: eqx.Module) -> str:
     encoder places after its patches (ViT-5's registers), which reorders the
     same arrays' tokens.
     """
+    encoder = clear_compute_keys(encoder)
     digest = hashlib.sha256()
 
     def update(descriptor: list) -> None:
-        encoded = json.dumps(descriptor, separators=(",", ":")).encode()
+        encoded = json.dumps(descriptor, sort_keys=True, separators=(",", ":")).encode()
         digest.update(len(encoded).to_bytes(8, "big"))
         digest.update(encoded)
 
@@ -53,4 +57,7 @@ def encoder_array_digest(encoder: eqx.Module) -> str:
     num_suffix_tokens = getattr(encoder, "num_suffix_tokens", 0)
     if num_suffix_tokens:
         update(["num_suffix_tokens", num_suffix_tokens])
+    for path, node in jtu.tree_leaves_with_path(encoder, is_leaf=is_compute_layer):
+        if is_compute_layer(node):
+            update([jtu.keystr(path), "compute", canonical_compute_descriptor(node)])
     return digest.hexdigest()

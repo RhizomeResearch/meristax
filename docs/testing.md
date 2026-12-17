@@ -102,6 +102,13 @@ Set `T0_ALPHA_CHECKPOINT`, cache the published `t0_alpha` checkpoint with
 `uv run pytest -m live_reference_parity tests/timeseries/test_t0.py`. The other live checks
 (`tests/vision/test_models.py`, `tests/vision/test_pmt_reference.py`) read the prefetched cache the same way.
 
+Low-precision hardware compute qualification lives in `tests/quantize/test_compute.py` (offline CPU + 4-device emulated
+GSPMD/`shard_map` parity under `XLA_FLAGS=--xla_force_host_platform_device_count=4`) and
+`tests/quantize/test_compute_gpu.py` (automatically skipped without CUDA; qualifies Ada, Hopper, and Blackwell native
+parity, 1-row FP8 barriers, `compiled.memory_analysis()` coalesced `wgrad` and QDoRA rematerialization, and
+`AxisType.Explicit` `scaled_matmul`). Standalone hardware benchmarks live in `benchmarks/low_precision_compute.py`
+(`--gate {fp8_amax,fp8_delayed,conv1x1}`).
+
 For a selected local ViT probe, the offline qualification runner checks admitted upstream reference tensors and attempts
 ONNX Runtime parity for pooled and spatial feature/head graphs. Supply a digest-bound reference directory containing
 `checkpoint-record.json`, `qualification-report.json`, `numerical-results.json`, and its named NPZ fixtures:

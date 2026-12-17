@@ -995,3 +995,70 @@ def test_call_resolved_activation_only_passthrough_and_qlora_act_quant_conservat
     _, flops8_ckpt = _compile_step_analysis(m8, x_flops, mask8, checkpoint=True)
     _, flops8_nockpt = _compile_step_analysis(m8, x_flops, mask8, checkpoint=False)
     assert flops8_ckpt <= 1.05 * flops8_nockpt
+
+
+def test_call_resolved_compute_key_forwarding_and_hybrid_isolation():
+    import lignax.compute as lc
+
+    from meristax.core.layers import ComputeLinear
+
+    class _HybridPair(eqx.Module):
+        comp: ComputeLinear
+        plain_q: eqx.nn.Linear
+
+        def __call__(self, x: jax.Array) -> jax.Array:
+            return self.comp(x) + jax.vmap(self.plain_q)(x)
+
+    lin_a = eqx.nn.Linear(32, 32, use_bias=False, key=jr.PRNGKey(101))
+    lin_b = eqx.nn.Linear(32, 32, use_bias=False, key=jr.PRNGKey(102))
+    x = jr.normal(jr.PRNGKey(103), (4, 32), dtype=jnp.float32)
+
+    # 1. Float-weight compute model binds step keys inside call_resolved even without QArrays
+    comp_float = ComputeLinear.from_linear(lin_a, lc.presets.nvfp4, backend="emulated")
+    key = jr.PRNGKey(104)
+    seen_keys: list[jax.Array | None] = []
+
+    def _run_float(m: ComputeLinear) -> jax.Array:
+        seen_keys.append(m.quant_key)
+        return m(x)
+
+    out_cr = mxq.call_resolved(comp_float, _run_float, key=key, checkpoint=False)
+    assert seen_keys[0] is not None
+    out_direct = mxq.bind_compute_keys(comp_float, key)(x)
+    assert jnp.allclose(out_cr, out_direct, atol=1e-6)
+
+    # 2. partition_axes rejected on stochastic compute layers lacking ShardAxes
+    with pytest.raises(ValueError, match="ShardAxes"):
+        mxq.call_resolved(
+            comp_float,
+            lambda m: m(x),
+            key=key,
+            partition_axes=("tp",),
+        )
+
+    # 3. Hybrid model with ComputeLinear(weight=QArray) + plain eqx.nn.Linear(weight=QArray)
+    q_comp_w = lignax.quantize(lin_a.weight, lignax.presets.nvfp4_2d)
+    q_plain_w = lignax.quantize(lin_b.weight, lignax.presets.w8_per_channel)
+    hybrid = _HybridPair(
+        comp=ComputeLinear(q_comp_w, None, policy=lc.presets.nvfp4, backend="emulated"),
+        plain_q=eqx.tree_at(lambda m: m.weight, lin_b, q_plain_w),
+    )
+
+    for ckpt in (False, True):
+        observed: list[tuple[bool, bool]] = []
+
+        def _inspect_hybrid(
+            m: _HybridPair, _observed: list[tuple[bool, bool]] = observed
+        ) -> jax.Array:
+            _observed.append(
+                (
+                    isinstance(m.comp, ComputeLinear)
+                    and isinstance(m.comp.weight, lignax.QArray),
+                    m.comp.quant_key is not None,
+                )
+            )
+            return m(x)
+
+        out = mxq.call_resolved(hybrid, _inspect_hybrid, key=key, checkpoint=ckpt)
+        assert observed == [(True, True)]
+        assert jnp.all(jnp.isfinite(out))

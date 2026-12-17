@@ -123,14 +123,15 @@ half = load_weights(template, path=path, dtype=jnp.bfloat16, device=jax.devices(
 print(half.head.weight.dtype)  # bfloat16
 ```
 
-| Argument                 | Effect                                                                                                    |
-| ------------------------ | --------------------------------------------------------------------------------------------------------- |
-| `dtype`                  | Cast floating leaves as they are placed; integer and boolean leaves keep their stored dtype               |
-| `device`                 | A `jax.Device` or `jax.sharding.Sharding` every leaf is placed on, else JAX's default device              |
-| `strict=False`           | Skip, and log, tensors missing on either side; shapes of tensors on both sides must still match           |
-| `ignore_mismatched_head` | Keep the template's own values for `head`-tagged leaves the checkpoint lacks or stores with another shape |
-| `inference_mode`         | `True` (default) returns `eqx.nn.inference_mode(model)`; pass `False` to resume training                  |
-| `subfolder`, `revision`  | The component directory and the Hub branch, tag or commit of a Hub source                                 |
+| Argument                 | Effect                                                                                                                                                              |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dtype`                  | Cast floating leaves as they are placed; integer and boolean leaves keep their stored dtype                                                                         |
+| `compute`                | `True` (default) reconstructs or validates checkpoint `"compute"` layers (`ComputeLinear`); `False` skips compute wrapping (zero `lignax` import on float payloads) |
+| `device`                 | A `jax.Device` or `jax.sharding.Sharding` every leaf is placed on, else JAX's default device                                                                        |
+| `strict=False`           | Skip, and log, tensors missing on either side; shapes of tensors on both sides must still match                                                                     |
+| `ignore_mismatched_head` | Keep the template's own values for `head`-tagged leaves the checkpoint lacks or stores with another shape                                                           |
+| `inference_mode`         | `True` (default) returns `eqx.nn.inference_mode(model)`; pass `False` to resume training                                                                            |
+| `subfolder`, `revision`  | The component directory and the Hub branch, tag or commit of a Hub source                                                                                           |
 
 Tensors stream one at a time from memory-mapped files straight to `device`, so loading a sharded checkpoint never holds
 more than one shard on the host. Every mismatch is reported at once, before any tensor is read. With
@@ -171,17 +172,18 @@ print(info.architecture, info.modality, info.variant)  # vit vision tiny_vit
 print(info.weight_files, info.model_signature)
 ```
 
-| Field                                | Meaning                                                                       |
-| ------------------------------------ | ----------------------------------------------------------------------------- |
-| `architecture`, `modality`           | The registered model key that `from_pretrained` builds                        |
-| `variant`                            | The variant name the checkpoint was saved as, if any                          |
-| `model_config`                       | The recorded constructor arguments                                            |
-| `input_spec`, `provenance`           | The recorded free-form JSON                                                   |
-| `has_state`                          | Whether `state.safetensors` holds an `eqx.nn.State`                           |
-| `model_signature`                    | `sha256:` digest of the sorted tensor names and shapes (dtypes excluded)      |
-| `meristax_version`                   | The Meristax version that wrote it                                            |
-| `weight_files`, `total_weight_bytes` | The weight files, and the on-disk size of the weight and state files together |
-| `quantization`                       | Optional `config.json["quantization"]` payload (`None` for float checkpoints) |
+| Field                                         | Meaning                                                                                   |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `architecture`, `modality`                    | The registered model key that `from_pretrained` builds                                    |
+| `variant`                                     | The variant name the checkpoint was saved as, if any                                      |
+| `model_config`                                | The recorded constructor arguments                                                        |
+| `input_spec`, `provenance`                    | The recorded free-form JSON                                                               |
+| `has_state`                                   | Whether `state.safetensors` holds an `eqx.nn.State`                                       |
+| `model_signature`                             | `sha256:` digest of the sorted tensor names and shapes (dtypes excluded)                  |
+| `meristax_version`                            | The Meristax version that wrote it                                                        |
+| `weight_files`, `total_weight_bytes`          | The weight files, and the on-disk size of the weight and state files together             |
+| `quantization`                                | Optional `config.json["quantization"]` payload (`None` for float checkpoints)             |
+| `compute_layer_count`, `compute_policy_count` | Count of persisted `ComputeLinear` layers and deduplicated compute policies (`0` if none) |
 
 ## Expected Digests and Configuration
 
@@ -277,27 +279,48 @@ Loading a checkpoint never executes code from it:
 What these checks cannot tell you is whether a checkpoint is the one you meant to load. Pass `expected_sha256` from a
 source you trust, or a pinned `revision=`, when it comes from elsewhere.
 
-## Quantized Checkpoints
+## Quantized and Compute Checkpoints
 
-Models holding unpacked `lignax.QArray` weights and/or standalone activation quantizers (`StaticQuantizer` and zero-leaf
-`DynamicQuantizer` inside `ActQuantized` or `AttentionActQuant`) save through the same `save_model` / `load_weights` /
-`from_pretrained` API under `format_version = 1`. `config.json` gains a `"quantization"` object with symmetric optional
-`"weights"` (`PlanManifest`) and `"activations"` sections plus a fingerprint (omitted on float checkpoints, which stay
-byte-identical; weight-only checkpoints keep byte-identical fingerprints). Sub-byte (`bits <= 4`) `QArray.values` pack
-into `uint8` lanes and sub-byte `zero_point` tensors (on both `QArray` and `StaticQuantizer`) widen to `int8`/`uint8`
-one leaf at a time on the host.
+Models holding unpacked `lignax.QArray` weights, standalone activation quantizers (`StaticQuantizer` and zero-leaf
+`DynamicQuantizer` inside `ActQuantized` or `AttentionActQuant`), and/or low-precision hardware compute layers
+(`ComputeLinear`) save through the same `save_model` / `load_weights` / `from_pretrained` API under
+`format_version = 1`. `config.json` gains a `"quantization"` object with symmetric optional `"weights"`
+(`PlanManifest`), `"activations"`, and deduplicated `"compute"` sections plus a fingerprint (omitted on float
+checkpoints, which stay byte-identical; weight-only checkpoints keep byte-identical fingerprints). Sub-byte
+(`bits <= 4`) `QArray.values` pack into `uint8` lanes and sub-byte `zero_point` tensors (on both `QArray` and
+`StaticQuantizer`) widen to `int8`/`uint8` one leaf at a time on the host.
 
-- `inspect_checkpoint`, `load_weights`, and `from_pretrained` validate both manifests, packed wire headers, trailing
+- **Portable compute metadata:** `"compute"` persists only the mathematical `lignax.compute.Policy` recipes and target
+  paths (`kind: "linear"`), never machine-local runtime settings (`backend`, `require_hardware`, `shard_axes`,
+  `out_feature_axis`, `vmap_axes`) or bound ephemeral `quant_key` buffers (cleared automatically on save and load).
+  Reconstructed `ComputeLinear` layers default to `backend="native", require_hardware=False` with zero probes at load
+  time; chain `meristax.quantize.with_compute_backend(model, ...)` to enforce `require_hardware=True`, switch to
+  `"emulated"`, or attach sharding.
+- **Loading with `compute: bool = True`:**
+  - `compute=True` (default): reconstructs `ComputeLinear` on plain templates, validates per-path `Policy` equality on
+    pre-prepared compute templates, and verifies every frozen `QArray` weight against its compute `Policy`.
+  - `compute=False`: skips `"compute"` reconstruction while still validating schema structure, `CheckpointLimits`,
+    headers, and fingerprints with zero `lignax` imports on float-weight payloads (loading plain `eqx.nn.Linear` float
+    or Design 03 `QArray` weights, or preserving an already-prepared compute template's layers).
+- **Inspection without importing `lignax`:** `inspect_checkpoint` populates `compute_layer_count` and
+  `compute_policy_count` directly from `config.json` without importing `lignax` (unless a pre-prepared `ComputeLinear`
+  `model=` template is passed to verify per-path `Policy` equality).
+- `inspect_checkpoint`, `load_weights`, and `from_pretrained` validate all manifests, packed wire headers, trailing
   padding bits, code bounds, and unpacked `CheckpointLimits` before reading tensor payloads, and reconstruct
-  `ActQuantized` and `AttentionActQuant` containers automatically on load.
+  `ActQuantized`, `AttentionActQuant`, and `ComputeLinear` containers automatically on load.
 - Passing `dtype=` updates `QArray.compute_dtype` and casts unquantized float leaves while keeping quantized weight
-  payloads/scales and `StaticQuantizer` scales/zero-points in their exact stored dtypes (`float32` / integer).
-- Passing `ignore_mismatched_head=True` unwraps or skips mismatched quantized head projections and keeps a fresh float
-  head while loading the quantized backbone.
+  payloads/scales and `StaticQuantizer` scales/zero-points in their exact stored dtypes (`float32` / integer). When a
+  loaded model contains active `ComputeLinear` layers, `dtype=` must be one of
+  `{jnp.bfloat16, jnp.float16, jnp.float32}`.
+- Passing `ignore_mismatched_head=True` unwraps or skips mismatched quantized or compute head projections and keeps a
+  fresh float head while loading the backbone.
 - `save_model` refuses `FakeQuantized` wrappers and unconverted `LearnedQuantizer` nodes (call `lignax.convert(model)`
   first), `_FixedCodes` training weights (call `meristax.quantize.freeze_codes(model)` first), pre-packed
-  `QArray(packed=True)`, and any quantized model still holding PEFT wrappers (merge/strip or save adapter deltas with
-  `meristax.finetune.save_delta`).
+  `QArray(packed=True)`, non-serializable custom `OperandQuantizer`s (call `meristax.quantize.strip_compute(model)`
+  first to save a plain float checkpoint), and any quantized or compute model still holding PEFT wrappers (merge/strip
+  or save adapter deltas with `meristax.finetune.save_delta`). Built-in `Provisional` presets (`mxfp4`,
+  `nvfp4_four_over_six`, `nvfp4_quartet_ii`) are serializable for experimental runs, though their defaults and schemas
+  track `lignax 0.x` evolution (see [stability policy](stability.md#explicitly-experimental-surface)).
 
 `mxq.quantize_ptq` returns a report of how it quantized each weight and activation. Store it as `provenance`, and read
 it back without loading any weights:

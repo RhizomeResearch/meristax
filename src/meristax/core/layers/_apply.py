@@ -60,13 +60,20 @@ def _layer_compute_dtype(module: Any) -> jnp.dtype:
     return logical_weight_dtype(current.weight)
 
 
+def wants_batched_dispatch(module: Any) -> bool:
+    """Return whether *module* opts into receiving full ND tensors via ``_call_batched``."""
+    return hasattr(module, "_call_batched") and bool(
+        getattr(module, "_is_batched_dispatch", True)
+    )
+
+
 def _apply_linear(
     module: eqx.Module,
     x: jax.Array,
     *,
     key: Any = None,
     inference: bool | None = None,
-    site: int = 0,
+    site: int | None = 0,
 ) -> jax.Array:
     """Apply a vector module to every vector along the last axis of *x*.
 
@@ -74,9 +81,8 @@ def _apply_linear(
     that method (see :func:`meristax.core._prng.site_key`).
     """
 
-    batched = getattr(module, "_call_batched", None)
-    if batched is not None and getattr(module, "_is_batched_dispatch", True):
-        return batched(
+    if wants_batched_dispatch(module):
+        return module._call_batched(  # type: ignore[attr-defined]
             x,
             key=key,
             inference=inference,
@@ -98,7 +104,7 @@ def _apply_module_last_dim(
     *,
     key: Any = None,
     inference: bool | None = None,
-    site: int = 0,
+    site: int | None = 0,
 ) -> jax.Array:
     """Apply a vector module independently over every leading dimension.
 
@@ -106,9 +112,8 @@ def _apply_module_last_dim(
     lowers to a different program for inputs that are not matrices.
     """
 
-    batched = getattr(module, "_call_batched", None)
-    if batched is not None and getattr(module, "_is_batched_dispatch", True):
-        return batched(
+    if wants_batched_dispatch(module):
+        return module._call_batched(  # type: ignore[attr-defined]
             x,
             key=key,
             inference=inference,
@@ -154,7 +159,7 @@ def _apply_keyed(
     *,
     key: Any,
     inference: bool | None,
-    site: int,
+    site: int | None,
 ) -> jax.Array:
     flat = x.reshape(-1, x.shape[-1])
     if inference is True or key is None:

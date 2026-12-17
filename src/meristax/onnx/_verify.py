@@ -17,7 +17,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from meristax.core._quantize import has_quantized_nodes, resolve_unwrapped
+from meristax.core._quantize import (
+    has_compute_layers,
+    has_quantized_nodes,
+    resolve_unwrapped,
+)
 
 from ._rounding import shift_rounding_boundaries
 
@@ -453,6 +457,12 @@ def verify_onnx(
     if not (np.isfinite(rounding_margin) and rounding_margin >= 0):
         raise ValueError(
             f"rounding_margin must be a finite number >= 0, got {rounding_margin!r}."
+        )
+    if has_compute_layers(model):
+        raise ValueError(
+            "meristax.onnx.verify_onnx does not support models containing "
+            "low-precision compute layers; call meristax.quantize.strip_compute(model) "
+            "before verifying."
         )
 
     onnx, ort = _import_verify_deps()

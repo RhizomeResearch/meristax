@@ -210,7 +210,7 @@ class FourierFTConfig:
     )
 
 
-class LoRALinear(eqx.Module):
+class LoRALinear(_common._BatchedPEFTMixin, eqx.Module):
     """LoRA wrapper for linear-like modules."""
 
     _is_peft_wrapper: ClassVar[bool] = True
@@ -318,8 +318,10 @@ class LoRALinear(eqx.Module):
         lora_B = _mask_projection_segments(lora_B, self.projection_segments)
         if self.fan_in_fan_out:
             update = (x_drop @ self.lora_A.T) @ lora_B.T
-        else:
+        elif x_drop.ndim == 1:
             update = lora_B @ (self.lora_A @ x_drop)
+        else:
+            update = (x_drop @ self.lora_A.T) @ lora_B.T
         return _common.as_activation(y + update * self.scaling, x)
 
     def delta_weight(self) -> jax.Array:
@@ -347,7 +349,7 @@ class LoRAMergedLinear(LoRALinear):
     """LoRA wrapper for fused projections such as QKV linears."""
 
 
-class LoRAFALinear(eqx.Module):
+class LoRAFALinear(_common._BatchedPEFTMixin, eqx.Module):
     """LoRA-FA wrapper with frozen A and trainable B."""
 
     _is_peft_wrapper: ClassVar[bool] = True
@@ -451,7 +453,10 @@ class LoRAFALinear(eqx.Module):
             return _common.as_activation(y, x)
         if not self.custom_vjp:
             frozen_A = jax.lax.stop_gradient(self.frozen_A)
-            update = (self.lora_fa_B @ (frozen_A @ x)) * self.scaling
+            if x.ndim == 1:
+                update = (self.lora_fa_B @ (frozen_A @ x)) * self.scaling
+            else:
+                update = ((x @ frozen_A.T) @ self.lora_fa_B.T) * self.scaling
             return _common.as_activation(y + update, x)
         # The hand-written cotangents take the dtype of their inputs, so every
         # input shares one dtype; at least float32 also keeps the corrected
@@ -491,7 +496,7 @@ class LoRAFALinear(eqx.Module):
         return _unmerge_additive_lora(self)
 
 
-class RandLoRALinear(eqx.Module):
+class RandLoRALinear(_common._BatchedPEFTMixin, eqx.Module):
     """RandLoRA wrapper with frozen random bases and trainable composition scales."""
 
     _is_peft_wrapper: ClassVar[bool] = True
@@ -628,7 +633,7 @@ class RandLoRALinear(eqx.Module):
         return _unmerge_additive_lora(self)
 
 
-class FourierFTLinear(eqx.Module):
+class FourierFTLinear(_common._BatchedPEFTMixin, eqx.Module):
     """Sparse spectral delta wrapper for linear-like modules."""
 
     _is_peft_wrapper: ClassVar[bool] = True
@@ -707,7 +712,9 @@ class FourierFTLinear(eqx.Module):
         y = _common.call_base(self.base, x, key=key, inference=inference)
         if self.merged:
             return _common.as_activation(y, x)
-        return _common.as_activation(y + self.delta_weight() @ x, x)
+        delta = self.delta_weight()
+        update = delta @ x if x.ndim == 1 else x @ delta.T
+        return _common.as_activation(y + update, x)
 
     def delta_weight(self) -> jax.Array:
         """Reconstruct the real dense update by inverse DFT."""
@@ -746,7 +753,7 @@ class FourierFTLinear(eqx.Module):
         return _unmerge_additive_lora(self)
 
 
-class AdaLoRAModule(eqx.Module):
+class AdaLoRAModule(_common._BatchedPEFTMixin, eqx.Module):
     """AdaLoRA SVD-triplet wrapper with JIT-stable maximum rank."""
 
     _is_peft_wrapper: ClassVar[bool] = True
@@ -818,7 +825,11 @@ class AdaLoRAModule(eqx.Module):
     ) -> jax.Array:
         y = _common.call_base(self.base, x, key=key, inference=inference)
         if not self.merged:
-            y = y + (self._scaled_left_factor() @ (self.Q @ x)) * self.scaling
+            left = self._scaled_left_factor()
+            if x.ndim == 1:
+                y = y + (left @ (self.Q @ x)) * self.scaling
+            else:
+                y = y + ((x @ self.Q.T) @ left.T) * self.scaling
         return _common.as_activation(y, x)
 
     def _scaled_left_factor(self) -> jax.Array:
@@ -2090,19 +2101,30 @@ def _lora_fa_update_frozen(
     x: jax.Array,
     scaling: jax.Array,
 ) -> jax.Array:
-    return (B @ (A @ x)) * scaling
+    if x.ndim == 1:
+        return (B @ (A @ x)) * scaling
+    return ((x @ A.T) @ B.T) * scaling
 
 
 def _lora_fa_update_frozen_fwd(A, B, x, scaling):
-    z = A @ x
-    return (B @ z) * scaling, (A, B, z, scaling)
+    if x.ndim == 1:
+        z = A @ x
+        return (B @ z) * scaling, (A, B, z, scaling)
+    z = x @ A.T
+    return (z @ B.T) * scaling, (A, B, z, scaling)
 
 
 def _lora_fa_update_frozen_bwd(residual, cotangent):
     A, B, z, scaling = residual
     grad_A = jnp.zeros_like(A)
-    grad_B = jnp.outer(cotangent, z) * scaling
-    grad_x = A.T @ (B.T @ cotangent) * scaling
+    if cotangent.ndim == 1:
+        grad_B = jnp.outer(cotangent, z) * scaling
+        grad_x = A.T @ (B.T @ cotangent) * scaling
+    else:
+        flat_c = cotangent.reshape(-1, cotangent.shape[-1])
+        flat_z = z.reshape(-1, z.shape[-1])
+        grad_B = (flat_c.T @ flat_z) * scaling
+        grad_x = ((cotangent @ B) @ A) * scaling
     return grad_A, grad_B, grad_x, None
 
 
@@ -2120,20 +2142,31 @@ def _lora_fa_update_corrected(
     scaling: jax.Array,
     correction_matrix: jax.Array,
 ) -> jax.Array:
-    return (B @ (A @ x)) * scaling
+    if x.ndim == 1:
+        return (B @ (A @ x)) * scaling
+    return ((x @ A.T) @ B.T) * scaling
 
 
 def _lora_fa_update_corrected_fwd(A, B, x, scaling, correction_matrix):
-    z = A @ x
-    return (B @ z) * scaling, (A, B, z, scaling, correction_matrix)
+    if x.ndim == 1:
+        z = A @ x
+        return (B @ z) * scaling, (A, B, z, scaling, correction_matrix)
+    z = x @ A.T
+    return (z @ B.T) * scaling, (A, B, z, scaling, correction_matrix)
 
 
 def _lora_fa_update_corrected_bwd(residual, cotangent):
     A, B, z, scaling, correction_matrix = residual
-    raw_grad_B = jnp.outer(cotangent, z) * scaling
+    if cotangent.ndim == 1:
+        raw_grad_B = jnp.outer(cotangent, z) * scaling
+        grad_x = A.T @ (B.T @ cotangent) * scaling
+    else:
+        flat_c = cotangent.reshape(-1, cotangent.shape[-1])
+        flat_z = z.reshape(-1, z.shape[-1])
+        raw_grad_B = (flat_c.T @ flat_z) * scaling
+        grad_x = ((cotangent @ B) @ A) * scaling
     grad_A = jnp.zeros_like(A)
     grad_B = (raw_grad_B @ correction_matrix) / (scaling**2)
-    grad_x = A.T @ (B.T @ cotangent) * scaling
     return grad_A, grad_B, grad_x, None, None
 
 

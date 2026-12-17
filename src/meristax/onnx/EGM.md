@@ -16,12 +16,15 @@ Public exports (lazily resolved via PEP 562 `__getattr__` in [`__init__.py`](./_
   `OnnxProfileReport(ok, profile, opset, required_opset, issues)` with `.raise_for_issues()` (raises `ValueError`)
   `[_profiles.py:OnnxProfileIssue]` `[_profiles.py:OnnxProfileReport]`.
 - `validate_onnx_profile(model, profile="onnx_qdq", *, opset=21, allow_unconverted=False) -> OnnxProfileReport`
-  `[_profiles.py:validate_onnx_profile]`: validates attention implementation, `bfloat16` `Conv`/`ConvTranspose` opset
-  floors (`>= 22`), weight and activation encodings via `lignax.export_ops.onnx_lowering_params(..., scale_ndim=...)`
-  and `lignax.export_ops.MIN_ONNX_OPSET` (raising `float8_e8m0fnu` scales to opset 24; a half-precision compute dtype
-  adds no floor), multi-host addressability, and unconverted/packed/PEFT preconditions in one offline pass
-  (`allow_unconverted=True` projects `FakeQuantized` and `LearnedQuantizer` to post-`lignax.convert()` encodings for
-  pre-QAT validation).
+  `[_profiles.py:validate_onnx_profile]`: validates attention implementation, active low-precision compute layers
+  (zero-`lignax`-import `is_compute_layer` check recording `OnnxProfileIssue(code="compute_layer")` directing callers to
+  `meristax.quantize.strip_compute(model)`, while scoping the `unmerged_peft` check to
+  `has_quantized_weights(model) or has_quantized_activations(model)` so float `LoRA(ComputeLinear)` reports only
+  `compute_layer`), `bfloat16` `Conv`/`ConvTranspose` opset floors (`>= 22`), weight and activation encodings via
+  `lignax.export_ops.onnx_lowering_params(..., scale_ndim=...)` and `lignax.export_ops.MIN_ONNX_OPSET` (raising
+  `float8_e8m0fnu` scales to opset 24; a half-precision compute dtype adds no floor), multi-host addressability, and
+  unconverted/packed/PEFT preconditions in one offline pass (`allow_unconverted=True` projects `FakeQuantized` and
+  `LearnedQuantizer` to post-`lignax.convert()` encodings for pre-QAT validation).
 - `export_onnx(model, fn, *, inputs, output_path=None, profile="auto", opset=21, external_data_threshold=1_932_735_283, input_names=None, output_names=None, model_name=None, **to_onnx_kwargs) -> onnx.ModelProto | Path`
   `[_export.py:export_onnx]`: resolves `"auto"` to `"onnx_qdq"` only when quantized nodes exist, pass `"onnx_qdq"`
   validation, and both `"lignax.dequantize_linear"` and `"lignax.quantize_dequantize_linear"` are registered in
@@ -44,10 +47,12 @@ Public exports (lazily resolved via PEP 562 `__getattr__` in [`__init__.py`](./_
   `OnnxVerificationReport(profile, opset, batches_tested, raw_qdq_ops, fused_quant_ops, float_kernel_ops, remaining_qdq_ops, opt_off_vs_jax, opt_on_vs_opt_off, rounding_margin=0.0, opt_off_vs_jax_rounding_batches=0, opt_on_vs_opt_off_rounding_batches=0)`
   `[_verify.py:OutputDiffStats]` `[_verify.py:OnnxVerificationReport]`.
 - `verify_onnx(onnx_model_or_path, model, fn, sample_batches, *, providers=("CPUExecutionProvider",), rtol=None, atol=None, min_cosine_similarity=None, require_qdq_fusion=False, rounding_margin=1e-4) -> OnnxVerificationReport`
-  `[_verify.py:verify_onnx]`: validates structure via path-based `onnx.checker.check_model`, warns (`UserWarning`) when
-  fewer than 2 batches are supplied for symbolic batch graphs, rejects leaked PRNG/remat/custom-`jax` ops, runs Pass A
-  (`ORT_DISABLE_ALL` vs. `eqx.filter_jit(fn)(resolve_unwrapped(model), *batch)`, default `rtol=1e-4, atol=1e-4`) and
-  Pass B (`ORT_ENABLE_ALL` pinning `session.qdq_matmulnbits_accuracy_level="0"` vs. Pass A, default `1e-4` float or
+  `[_verify.py:verify_onnx]`: rejects active compute layers (`has_compute_layers(model)`) upfront with `ValueError`
+  directing callers to `meristax.quantize.strip_compute(model)` before `_import_verify_deps()`, validates structure via
+  path-based `onnx.checker.check_model`, warns (`UserWarning`) when fewer than 2 batches are supplied for symbolic batch
+  graphs, rejects leaked PRNG/remat/custom-`jax` ops, runs Pass A (`ORT_DISABLE_ALL` vs.
+  `eqx.filter_jit(fn)(resolve_unwrapped(model), *batch)`, default `rtol=1e-4, atol=1e-4`) and Pass B (`ORT_ENABLE_ALL`
+  pinning `session.qdq_matmulnbits_accuracy_level="0"` vs. Pass A, default `1e-4` float or
   `rtol=1e-2, atol=1e-2, min_cosine_similarity=0.999` quantized), and collects ORT execution-profiler fusion telemetry
   (`fused_quant_ops`, `float_kernel_ops` for the `Conv`/`ConvTranspose`/`MatMul`/`Gemm`/`Einsum` kernels that stayed in
   floating point and their `Fused*` forms, and `remaining_qdq_ops`, bounded to the first `Session/model_run` window and

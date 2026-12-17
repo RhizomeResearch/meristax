@@ -185,8 +185,9 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   changes. `extract_features` and `AttentionPoolingProbe` raise `TypeError` pointing to
   `meristax.quantize.call_resolved` when called directly on unwrapped weight-quantized models
   (`has_unwrapped_quantized_weights`), allowing float-weight activation-quantized models to execute directly. All 12
-  public merging functions in `merging.py` (including `TaskVector.delta`) reject quantized models
-  (`has_quantized_nodes`) with `ValueError`. A `freeze` target that matches nothing raises `ValueError` unless it sets
+  public merging functions in `merging.py` (including `TaskVector.delta`) reject quantized or low-precision compute
+  models (`has_quantized_nodes`, including `ComputeLinear`) with `ValueError` pointing to
+  `meristax.quantize.strip_compute`. A `freeze` target that matches nothing raises `ValueError` unless it sets
   `allow_empty`, as the `embedding.patch` freeze that `full_ft_llrd` and `partial_ft_last_k_blocks` apply by default
   (`freeze_patch_embed=True`) does, so those recipes run on models without a patch embedding. An empty selection raises
   `ValueError` unless the mode is `frozen`; `TrainableSpec.expected_logical_ids` must match the selection exactly
@@ -238,12 +239,14 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   `trainable_paths` treats every floating leaf except buffers as trainable and gives buffers the label `None`
   [config.py:LLRDConfig] [labels.py:make_labeled_param_info_tree]
 - `TargetSpec` resolution is the union of `tags_all`, `tags_any`, `include`, `predicate`, and `info_predicate` (all
-  inexact leaves when none is set), filtered by depth bounds and `exclude`. `predicate` is also called on whole `eqx.nn`
-  `Linear`, `LayerNorm`, `Embedding`, and `Conv` (any spatial rank) modules, and a matching module selects every leaf
-  under it. `include` and `exclude` globs match the escaped path, the plain dot-joined path, and the path with
-  `ActQuantized.layer` segments stripped so `*blocks.0.*` also matches wrapped projections and dictionary keys
-  `"blocks.0.attn"` [selectors.py:\_matches_pattern] [selectors.py:\_pattern_paths_for_info]. An empty result raises
-  `ValueError` unless `allow_empty`; `expected_logical_ids` must match exactly [selectors.py:resolve_target]
+  inexact leaves when none is set), filtered by depth bounds and `exclude`. `is_linear` and `_is_selector_module` treat
+  both `eqx.nn.Linear` and `ComputeLinear` as linear modules (`meristax.core._quantize.is_linear_module`); `predicate`
+  is also called on whole `eqx.nn` `Linear`, `ComputeLinear`, `LayerNorm`, `Embedding`, and `Conv` (any spatial rank)
+  modules, and a matching module selects every leaf under it. `include` and `exclude` globs match the escaped path, the
+  plain dot-joined path, and the path with `ActQuantized.layer` segments stripped so `*blocks.0.*` also matches wrapped
+  projections and dictionary keys `"blocks.0.attn"` [selectors.py:\_matches_pattern]
+  [selectors.py:\_pattern_paths_for_info] [selectors.py:is_linear] [selectors.py:\_is_selector_module]. An empty result
+  raises `ValueError` unless `allow_empty`; `expected_logical_ids` must match exactly [selectors.py:resolve_target]
   [selectors.py:\_resolve_predicate_paths] [selectors.py:\_check_expected_ids]
 - `path_to_str` escapes `\` and `.` and prefixes integer-looking string parts with `\s`, so `str_to_path` round-trips
   paths unambiguously [paths.py:\_format_path_part] [paths.py:\_decode_path_part]
@@ -307,10 +310,12 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   between norm and head only when the norm needs one. All seven non-identity vector readout heads (`LinearHead`,
   `LayerNormReadoutHead`, `MultiLabelHead`, `MLPHead`, `ProjectionHead`, `ContrastiveProjectionHead`, `CTCHead`) and
   `DenseFeatureAdapter` inherit field-free `_BatchedQuantHeadMixin`, which activates `_call_batched` strictly when
-  `has_quantized_activations(self)` is true (folding `site_key(key, site, inference=inference)` and delegating to
-  `self(x, key=call_key, inference=inference)` through `peft/_common.py:apply_last_axis` without altering pure-float
-  traces or PRNG splits) [heads.py:MLPHead.\_needs_key] [heads.py:\_BatchedQuantHeadMixin]
-  [heads.py:LayerNormReadoutHead.\_\_call\_\_] [peft/\_common.py:apply_last_axis]
+  `has_quantized_activations(self)` or `has_compute_layers(self)` is true (accepting `site: int | None = 0`, folding
+  `site_key(key, site, inference=inference)` and delegating to `self(x, key=call_key, inference=inference)` through
+  `peft/_common.py:apply_last_axis` without altering pure-float traces or PRNG splits); `_call_head` dispatches
+  `ComputeLinear` heads through `apply_last_axis` via `is_linear_module` [heads.py:MLPHead.\_needs_key]
+  [heads.py:\_BatchedQuantHeadMixin] [heads.py:\_call_head] [heads.py:LayerNormReadoutHead.\_\_call\_\_]
+  [peft/\_common.py:apply_last_axis]
 - `LinearHead`, `MultiLabelHead`, `MLPHead`, `AttentionPoolingClassifierHead`, and `CTCHead` return raw logits, and
   `LayerNormReadoutHead` returns its wrapped head's output. `IdentityHead`, `ProjectionHead`, and `DenseFeatureAdapter`
   return features, and `ContrastiveProjectionHead` returns features that are L2-normalized by default
@@ -420,13 +425,14 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   `disable_stochastic_depth` return the model unchanged, without resolving `exclude`, when it has no module of the types
   they change. `replace_head` and `transfer_head` collapse `ActQuantized` child paths (`*.layer.*`, `*.quantizer.*`,
   `*.output_quantizer.*`) to the enclosing head slot, unwrap through `core.layers._apply._unwrap_layer`, and compare
-  only the input widths of the old and new heads, read from each head's first `eqx.nn.Linear` or `eqx.nn.Conv` layer,
-  because a replacement head defines its own outputs; `replace_head` checks `sample_features` on axis 0 for a conv head
-  and on the last axis otherwise. Output widths, read from the last such layer, are checked only against declared
-  dimensions: `make_linear_probe` and `vision.make_dense_probe` compare a given head with their `in_features` and
-  `out_features` [surgery.py:\_set_module_probability] [surgery.py:\_head_layer]
-  [surgery.py:\_validate_head_replacement] [surgery.py:\_validate_declared_head_dimensions]
-  [feature_extraction.py:\_linear_probe_head] [vision/dense.py:make_dense_probe]
+  only the input widths of the old and new heads, read from each head's first linear (`eqx.nn.Linear` or `ComputeLinear`
+  via `_is_head_layer`) or `eqx.nn.Conv` layer, because a replacement head defines its own outputs; `replace_head`
+  checks `sample_features` on axis 0 for a conv head and on the last axis otherwise. Output widths, read from the last
+  such layer, are checked only against declared dimensions: `make_linear_probe` and `vision.make_dense_probe` compare a
+  given head with their `in_features` and `out_features` [surgery.py:\_set_module_probability]
+  [surgery.py:\_is_head_layer] [surgery.py:\_head_layer] [surgery.py:\_validate_head_replacement]
+  [surgery.py:\_validate_declared_head_dimensions] [feature_extraction.py:\_linear_probe_head]
+  [vision/dense.py:make_dense_probe]
 - `adapter_transformer`, `adaptformer_transformer`, `lora_transformer`, `lora_transformer_all_linear`,
   `task_adapter_bank`, and `inspect_trainables` take a `tagger` like the other recipes; `vpt_deep` does not, as
   `apply_prompts` uses none. `lora_transformer_all_linear` wraps every `eqx.nn.Linear` except those holding a leaf the
@@ -524,10 +530,13 @@ optimizer or training loop: plans expose labels and masks for the caller's optim
   tags `resolve_trainable_paths` drops), plus every `delta_tree` entry. A selected leaf that equals `base_model` is not
   stored and not counted. The value is informational: no hash, fingerprint, or load check reads it
   [serialization.py:\_delta_param_count] [serialization.py:\_bundle_stats]
-- Loading a scale/shift or IA3 delta sizes the target layer with the rules the method applies with (a scale/shift
-  layer's width from `out_features`, `shape`, `weight` or `scale`; IA3 segments within the output rows) and raises
-  `FineTuneBundleError` when they fail [serialization.py:\_build_scale_shift_wrapper]
-  [serialization.py:\_build_ia3_wrapper] [peft/scale_shift.py:\_infer_output_dim] [peft/ia3.py:\_ia3_dim]
+- Loading a scale/shift, IA3, VeRA, or DoRA delta accepts both `eqx.nn.Linear` and `ComputeLinear` target layers
+  (`is_linear_module`, so deltas extracted from a `ComputeLinear` base load onto a stripped float base and vice versa,
+  with `lineage.quantization_fingerprint` ignoring compute policies), sizes the target layer with the rules the method
+  applies with (a scale/shift layer's width from `out_features`, `shape`, `weight` or `scale`; IA3 segments within the
+  output rows), and raises `FineTuneBundleError` when they fail [serialization.py:\_build_scale_shift_wrapper]
+  [serialization.py:\_build_ia3_wrapper] [serialization.py:\_build_vera_wrapper] [serialization.py:\_build_dora_wrapper]
+  [peft/scale_shift.py:\_infer_output_dim] [peft/ia3.py:\_ia3_dim]
 
 ## Side Effects
 

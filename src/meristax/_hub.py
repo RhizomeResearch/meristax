@@ -391,20 +391,118 @@ def render_card(
     return f"---\n{front_matter}\n---\n\n# {repo_id.split('/')[-1]}\n\n{body}"
 
 
+def _raw_policy_requires_key(obj: Any) -> bool:
+    """Detect stochastic rounding or RHT in a raw JSON policy dict without importing ``lignax``."""
+    if isinstance(obj, Mapping):
+        if (
+            obj.get("rounding") == "stochastic"
+            or obj.get("rht") is not None
+            or obj.get("kind") == "ms_eden"
+        ):
+            return True
+        return any(_raw_policy_requires_key(val) for val in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_raw_policy_requires_key(item) for item in obj)
+    return False
+
+
+def _weight_owner_path(weight_path: str) -> str | None:
+    if weight_path == "weight":
+        return ""
+    if weight_path.endswith(".weight"):
+        return weight_path[: -len(".weight")]
+    return None
+
+
 def render_model_card(
     repo_id: str, config: Mapping[str, Any], card_metadata: Mapping[str, Any] | None
 ) -> str:
     """Return the ``README.md`` of a checkpoint with *config* uploaded to *repo_id*."""
 
-    quantized = bool(config.get("quantization"))
-    tags = [config["modality"], *(["quantized"] if quantized else ())]
-    if quantized:
+    raw_q = config.get("quantization")
+    q: Mapping[str, Any] = raw_q if isinstance(raw_q, Mapping) else {}
+    raw_weights = q.get("weights")
+    weights_cfg: Mapping[str, Any] = (
+        raw_weights if isinstance(raw_weights, Mapping) else {}
+    )
+    raw_compute = q.get("compute")
+    compute_cfg: Mapping[str, Any] = (
+        raw_compute if isinstance(raw_compute, Mapping) else {}
+    )
+    has_weights = bool(weights_cfg)
+    has_activations = bool(q.get("activations"))
+    has_compute = bool(compute_cfg)
+    is_quantized = has_weights or has_activations
+    tags = [config["modality"], *(["quantized"] if is_quantized else ())]
+
+    raw_compute_entries = compute_cfg.get("entries")
+    compute_entries: Mapping[str, Any] = (
+        raw_compute_entries if isinstance(raw_compute_entries, Mapping) else {}
+    )
+    raw_weight_entries = weights_cfg.get("entries")
+    weight_entries: Mapping[str, Any] = (
+        raw_weight_entries if isinstance(raw_weight_entries, Mapping) else {}
+    )
+    direct_compute_serving = (
+        has_compute
+        and not has_activations
+        and all(
+            _weight_owner_path(w_path) in compute_entries for w_path in weight_entries
+        )
+    )
+
+    if direct_compute_serving:
+        raw_policies = compute_cfg.get("policies")
+        policies_map: Mapping[str, Any] = (
+            raw_policies if isinstance(raw_policies, Mapping) else {}
+        )
+        needs_keys = any(
+            _raw_policy_requires_key(raw_policy) for raw_policy in policies_map.values()
+        )
+        lines: list[str] = []
+        if needs_keys:
+            lines.append("import jax.random as jr")
+        lines.append("import meristax")
+        if needs_keys:
+            lines.append("import meristax.quantize")
+        lines.append("")
+        if config["has_state"]:
+            lines.append(
+                f'model, state = meristax.from_pretrained_with_state("{repo_id}")'
+            )
+            if needs_keys:
+                lines.append(
+                    "model = meristax.quantize.bind_compute_keys(model, jr.PRNGKey(0))"
+                )
+            lines.append("# out, state = model(x, state)")
+        else:
+            lines.append(f'model = meristax.from_pretrained("{repo_id}")')
+            if needs_keys:
+                lines.append(
+                    "model = meristax.quantize.bind_compute_keys(model, jr.PRNGKey(0))"
+                )
+            lines.append("# out = model(x)")
+        lines.append(
+            "# model = meristax.quantize.with_compute_backend(model, require_hardware=True)"
+        )
+        lines.append(
+            "# Pass compute=False (or call meristax.quantize.strip_compute(model)) for plain weights."
+        )
+        snippet = "\n".join(lines) + "\n"
+    elif is_quantized or has_compute:
+        extra = (
+            "# loaded = meristax.quantize.with_compute_backend(loaded, require_hardware=True)\n"
+            "# Pass compute=False (or call meristax.quantize.strip_compute(loaded)) for plain weights.\n"
+            if has_compute
+            else ""
+        )
         if config["has_state"]:
             snippet = (
                 "import meristax\n"
                 "import meristax.quantize\n\n"
                 f'model, state = meristax.from_pretrained_with_state("{repo_id}")\n'
                 "# out, state = meristax.quantize.call_resolved(model, lambda m: m(x, state))\n"
+                + extra.replace("loaded", "model")
             )
         else:
             snippet = (
@@ -412,6 +510,7 @@ def render_model_card(
                 "import meristax.quantize\n\n"
                 f'loaded = meristax.from_pretrained("{repo_id}")\n'
                 "# out = meristax.quantize.call_resolved(loaded, lambda m: m(x))\n"
+                + extra
             )
     else:
         loader = (

@@ -7,6 +7,23 @@ version 2.0.0 onward.
 
 ### Added
 
+- Low-precision hardware compute (`ComputeLinear` in `meristax.core.layers` and `meristax.quantize`, backed by
+  `lignax>=0.3.0,<0.4.0` and `jax>=0.11.2`): flat standalone linear layer executing native FP8 (`fp8_tensorwise`,
+  `fp8_rowwise`), MXFP8 (`mxfp8`), NVFP4 (`nvfp4`), experimental `Provisional` presets (`mxfp4`, `nvfp4_four_over_six`,
+  `nvfp4_quartet_ii`), and custom `OperandQuantizer`s over floating-point or unpacked frozen `QArray` weights with
+  coalesced `jax.vmap` execution, decoupled live-path `bind_compute_keys`, and zero eager `lignax` imports.
+- Compute planning and lifecycle APIs in `meristax.quantize`: `ComputeSite`, `ComputePlan` (with `ComputePlan.merge`),
+  `ComputePlanReport`, `compute_plan`, `explain_compute`, `prepare_compute`, `strip_compute`, `with_compute_backend`,
+  and `bind_compute_keys`, plus `call_resolved` key forwarding and fail-closed guards on incompatible quantization,
+  merging, and ONNX export (`OnnxProfileIssue(code="compute_layer")`).
+- Batched PEFT dispatch (`_BatchedPEFTMixin` across all 8 call-forwarding PEFT wrappers and `DoRALinear`, native
+  bias-free QDoRA with per-layer rematerialized FP32 direction norms, `MaskedKeyAttention` zero-probe bypass, and
+  `OrthogonalLinear` fail-closed guard) plus zero-import `_auxinax_layer_kind = "linear"` recognition for Auxinax
+  structured matrix optimizers.
+- Portable compute checkpoint persistence (`config.json["quantization"]["compute"]`), `compute: bool = True` on
+  `load_weights` / `from_pretrained` / `from_pretrained_with_state` (with zero-`lignax` `compute=False` verification on
+  float payloads), `CheckpointInfo.compute_layer_count` / `compute_policy_count`, and `encoder_array_digest` compute
+  descriptors.
 - `meristax.from_pretrained(source, ...)` and `meristax.from_pretrained_with_state` build the registered architecture a
   checkpoint's `config.json` names and load its weights, from a published variant, any Hugging Face repository
   (`org/name`, with optional `subfolder=` and `revision=`) or a local directory. `import meristax` still imports neither

@@ -21,19 +21,26 @@ VPT, P-Tuning v2), and BitFit.
   `scale_shift`, and `vera`. `architecture_hash`, `lora_config_to_dict`, `iter_dora_modules`, `strip_prefixes`, and
   `iter_prefix_attentions` are only in their module `__all__`; `base`, `_common`, and `_compat` are not re-exported
   [\_\_init\_\_.py:\_\_all\_\_]
-- Private helpers in `_common.py`, besides `inside_wrapper` and `dropout`: `apply_last_axis` applies a vector module
-  over the last axis through `meristax.core.layers._apply`, handing a module that needs them its key, mode and a site
-  number; `call_with_mode` and `accepts_keyword` call a wrapped layer with the keywords it accepts; `needs_key`,
-  `call_base` (delegating to `meristax.core.layers._apply._call_vector_module`), and `wrapper_keys` route a wrapper's
-  key and mode to its base; `require_linear_base` rejects a merge into a base that is another method's wrapper;
-  `replace_fields` copies a module with static fields replaced; `target_spec_to_dict` records a `TargetSpec` as plain
-  data (callables by name) for `lora_config_to_dict` and bundle selector specs; `resolve_module_targets` resolves a
-  target to the modules owning matched leaves (`ModuleTargets.paths`) and lists the modules tagged `attention.qkv`
-  (`fused_qkv`; `ModuleTargets.is_fused_qkv` also accepts a `qkv` path part); and `target_mentions_qkv_segment` and
-  `selected_qkv_segment_names` read Q, K and V segments from a target's tags [\_common.py:apply_last_axis]
-  [\_common.py:call_with_mode] [\_common.py:call_base] [\_common.py:wrapper_keys] [\_common.py:require_linear_base]
-  [\_common.py:replace_fields] [\_common.py:target_spec_to_dict] [\_common.py:resolve_module_targets]
-  [\_common.py:target_mentions_qkv_segment] [\_common.py:selected_qkv_segment_names]
+- Private helpers in `_common.py`, besides `inside_wrapper` and `dropout`: `_BatchedPEFTMixin` (field-free mixin
+  inherited by all 8 call-forwarding linear PEFT wrappers and `DoRALinear`, enabling `_is_batched_dispatch` iff
+  `wants_batched_dispatch(self.base)` so pure-float PEFT HLO and dropout PRNG stay unchanged while compute-wrapped bases
+  receive full ND `(T, K)` tensors with one `site_key(key, site, inference=inference)` fold at entry); `apply_last_axis`
+  applies a vector module over the last axis through `meristax.core.layers._apply`, handing a module that needs them its
+  key, mode and a site number; `call_with_mode` and `accepts_keyword` call a wrapped layer with the keywords it accepts;
+  `needs_key`, `call_base` (defaulting `key=None, inference=None`, dispatching via
+  `_apply_linear(base, x, key=key, inference=inference, site=None)` when `x.ndim > 1 and wants_batched_dispatch(base)`
+  and `_call_vector_module` otherwise so stacked wrappers never double-fold `site`), and `wrapper_keys` route a
+  wrapper's key and mode to its base; `require_linear_base` rejects a merge into a base that is another method's
+  wrapper; `replace_fields` copies a module with static fields replaced; `target_spec_to_dict` records a `TargetSpec` as
+  plain data (callables by name) for `lora_config_to_dict` and bundle selector specs; `resolve_module_targets` (taking
+  keyword-only `check_base_free: bool = True` so `meristax.quantize._compute` can descend into `DoRALinear.base`)
+  resolves a target to the modules owning matched leaves (`ModuleTargets.paths`) and lists the modules tagged
+  `attention.qkv` (`fused_qkv`; `ModuleTargets.is_fused_qkv` also accepts a `qkv` path part); and
+  `target_mentions_qkv_segment` and `selected_qkv_segment_names` read Q, K and V segments from a target's tags
+  [\_common.py:\_BatchedPEFTMixin] [\_common.py:apply_last_axis] [\_common.py:call_with_mode] [\_common.py:call_base]
+  [\_common.py:wrapper_keys] [\_common.py:require_linear_base] [\_common.py:replace_fields]
+  [\_common.py:target_spec_to_dict] [\_common.py:resolve_module_targets] [\_common.py:target_mentions_qkv_segment]
+  [\_common.py:selected_qkv_segment_names]
 - Private helpers in `_compat.py`, besides `hash_inexact_pytree` (whose `tagger` parameter decides through
   `is_head_leaf` which head leaves a hash without `include_head` skips): `bundle_get_path` resolves a delta path with
   the stable bundle error, `hash_json` hashes a JSON payload into the `sha256:` fingerprints that plans and bundles
@@ -87,8 +94,11 @@ VPT, P-Tuning v2), and BitFit.
 ### Other methods
 
 - DoRA: `DoRAConfig` (`norm_impl="auto" | "dense" | "factored"`; `"auto"` picks `"factored"` row norms on `QArray` or
-  `FakeQuantized` bases and `"dense"` on float bases, tagging `base`, `base_sq`, and `base_cross` with `REMAT_SAVE_NAME`
-  so QDoRA rematerializes dequantization under `call_resolved(..., checkpoint=True)`), `DoRALinear`, `DoRAMergedLinear`,
+  `FakeQuantized` bases and `"dense"` on float bases; `DoRALinear.__init__` rejects `norm_impl="dense"` on quantized
+  weights with `ValueError`, `_direct_norm` is always `False` for quantized weights, and on a `ComputeLinear` base
+  `DoRALinear` executes `self.base.without_bias()(x)` natively on Tensor Cores while computing exact FP32
+  `_factored_norm` on frozen `QArray` weights inside a local per-layer `jax.checkpoint` saving only `REMAT_SAVE_NAME` so
+  zero cross-layer dequantized weights are retained), `DoRALinear` (inheriting `_BatchedPEFTMixin`), `DoRAMergedLinear`,
   `apply_dora`, `merge_dora`, `iter_dora_modules` [dora.py:DoRALinear] [dora.py:apply_dora] [dora.py:merge_dora]
 - Adapters: `AdapterConfig`, `ParallelAdapterConfig`, `AdaptFormerConfig` (presets `safe_default` and `paper_chen2022`,
   the latter with `activation="relu"`, `scale_init=0.1` and `scale_trainable=False`), `AdapterBankConfig`,
@@ -188,15 +198,24 @@ VPT, P-Tuning v2), and BitFit.
   [adapters.py:\_block_path]. `apply_prefixes`, `apply_prompts`, and `apply_adapter_fusion` take no `TargetSpec` and no
   tagger: they select supported attentions, wrap the whole model, or match adapter sites by path parts
   [prefix.py:apply_prefixes] [prompts.py:apply_prompts] [adapters.py:apply_adapter_fusion]
-- A target that is not linear raises `TypeError`. `apply_dora`, `apply_ia3`, and `apply_vera` require exactly
-  `eqx.nn.Linear`; the LoRA family and `apply_orthogonal_adapters` accept any linear-like module (callable, with a
-  two-dimensional inexact `weight`); `apply_scale_shift` wraps any module with a `weight`, `bias`, or `scale` leaf whose
-  type's registered output axis, if any, matches `config.axis` (a mismatch raises `ValueError`). Paths are processed in
-  sorted order with one split subkey each; `apply_ia3` and `apply_orthogonal_adapters` take no key, and
-  `apply_scale_shift` uses one only with `init="normal"` [lora.py:apply_lora] [dora.py:apply_dora] [ia3.py:apply_ia3]
-  [vera.py:apply_vera] [adapters.py:apply_orthogonal_adapters] [\_compat.py:is_linear_like]
-  [ia3.py:\_target_linear_specs] [scale_shift.py:\_target_module_paths] [scale_shift.py:\_module_keys]
-  [scale_shift.py:\_check_output_axis]
+- A target that is not linear raises `TypeError`. `apply_dora`, `apply_ia3`, and `apply_vera` accept any
+  `is_linear_module` (`eqx.nn.Linear` or `ComputeLinear`); `OrthogonalLinear.__init__`, `apply_orthogonal_adapters`, and
+  `_orthogonal_from_state` reject `is_compute_layer` bases with `ValueError` (directing callers to
+  `meristax.quantize.strip_compute`); the LoRA family accepts any linear-like module (callable, with a two-dimensional
+  inexact or unpacked `QArray`/`FakeQuantized` `weight`); `apply_scale_shift` wraps any module with a `weight`, `bias`,
+  or `scale` leaf whose type's registered output axis, if any, matches `config.axis` (a mismatch raises `ValueError`).
+  `ScaleShiftWrapper` overrides `_call_batched` (invoked only on feature-last linear outputs) to fold `site_key` and
+  scale axis `-1` directly, eliminating the `axis="channel"` broadcast bug on 2-D `(T, D)` inputs under
+  `ScaleShiftConfig.paper_lian2022_vit` while leaving channels-first conv `__call__` unchanged. All 8 call-forwarding
+  wrappers (`LoRALinear`/`LoRAMergedLinear`, `LoRAFALinear` \[preserving explicit 1-D branches in both custom VJPs and
+  the `not custom_vjp` path while generalizing ND inputs\], `RandLoRALinear`, `FourierFTLinear`, `AdaLoRAModule`,
+  `IA3Linear`, `VeRALinear`, `ScaleShiftWrapper`) and `DoRALinear` support ND `(..., K)` inputs when dispatched through
+  `_BatchedPEFTMixin`. Paths are processed in sorted order with one split subkey each; `apply_ia3` and
+  `apply_orthogonal_adapters` take no key, and `apply_scale_shift` uses one only with `init="normal"`
+  [lora.py:apply_lora] [dora.py:apply_dora] [ia3.py:apply_ia3] [vera.py:apply_vera]
+  [adapters.py:apply_orthogonal_adapters] [\_compat.py:is_linear_like] [ia3.py:\_target_linear_specs]
+  [scale_shift.py:\_target_module_paths] [scale_shift.py:\_module_keys] [scale_shift.py:\_check_output_axis]
+  [scale_shift.py:ScaleShiftWrapper.\_call_batched]
 - Re-applying a method does not nest wrappers: the LoRA family, DoRA, VeRA, IA3, orthogonal adapters, and scale/shift
   skip a target that names or lies inside their own wrapper type, `apply_adapters` skips block wrappers and existing
   `OutputAdapterModule` sites, and `apply_adaptformer` skips `AdaptFormerBlock`s. `add_adapter` deliberately stacks: it
@@ -237,13 +256,13 @@ VPT, P-Tuning v2), and BitFit.
   [ia3.py:\_fold_ia3] [vera.py:\_fold_vera]. A per-method merge whose wrapper's base is another method's wrapper (LoRA
   over DoRA included, since DoRA has no 2-D weight) raises `ValueError` pointing to `merge_peft`
   [\_common.py:require_linear_base]. `merge_scale_shift` folds into types declared with
-  `register_affine_output(type, axis=...)`: `eqx.nn.Linear`, `LayerNorm`, `RMSNorm`, `DyT`, and `SimpleNorm` (vector
-  outputs, `axis=None`, either wrapper axis), `eqx.nn.Conv`, `GroupNorm`, `LayerNorm2d`, `RMSNorm2d`, and `SimpleNorm2d`
-  (`"channel"`), scaling `weight` and `bias` along their first axis. It raises `ValueError` for an unregistered type
-  (`GRN`, `LayerScale`), a wrapper axis other than the registered one, a missing weight, a multi-axis norm weight, or a
-  shift into a bias-free base that is not known to be zero: a nonzero eager shift, or any traced one (under `jax.jit` or
-  `eqx.filter_eval_shape`); an eager zero shift folds [scale_shift.py:\_fold_scale_shift]
-  [scale_shift.py:register_affine_output]
+  `register_affine_output(type, axis=...)`: `eqx.nn.Linear`, `ComputeLinear`, `LayerNorm`, `RMSNorm`, `DyT`, and
+  `SimpleNorm` (vector outputs, `axis=None`, either wrapper axis), `eqx.nn.Conv`, `GroupNorm`, `LayerNorm2d`,
+  `RMSNorm2d`, and `SimpleNorm2d` (`"channel"`), scaling `weight` and `bias` along their first axis. It raises
+  `ValueError` for an unregistered type (`GRN`, `LayerScale`), a wrapper axis other than the registered one, a missing
+  weight, a multi-axis norm weight, or a shift into a bias-free base that is not known to be zero: a nonzero eager
+  shift, or any traced one (under `jax.jit` or `eqx.filter_eval_shape`); an eager zero shift folds
+  [scale_shift.py:\_fold_scale_shift] [scale_shift.py:register_affine_output]
 - `merge_peft(model)` raises `ValueError` on `SerialAdapterBlock`, `OutputAdapterModule`, `ParallelAdapterBlock`,
   `AdaptFormerBlock`, `PromptedModel`, `PrefixTunedModel`, or `PrefixAttention`, then replaces every wrapper in
   `MERGEABLE_PEFT_WRAPPERS` (the ten types with a `base`) by its folded base, folding a wrapper's base first, including
@@ -346,12 +365,12 @@ VPT, P-Tuning v2), and BitFit.
   or `ignore`; `add_adapter` raises `ValueError` for an empty name, parallel placement, a block already wrapped in
   `ParallelAdapterBlock`, duplicate names, and banks that already have fusion [adapters.py:\_normalize_active_adapter]
   [adapters.py:configure_adapter_bank] [adapters.py:add_adapter]
-- Prefix tuning supports only attentions with `eqx.nn.Linear` `qkv` and `proj`, rejects targets other than
-  `{attention.k, attention.v}` and `direct_kv=True`, and prepends an all-ones mask of width `num_prefix_tokens`. Rotary
-  embedding is applied only to base tokens. Q, K and V come from the wrapped attention's own `_project_qkv` when it has
-  one, so `PMDAttention` keeps its query and value biases and `MaskedKeyAttention` drops its key bias; other attentions
-  project with `qkv` [prefix.py:\_validate_prefix_config] [prefix.py:\_is_supported_attention] [prefix.py:\_extend_mask]
-  [prefix.py:PrefixAttention] [prefix.py:\_project_qkv]
+- Prefix tuning supports attentions with `is_linear_module` (`eqx.nn.Linear` or `ComputeLinear`) `qkv` and `proj`,
+  rejects targets other than `{attention.k, attention.v}` and `direct_kv=True`, and prepends an all-ones mask of width
+  `num_prefix_tokens`. Rotary embedding is applied only to base tokens. Q, K and V come from the wrapped attention's own
+  `_project_qkv` when it has one, so `PMDAttention` keeps its query and value biases and `MaskedKeyAttention` drops its
+  key bias; other attentions project with `qkv` [prefix.py:\_validate_prefix_config]
+  [prefix.py:\_is_supported_attention] [prefix.py:\_extend_mask] [prefix.py:PrefixAttention] [prefix.py:\_project_qkv]
 - `PrefixConfig(depth="shallow")` wraps only the first supported attention [prefix.py:apply_prefixes].
   `PrefixAttention.state` is a float array leaf not declared as a buffer; `PrefixTunedModel` overwrites it from
   `prefixes` and `prefix_projections` on every `__call__` and `features()` [prefix.py:PrefixTunedModel]

@@ -18,6 +18,7 @@ from jaxtyping import PRNGKeyArray
 from meristax.core._quantize import (
     has_peft_wrappers,
     has_quantized_weights,
+    require_no_compute_layers,
     strip_act_quant_layer_path,
 )
 from meristax.core.paths import get_at_path, path_to_str
@@ -128,6 +129,7 @@ def select_qlora_layers(
     """
     from meristax.finetune.peft import _compat, lora
 
+    require_no_compute_layers(model, caller)
     if svd not in get_args(SVDMethod.__value__):
         raise ValueError(f"svd must be 'lowrank' or 'full', got {svd!r}.")
     _validate_lora_config(lora_config, caller)

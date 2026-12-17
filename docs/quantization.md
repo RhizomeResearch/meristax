@@ -6,10 +6,13 @@ formats. This guide covers three ways to get a quantized model:
 
 - **Post-training quantization (PTQ)** takes a trained model and a few example inputs, and needs no training:
   [`quantize_ptq`](#quick-start).
-- **Adapters on a quantized model (QLoRA)** train a few extra parameters, and leave the quantized weights frozen:
-  [QLoRA](#qlora-qdora-and-quantized-peft), [LoftQ](#loftq-initialization), [CLoQ](#cloq-initialization).
+- **Adapters on a quantized model (QLoRA / QDoRA)** train a few extra parameters, and leave the quantized weights
+  frozen: [QLoRA](#qlora-qdora-and-quantized-peft), [LoftQ](#loftq-initialization), [CLoQ](#cloq-initialization).
 - **Quantization-aware training (QAT)** trains the weights while the model already computes with rounded values:
   [QAT](#quantization-aware-training-qat).
+- **Low-precision hardware compute** executes floating-point models, frozen `QArray` checkpoints, and PEFT adapters
+  directly on native FP8, MXFP8, and NVFP4 Tensor Cores (plus experimental MXFP4, Four-Over-Six, Quartet II, and custom
+  quantizers): [Low-precision hardware compute](#low-precision-hardware-compute-fp8-mxfp8-nvfp4).
 
 Some terms used throughout:
 
@@ -24,12 +27,14 @@ Some terms used throughout:
 - **Calibration** runs the model on example inputs to measure these activations. See [Calibration data](calibration.md)
   for which data to use and how to load it.
 
-In JAX, a quantized model takes less storage but still computes in floating point, because each call first converts the
-codes back. Activation quantizers round their input and convert it back in the same way. To run layers on integers,
-[export the model to ONNX](export.md#run-on-onnx-runtime-integer-kernels).
+With weight-only PTQ or QAT (`QArray` / `FakeQuantized`), JAX still computes in floating point by converting codes back
+inside `call_resolved`; to run integer kernels on CPU/GPU runtimes,
+[export to ONNX](export.md#run-on-onnx-runtime-integer-kernels). To run matrix multiplications natively on GPU FP8,
+MXFP8, or NVFP4 Tensor Cores in JAX, wrap eligible linear layers with
+[`mxq.prepare_compute`](#low-precision-hardware-compute-fp8-mxfp8-nvfp4).
 
 Importing `meristax` or running a floating-point model never imports `lignax`. That happens only when you import
-`meristax.quantize` or `lignax`, or open a quantized checkpoint.
+`meristax.quantize` or `lignax`, or open a quantized or compute checkpoint (with `compute=True`).
 
 ## Quick Start
 
@@ -1139,14 +1144,156 @@ assert step_info.quantization_key is not None
 - **Two settings are [experimental](stability.md#explicitly-experimental-surface):** `WeightPTQConfig(magr=True)` and
   `ReconstructionConfig(loss="fim")`.
 
+## Low-Precision Hardware Compute (FP8, MXFP8, NVFP4)
+
+`meristax.quantize` wraps eligible `eqx.nn.Linear` layers in flat standalone `ComputeLinear` modules backed by
+`lignax.compute` (`>=0.3.0`). Unlike weight-only `QArray` resolution, `ComputeLinear` executes the forward pass
+(`fprop`), input gradient (`dgrad`), and weight gradient (`wgrad`) directly on hardware FP8 (`xla_fp8` -> cuBLASLt on
+Ada, Hopper, and Blackwell) or block-scaled (`jax.nn.scaled_matmul` -> cuDNN on Blackwell) kernels, while keeping exact
+`.weight` and `.bias` PyTree paths and checkpoint signatures.
+
+### Recipes and execution backends
+
+A hardware-agnostic `lignax.compute.Policy` specifies the mathematical 3-GEMM recipe, while execution settings
+(`backend`, `require_hardware`, `vmap_axes`, `shard_axes`, `out_feature_axis`) stay runtime-only and are never written
+to checkpoints:
+
+| Preset (`lignax.compute.presets`)         | Stability                    | Native hardware tier         | Stochastic key required? |
+| ----------------------------------------- | ---------------------------- | ---------------------------- | ------------------------ |
+| `fp8_tensorwise`, `fp8_rowwise`           | Stable                       | Ada, Hopper, Blackwell       | No                       |
+| `mxfp8`                                   | Stable                       | Blackwell (cuBLAS `>= 13.2`) | No                       |
+| `nvfp4`                                   | Stable                       | Blackwell (cuBLAS `>= 13.2`) | Yes (backward SR / RHT)  |
+| `mxfp4`                                   | Experimental (`Provisional`) | Blackwell (`jax>=0.12.1`)    | Yes                      |
+| `nvfp4_four_over_six`, `nvfp4_quartet_ii` | Experimental (`Provisional`) | Blackwell                    | Yes                      |
+
+- **`backend="native", require_hardware=False` (default):** lowers directly to native XLA FP8 or `scaled_matmul` with
+  zero compile-time hardware probes (keeping `jax.eval_shape`, `cost_analysis`, and cross-platform `jax.export`
+  working); on CPU or pre-Blackwell GPUs, XLA uses its portable software lowering.
+- **`backend="native", require_hardware=True`:** lazily verifies Tensor Core support on first trace and raises
+  `lignax.ComputeCompatibilityError` if the active device lacks hardware support (zero silent fallback).
+- **`backend="emulated"`:** deterministic integer-ALU FP32 reference oracle across CPU and GPU.
+
+### Plan, inspect, prepare, and switch backends
+
+`mxq.prepare_compute(model, policy)` enables compute layers in one call using default thresholds (`min_in_features=256`,
+`min_out_features=256`, skipping heads and embeddings). For mixed-precision recipes across layer families or smaller
+widths, build per-target `ComputePlan`s with `mxq.compute_plan`, merge them with `mxq.ComputePlan.merge`, inspect
+matched/skipped layers and padding offline with `mxq.explain_compute`, switch execution backends zero-copy with
+`mxq.with_compute_backend`, and restore plain `eqx.nn.Linear` layers with `mxq.strip_compute`:
+
+```python
+import lignax.compute as lc
+
+attn_compute = mxq.compute_plan(
+    model,
+    lc.presets.fp8_rowwise,
+    target=mxft.TargetSpec(tags_any=("attention.qkv", "attention.proj")),
+    min_in_features=32,
+    min_out_features=32,
+)
+mlp_compute = mxq.compute_plan(
+    model,
+    lc.presets.nvfp4,
+    target=mxft.TargetSpec(tags_any=("mlp.fc1", "mlp.fc2")),
+    min_in_features=32,
+    min_out_features=32,
+)
+mixed_compute = mxq.ComputePlan.merge(attn_compute, mlp_compute)
+
+# Pure-Python dry run (zero JIT compilations or GPU probes when capabilities=None):
+compute_report = mxq.explain_compute(model, mixed_compute)
+print(compute_report.summary())
+
+# Prepare in emulated mode for CPU reference checking, then switch to native without copying weights:
+compute_model = mxq.prepare_compute(model, mixed_compute, backend="emulated")
+native_model = mxq.with_compute_backend(compute_model, "native")
+assert mxq.strip_compute(native_model).blocks[0].blocks[0].attn.qkv.weight is model.blocks[0].blocks[0].attn.qkv.weight
+```
+
+### Step-level PRNG keys and `jax.vmap` batch coalescing
+
+Stochastic compute recipes (`nvfp4`, `mxfp4`, `nvfp4_four_over_six`, `nvfp4_quartet_ii`) keep quantization randomness
+separate from dropout (`_needs_key = False`). Always bind step keys **outside** `jax.vmap(model)` with
+`mxq.bind_compute_keys(model, step_key)`:
+
+- Keeping `quant_key` unmapped across the batch lets `lignax.compute` coalesce `(B, T, K)` inputs into single hardware
+  GEMMs (`vmap_axes="coalesce"`, default) with per-example outer scaling (exact `vmap` lane independence) and zero
+  `(B, N, K)` temporary `wgrad` HBM blowup.
+- Keys derive from live PyTree paths (`partition_axes=None`), staying distinct across layers even under `inference=True`
+  and keeping Random Hadamard Transform (RHT) sign vectors bit-identical across tensor-parallel shards.
+- Inside `DEQBlock` or `lax.scan`-stacked compute blocks, one bound `quant_key` is reused across fixed-point or scan
+  iterations unless rebound per iteration.
+
+```python
+def compute_loss(trainable, frozen, batch_x, batch_y, step_key):
+    m = eqx.combine(trainable, frozen)
+    # Bind compute keys once outside jax.vmap so quant_key stays unmapped across the batch:
+    bound = mxq.bind_compute_keys(m, step_key)
+    logits = jax.vmap(lambda x: bound(x, inference=True))(batch_x)
+    return softmax_cross_entropy_with_integer_labels(logits.astype(jnp.float32), batch_y).mean()
+
+
+compute_plan_ft = mxft.prepare_finetune(compute_model, trainable=mxft.TrainableSpec(mode="full"))
+c_loss, c_grads = eqx.filter_jit(eqx.filter_value_and_grad(compute_loss))(
+    compute_plan_ft.trainable, compute_plan_ft.frozen, few_images, few_labels, jr.key(12)
+)
+assert jnp.isfinite(c_loss)
+```
+
+### Frozen-`QArray` serving and native QLoRA / QDoRA
+
+`ComputeLinear` also runs directly over unpacked frozen `QArray` weights (such as `lignax.presets.nvfp4_2d`, `mxfp8`, or
+tensorwise/channelwise FP8). Compute-owned `QArray`s are self-resolving, so bare `model(x)` and `mxft.extract_features`
+run directly without `call_resolved` and without dequantizing frozen weights into floating-point HBM. All 8
+call-forwarding PEFT wrappers (`LoRALinear`, `LoRAFALinear`, `RandLoRALinear`, `FourierFTLinear`, `AdaLoRAModule`,
+`IA3Linear`, `VeRALinear`, `ScaleShiftWrapper`) and `DoRALinear` (bias-free native projection with locally
+rematerialized FP32 direction norms) compose with `mxq.prepare_compute` in either order (`PEFT -> prepare_compute` or
+`prepare_compute -> PEFT`):
+
+```python
+q_nvfp4_plan = mxq.weight_plan(model, lignax.presets.nvfp4_2d, min_in_features=32)
+q_nvfp4_base = lignax.convert(lignax.prepare(model, q_nvfp4_plan))
+
+# Wrap frozen NVFP4 QArrays for native compute and save as a portable compute checkpoint:
+nvfp4_compute_plan = mxq.compute_plan(
+    q_nvfp4_base, lc.presets.nvfp4, min_in_features=32, min_out_features=32
+)
+nvfp4_serving = mxq.prepare_compute(q_nvfp4_base, nvfp4_compute_plan, backend="emulated")
+nvfp4_dir = save_model(Path("vit-nvfp4-compute"), nvfp4_serving, config)
+
+# One-line reload reconstructs ComputeLinear(backend="native", require_hardware=False); switch as needed:
+reloaded_nvfp4 = mxq.with_compute_backend(from_pretrained(nvfp4_dir), "emulated")
+assert reloaded_nvfp4(image, inference=True).shape == (4,)  # direct call, no call_resolved needed
+
+# Native QDoRA over frozen NVFP4 ComputeLinear (order-invariant with prepare_compute):
+native_qdora = mxft.apply_dora(reloaded_nvfp4, mxft.DoRAConfig(rank=4, alpha=8.0), key=jr.key(13))
+assert native_qdora(image, inference=True).shape == (4,)
+```
+
+**Composition boundaries (fail closed):**
+
+- Designs 03–05 weight/activation planners, PTQ solvers, `ActQuantized`, `OrthogonalLinear`,
+  `meristax.finetune.merging`, and `meristax.onnx` reject active compute layers with an actionable error. Call
+  `mxq.strip_compute(model)` first (on frozen-`QArray` models, `strip_compute` preserves the `QArray` weights zero-copy
+  for ONNX export or `call_resolved`).
+- `mxq.call_resolved(model, fn, key=step_key)` handles hybrid models containing both compute layers and plain
+  weight-quantized layers automatically (binding compute keys without folding `partition_axes`, and resolving only
+  non-compute `QArray`/`FakeQuantized` weights).
+- `meristax.core.layers.with_attention_implementation(model, "cudnn")` composes cleanly with compute-wrapped `qkv` and
+  `proj` layers.
+
 ## Custom PEFT Wrapper Markers
 
-Custom PEFT modules that wrap quantized linear layers participate cleanly in `call_resolved`, `save_model`, and PEFT
-stacking checks by declaring two class attributes:
+Custom PEFT modules that wrap quantized or compute linear layers participate cleanly in `call_resolved`, `save_model`,
+`compute_plan`, and PEFT stacking checks by declaring class attributes:
 
 - `_is_peft_wrapper: ClassVar[bool] = True`: tells `save_model` (without importing `meristax.finetune`) to refuse saving
-  a quantized model that still contains unstripped PEFT wrappers, and allows `PromptedModel` to detect nested adapters.
+  a quantized or compute model that still contains unstripped PEFT wrappers, lets `compute_plan` descend into `.base`
+  while skipping adapter parameters, and allows `PromptedModel` to detect nested adapters.
 - `_reads_base_weight: ClassVar[bool] = True`: set on wrappers that read `self.base.weight` directly (like `DoRALinear`
   and `OrthogonalLinear`) rather than calling `self.base(x)`. `call_resolved` wraps the outer PEFT wrapper instead of
   its inner `base` so `self.base.weight` is materialized inside the layer's checkpoint boundary, and
   `resolve_module_targets` refuses to nest incompatible wrappers underneath it.
+- `_supports_compute_base: ClassVar[bool] = True`: paired with `_reads_base_weight = True` on wrappers (like
+  `DoRALinear`) that explicitly handle `ComputeLinear` bases natively rather than failing closed like
+  `OrthogonalLinear`.

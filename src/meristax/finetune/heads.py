@@ -12,7 +12,11 @@ import jax.numpy as jnp
 import jax.random as jr
 
 from meristax.core._prng import site_key, split_optional_key
-from meristax.core._quantize import has_quantized_activations
+from meristax.core._quantize import (
+    has_compute_layers,
+    has_quantized_activations,
+    is_linear_module,
+)
 from meristax.core.layers._apply import _unwrap_layer
 from meristax.core.ops import softmax
 
@@ -26,7 +30,7 @@ class _BatchedQuantHeadMixin:
 
     @property
     def _is_batched_dispatch(self) -> bool:
-        return has_quantized_activations(self)
+        return has_quantized_activations(self) or has_compute_layers(self)
 
     def _call_batched(
         self,
@@ -34,7 +38,7 @@ class _BatchedQuantHeadMixin:
         *,
         key: jax.Array | None = None,
         inference: bool | None = True,
-        site: int = 0,
+        site: int | None = 0,
         flatten_leading: bool = False,
     ) -> jax.Array:
         del flatten_leading
@@ -588,7 +592,7 @@ def _call_head(
 ) -> jax.Array:
     if not callable(head):
         raise TypeError(f"{type(head).__name__} is not callable.")
-    if x.ndim > 1 and isinstance(_unwrap_layer(head), eqx.nn.Linear):
+    if x.ndim > 1 and is_linear_module(_unwrap_layer(head)):
         return _common.apply_last_axis(head, x, key=key, inference=inference)
     callable_head = cast(Callable[..., jax.Array], head)
     # Hand on inference=None too: the heads read it as training mode, while

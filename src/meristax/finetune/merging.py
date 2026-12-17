@@ -147,10 +147,11 @@ class KnOTSConfig:
 def _reject_quantized(name: str, *trees: PyTree) -> None:
     if any(has_quantized_nodes(tree) for tree in trees):
         raise ValueError(
-            f"{name} does not support quantized models or deltas containing "
-            "QArray or FakeQuantized leaves; merge unquantized float models "
-            "first, or keep quantized bases and adapters separate "
-            "(strip_lora + save_model + save_delta)."
+            f"{name} does not support quantized or low-precision compute models or "
+            "deltas containing QArray, FakeQuantized, or ComputeLinear nodes; strip "
+            "compute layers via meristax.quantize.strip_compute(model) and merge "
+            "unquantized float models first, or keep quantized bases and adapters "
+            "separate (strip_lora + save_model + save_delta)."
         )
 
 

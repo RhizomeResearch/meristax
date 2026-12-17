@@ -10,7 +10,8 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-from meristax.core._quantize import logical_weight_shape
+from meristax.core._quantize import is_linear_module, logical_weight_shape
+from meristax.core.layers._compute import ComputeLinear
 from meristax.core.parameters import buffer
 
 from .._typing import Path, PyTree
@@ -39,11 +40,11 @@ class VeRAConfig:
     )
 
 
-class VeRALinear(eqx.Module):
+class VeRALinear(_common._BatchedPEFTMixin, eqx.Module):
     """VeRA wrapper with frozen random bases and trainable scales."""
 
     _is_peft_wrapper: ClassVar[bool] = True
-    base: eqx.nn.Linear
+    base: eqx.nn.Linear | ComputeLinear
     vera_A: jax.Array = buffer()
     vera_B: jax.Array = buffer()
     vera_input_scale: jax.Array
@@ -59,7 +60,7 @@ class VeRALinear(eqx.Module):
 
     def __init__(
         self,
-        base: eqx.nn.Linear,
+        base: eqx.nn.Linear | ComputeLinear,
         *,
         rank: int,
         key: jax.Array,
@@ -140,8 +141,12 @@ class VeRALinear(eqx.Module):
     ) -> jax.Array:
         vera_A = jax.lax.stop_gradient(self.vera_A)
         vera_B = jax.lax.stop_gradient(self.vera_B)
-        hidden = (vera_A @ x) * self.vera_input_scale
-        update = (vera_B @ hidden) * self.vera_output_scale
+        if x.ndim == 1:
+            hidden = (vera_A @ x) * self.vera_input_scale
+            update = (vera_B @ hidden) * self.vera_output_scale
+        else:
+            hidden = (x @ vera_A.T) * self.vera_input_scale
+            update = (hidden @ vera_B.T) * self.vera_output_scale
         y = _common.call_base(self.base, x, key=key, inference=inference)
         return _common.as_activation(y + update, x)
 
@@ -178,10 +183,10 @@ def apply_vera(
         module = get_path(updated, module_path)
         if _common.inside_wrapper(updated, module_path, VeRALinear):
             continue
-        if not isinstance(module, eqx.nn.Linear):
+        if not is_linear_module(module):
             raise TypeError(
                 f"VeRA target {path_to_str(module_path)!r} is "
-                f"{type(module).__name__}, expected eqx.nn.Linear."
+                f"{type(module).__name__}, expected eqx.nn.Linear or ComputeLinear."
             )
         vera_A = vera_B = None
         basis_key_data = _key_data_tuple(subkey)
@@ -248,7 +253,7 @@ def strip_vera(model: PyTree) -> PyTree:
 
 
 def _shared_vera_bases(
-    module: eqx.nn.Linear,
+    module: eqx.nn.Linear | ComputeLinear,
     config: VeRAConfig,
     key: jax.Array,
     cache: dict[
@@ -285,7 +290,7 @@ def _shared_vera_bases(
 
 
 def _vera_pool_key(
-    module: eqx.nn.Linear,
+    module: eqx.nn.Linear | ComputeLinear,
     config: VeRAConfig,
 ) -> tuple[int, int, int, str, str, str]:
     return (

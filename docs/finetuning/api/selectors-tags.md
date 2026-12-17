@@ -113,7 +113,7 @@ meristax.finetune.is_linear(path: 'Path', node: 'Any') -> 'bool'
 
 Defined in `meristax.finetune.selectors`.
 
-> Return whether `node` is an Equinox linear module.
+> Return whether `node` is a linear module (`eqx.nn.Linear` or `ComputeLinear`).
 
 <!-- meristax.finetune:iter_param_infos -->
 

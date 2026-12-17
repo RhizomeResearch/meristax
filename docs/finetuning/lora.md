@@ -183,5 +183,12 @@ assert qlora_out.shape == (10,)
 
 `DoRAConfig(norm_impl="auto")` (the default) switches to factored row norms on `QArray` bases so QDoRA stays memory
 efficient under `mxq.call_resolved(..., checkpoint=True)`. Merging adapters into a frozen `QArray` base raises
-`ValueError`; save quantized adapters as deltas with `mxft.save_delta`. See the [quantization guide](../quantization.md)
-for QAT, QDoRA, LoftQ, CLoQ, and packed quantized checkpoints.
+`ValueError`; save quantized adapters as deltas with `mxft.save_delta`.
+
+**Native FP8 / MXFP8 / NVFP4 QLoRA and QDoRA:** Wrap frozen `QArray` or float bases with `mxq.prepare_compute` before or
+after `apply_lora` / `apply_dora` (both orders produce identical `PEFT(base=ComputeLinear)` trees). Batched PEFT
+dispatch passes full `(T, K)` tensors through `ComputeLinear` (with `DoRALinear` executing the dominant projection
+natively through bias-free `ComputeLinear` while rematerializing exact FP32 direction norms locally), and bare
+`model(x)` runs without `call_resolved`; bind stochastic compute keys with `mxq.bind_compute_keys` **outside**
+`jax.vmap(model)`. See the [quantization guide](../quantization.md#low-precision-hardware-compute-fp8-mxfp8-nvfp4) for
+details.

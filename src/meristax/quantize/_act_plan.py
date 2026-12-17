@@ -25,6 +25,7 @@ from meristax.core._quantize import (
     is_resolution_wrapper,
     logical_weight_dtype,
     logical_weight_shape,
+    require_no_compute_layers,
 )
 from meristax.core.layers._apply import _unwrap_layer
 from meristax.core.layers._quantize import ActQuantized, AttentionActQuant
@@ -596,6 +597,7 @@ def activation_plan(
     slots, and the result of a projection that its parent names in
     ``_product_operand_children()``, such as a relative position table.
     """
+    require_no_compute_layers(model, "activation_plan")
     if not isinstance(spec, lignax.QSpec):
         raise TypeError(f"spec must be a lignax.QSpec, got {type(spec).__name__}.")
     if spec.rounding == "stochastic":
@@ -710,6 +712,7 @@ def explain_activations(
     tagger: Tagger | None = None,
 ) -> ActivationPlanReport:
     """Return matched sites and skipped candidates for *plan* on *model*."""
+    require_no_compute_layers(model, "explain_activations")
     if not isinstance(plan, ActivationPlan):
         raise TypeError(f"plan must be an ActivationPlan, got {type(plan).__name__}.")
     resolved_tagger = resolve_tagger(model, tagger)
@@ -855,6 +858,7 @@ def prepare_activations[M: eqx.Module](model: M, plan: ActivationPlan) -> M:
     observed activation ranges and must be installed via
     :func:`meristax.quantize.calibrate_activations`.
     """
+    require_no_compute_layers(model, "prepare_activations")
     if not isinstance(plan, ActivationPlan):
         raise TypeError(f"plan must be an ActivationPlan, got {type(plan).__name__}.")
     if not plan.sites:

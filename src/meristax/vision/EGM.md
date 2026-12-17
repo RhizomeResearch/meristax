@@ -107,13 +107,17 @@ without initializing JAX or Equinox; import subpackages explicitly (`meristax.vi
 
 ### Encoder identity (`_encoder_identity.py`)
 
-- `encoder_array_digest(encoder) -> str`: SHA-256 over every array leaf's path, shape, dtype and contiguous bytes
-  (hashed without an extra copy, with unpacked `QArray`, `FakeQuantized`, and standalone activation quantizer nodes
-  hashed via `meristax.core._quantize.canonical_quantized_bytes`), plus the static fields of modules that compute tables
-  from their configuration (RoPE and Swin position embeddings), so encoders that differ only in RoPE settings get
-  different digests, and a nonzero `num_suffix_tokens` (ViT-5's trailing registers), so the same arrays in another token
-  order get another digest while encoders without suffix tokens keep their digests; used for the PMT `backbone_digest`
-  and `base_digest`. `[_encoder_identity.py:encoder_array_digest]`, `[../core/paths.py:computed_value_settings]`
+- `encoder_array_digest(encoder) -> str`: clears ephemeral compute `quant_key` buffers via
+  `meristax.core._quantize.clear_compute_keys`, then computes SHA-256 (with `sort_keys=True` canonical JSON) over every
+  array leaf's path, shape, dtype and contiguous bytes (hashed without an extra copy, with unpacked `QArray`,
+  `FakeQuantized`, and standalone activation quantizer nodes hashed via
+  `meristax.core._quantize.canonical_quantized_bytes`), the static fields of modules that compute tables from their
+  configuration (RoPE and Swin position embeddings), a nonzero `num_suffix_tokens` (ViT-5's trailing registers), and a
+  `jtu.tree_leaves_with_path(..., is_leaf=is_compute_layer)` pass encoding
+  `[path, "compute", canonical_compute_descriptor(node)]` so PMT feature caches distinguish float, FP8, NVFP4,
+  `"native"`, and `"emulated"` encoders without encoding mesh-dependent sharding fields; used for the PMT
+  `backbone_digest` and `base_digest`. `[_encoder_identity.py:encoder_array_digest]`,
+  `[../core/paths.py:computed_value_settings]`
 
 ## Invariants
 

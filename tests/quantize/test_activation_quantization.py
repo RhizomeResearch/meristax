@@ -1440,3 +1440,22 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
     )
     assert all("attn" in s.path for s in t_plan.sites)
     assert any(s.kind == "probs" for s in t_plan.sites)
+
+
+def test_activation_planners_reject_compute_layers():
+    import lignax.compute as lc
+
+    lin = eqx.nn.Linear(64, 64, key=jr.PRNGKey(0))
+    plan = mxq.activation_plan(lin, lignax.presets.a8_dynamic_per_token)
+    comp = mxq.prepare_compute(
+        lin,
+        mxq.compute_plan(
+            lin, lc.presets.fp8_rowwise, min_in_features=16, min_out_features=16
+        ),
+    )
+    with pytest.raises(ValueError, match="strip_compute"):
+        mxq.activation_plan(comp, lignax.presets.a8_dynamic_per_token)
+    with pytest.raises(ValueError, match="strip_compute"):
+        mxq.explain_activations(comp, plan)
+    with pytest.raises(ValueError, match="strip_compute"):
+        mxq.prepare_activations(comp, plan)

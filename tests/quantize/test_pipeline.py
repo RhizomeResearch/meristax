@@ -956,3 +956,21 @@ loaded = [name for name in banned if name in sys.modules]
 assert not loaded, loaded
 """
     assert_succeeds(start_python(script))
+
+
+def test_ptq_pipeline_rejects_compute_layers(normed_model: _NormedModel):
+    import lignax.compute as lc
+
+    comp = mxq.prepare_compute(
+        normed_model,
+        mxq.compute_plan(
+            normed_model,
+            lc.presets.fp8_rowwise,
+            min_in_features=1,
+            min_out_features=1,
+        ),
+    )
+    with pytest.raises(ValueError, match="strip_compute"):
+        mxq.explain_ptq(comp)
+    with pytest.raises(ValueError, match="strip_compute"):
+        mxq.quantize_ptq(comp, weights=_PLAIN_W4)

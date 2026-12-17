@@ -158,3 +158,34 @@ for dense norms and from 0.310 to 0.303 ms for factored norms. With BF16 it went
 to 0.300 ms, respectively. The allocator peak increased from 148.8 to 152.7 MiB for dense norms and decreased from 148.8
 to 137.0 MiB for factored norms. The revised layer retains gradients for a zero adapter while matching the base layer's
 low-precision output, including fused bias rounding.
+
+## Low-precision hardware compute (Ada, Hopper, Blackwell)
+
+`tests/quantize/test_compute_gpu.py` and `benchmarks/low_precision_compute.py` qualified native `ComputeLinear`
+execution across Ada (`RTX 4080`, `sm_89`), Hopper (`H100 80GB HBM3`, `sm_90`), and Blackwell (`B200 183GB`, `sm_100`)
+on `jax==0.11.2` and `jax==0.12.1` (`nvidia-cublas==13.11.0.59`, `with_attention_implementation(model, "cudnn")`). On
+Blackwell GPUs, require cuBLAS `>= 13.2` to avoid silent concurrent-kernel corruption on FP8 and block-scaled GEMMs, and
+bucket dynamic / `NaFlexImage` sequence shapes to fixed sizes so XLA does not re-autotune kernels per step.
+
+### Empirical FP8 scaling overhead and delayed-scaling ViT benchmarks
+
+Medians over 50 interleaved synchronized training steps (`10` warmup, `jax==0.12.1`, AdamW) comparing BF16,
+current-scaling `fp8_tensorwise`, fixed-scale `fp8_tensorwise` (`--gate fp8_amax`), and full 3-GEMM coalesced
+delayed-scaling FP8 with forward+backward `amax` harvesting (`--gate fp8_delayed`):
+
+| GPU (`sm`)   | Model & shape                    | BF16 (ms) | Current FP8 (ms, vs BF16) | Fixed-scale FP8 (ms, vs BF16) | Delayed FP8 (ms, vs BF16) |
+| ------------ | -------------------------------- | --------: | ------------------------: | ----------------------------: | ------------------------: |
+| H100 (`90`)  | `vit_l14` `224px` (`B=64`)       |     99.20 |         114.22 (`0.868x`) |              92.11 (`1.077x`) |         100.18 (`0.995x`) |
+| H100 (`90`)  | `vit_l14` `518px` (`B=32`)       |    273.89 |         295.61 (`0.927x`) |                             — |         262.23 (`1.045x`) |
+| H100 (`90`)  | `vit_7b` `224px` (`B=16`, remat) |    488.22 |         444.39 (`1.099x`) |             370.97 (`1.316x`) |                         — |
+| B200 (`100`) | `vit_l14` `224px` (`B=64`)       |     59.65 |          68.79 (`0.867x`) |              49.66 (`1.201x`) |          56.21 (`1.070x`) |
+| B200 (`100`) | `vit_l14` `518px` (`B=64`)       |    305.91 |         327.57 (`0.934x`) |             254.49 (`1.202x`) |         287.14 (`1.069x`) |
+| B200 (`100`) | `vit_7b` `224px` (`B=16`, remat) |    254.65 |         241.34 (`1.055x`) |             175.33 (`1.452x`) |                         — |
+
+### Why channels-first `1x1` convolutions remain on BF16 cuDNN
+
+Benchmarking `moveaxis + lignax.compute.linear + moveaxis` against BF16 cuDNN `Conv2d` (`--gate conv1x1`, `224px`,
+`convnext_base` / `convnext_large`) showed layout transposes and `1x1` quantization overhead outweigh Tensor Core
+savings on every tested tier: `0.652x–0.874x` on RTX 4080 (`B=32`), `0.502x–0.695x` on H100 (`B=64`), and
+`0.336x–0.716x` across `fp8_rowwise`, `mxfp8`, and `nvfp4` on B200 (`B=64`). `ComputeLinear` therefore targets linear
+projections only.

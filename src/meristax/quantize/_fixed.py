@@ -15,6 +15,7 @@ from meristax.core._quantize import (
     is_fake_quantized,
     is_fixed_code_weight,
     is_qarray,
+    require_no_compute_layers,
     require_unpacked_qarray,
 )
 from meristax.core.parameters import tagged
@@ -98,6 +99,7 @@ def prepare_fixed_codes[M](
     points are frozen by default; opting in uses a clipped straight-through
     rounded zero point. Call ``freeze_codes`` before saving the deployment model.
     """
+    require_no_compute_layers(model, "prepare_fixed_codes")
     if (
         isinstance(min_scale, bool)
         or not isinstance(min_scale, (int, float))
@@ -145,6 +147,7 @@ def prepare_fixed_codes[M](
 
 def freeze_codes[M](model: M) -> M:
     """Return frozen QArrays with the tuned scales and original integer codes."""
+    require_no_compute_layers(model, "freeze_codes")
     return jax.tree.map(
         lambda x: x.freeze() if is_fixed_code_weight(x) else x,
         model,

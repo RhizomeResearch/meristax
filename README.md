@@ -23,12 +23,12 @@ to its rights holders and is not covered by Meristax's licenses.*
   TabPFN-3, and T0, downloaded on demand with pinned digests ([pretrained models](docs/pretrained.md)).
 - **Segmentation.** EoMT and PMT mask transformers, query-segmentation losses, and SAM 3.1 concept segmentation,
   interactive prompts, and video tracking ([segmentation](docs/segmentation.md), [SAM 3.1](docs/sam3.md)).
-- **Quantization (PTQ, W8A8/W4A8, QAT, QLoRA, QDoRA, LoftQ, CLoQ).** Post-training quantization in one call
-  (`meristax.quantize.quantize_ptq`), with GPTQ, scale migration, mixed precision, learned rounding, and models larger
-  than the GPU. Also declarative `lignax` weight and activation plans, streaming O(1)-memory activation calibration,
-  per-layer rematerialized resolution, learned-scale QAT and fixed-code tuning, QLoRA/QDoRA/LoftQ/CLoQ adapters, and
-  host-streamed packed `safetensors` checkpoints ([quantization](docs/quantization.md),
-  [calibration data](docs/calibration.md)).
+- **Quantization and low-precision hardware compute (FP8, MXFP8, NVFP4, PTQ, QAT, QLoRA/QDoRA).** Native FP8, MXFP8, and
+  NVFP4 Tensor Core training, frozen-`QArray` serving, and batched QLoRA/QDoRA via `ComputeLinear` and
+  `meristax.quantize.prepare_compute` (`lignax.compute`), alongside one-call PTQ (`quantize_ptq` with GPTQ, scale
+  migration, mixed precision, learned rounding, and host-streamed models larger than the GPU), streaming activation
+  calibration, learned-scale QAT, LoftQ/CLoQ, and portable `safetensors` checkpoints
+  ([quantization](docs/quantization.md), [calibration data](docs/calibration.md)).
 - **Fine-tuning on any Equinox model.** Trainability plans, layer-wise learning-rate decay, LoRA, DoRA, adapters,
   prompts and other PEFT methods, heads and probes, regularizers, model merging, and delta checkpoints
   ([fine-tuning](docs/finetuning/index.md)).
@@ -37,7 +37,7 @@ to its rights holders and is not covered by Meristax's licenses.*
 - **Composable building blocks.** String-keyed registries for attention, feed-forward, normalization, and model classes,
   plus `BlockChunk` for staged architectures ([customization](docs/customization.md)).
 - **Numerically careful.** Softmax, norms, and losses compute in float32 under `bfloat16`, with opt-in cuDNN attention
-  ([mixed precision](docs/precision.md)).
+  and native FP8 / MXFP8 / NVFP4 linear compute ([mixed precision](docs/precision.md)).
 - **Safe, shareable checkpoints and ONNX export.** `config.json` plus named `safetensors`, streamed to any dtype and
   device, verified against pinned digests within resource limits, and pushed to or loaded from the Hugging Face Hub
   ([checkpoints](docs/checkpoints.md)); lazy `meristax.onnx` profile validation, float and quantized (>2 GiB) export,

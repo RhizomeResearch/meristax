@@ -48,18 +48,36 @@ names that are not re-exported there.
 - `[generic.py:get_layer]`: resolves a name across the core registries in this order: attention block, mixer, attention,
   normalization, feed-forward, dropout (`[generic.py:_core_layer_registries]`).
 
-### Activation quantization containers (`_quantize.py`)
+### Activation quantization and low-precision compute containers (`_quantize.py`, `_compute.py`)
 
+- `[_compute.py:ComputeLinear]` (re-exported in `meristax.core.layers.__all__` and `meristax.quantize.__all__`): flat
+  standalone `eqx.Module` executing through `lignax.compute.linear` (lazily imported inside validation and call paths so
+  `import meristax.core.layers` loads zero `lignax` modules). Preserves exact `.weight` `(O, I)` and `.bias` `(O,)`
+  PyTree paths, shapes, `PyTreeDef` block uniformity, and checkpoint signatures with `eqx.nn.Linear` without subclassing
+  it (failing closed on un-updated `.weight` readers). Declares zero-`lignax`-import `ClassVar` markers
+  `_is_compute_layer = True`, `_is_compute_linear = True`, `_auxinax_layer_kind = "linear"`,
+  `_is_batched_dispatch = True`, `_needs_key = False`, static fields `in_features`, `out_features`, `use_bias`,
+  `policy`, `backend` (`"native" | "emulated"`), `require_hardware`, `shard_axes`, `out_feature_axis`
+  (`None | () | str | tuple[str, ...]`), and `vmap_axes` (`"coalesce" | "independent"`), plus ephemeral
+  `quant_key: PRNGKeyArray | None = buffer(default=None)`. Accepts concrete `jax.Array`, `jax.ShapeDtypeStruct`, or
+  unpacked `QArray` weights with logical dtype in `{bfloat16, float16, float32}` (rejecting `FakeQuantized`,
+  `_FixedCodes`, packed `QArray`s, non-`Policy` recipes, `backend="emulated"` with `require_hardware=True`, and
+  simultaneous `shard_axes` + `out_feature_axis`). Provides zero-copy `from_linear`, `to_linear` (via
+  `eqx.filter_eval_shape` + `eqx.tree_at`), and `without_bias`. `_call_batched` (and `__call__`) passes arbitrary ND `x`
+  (`x.ndim >= 1`) directly to `lignax.compute.linear`, constructs leading-axis-preserving
+  `PartitionSpec(*leading, trailing)` under `AxisType.Explicit` when `out_feature_axis is not None`, and enriches
+  `ComputeCompatibilityError` with `(M, K, N)`, `backend`, `policy`, and `device_kind`.
 - `[_quantize.py:ActQuantized]` (re-exported in `meristax.core.layers.__all__`): `lignax`-free 3-field `eqx.Module`
   (`_is_act_quant_wrapper = True`, `layer`, `quantizer = tagged("quant.activation", "quant.activation.input")`,
   `output_quantizer = tagged("quant.activation", "quant.activation.output", default=None)`). `quantizer` is applied to
   the layer input and `output_quantizer` to the layer result; either may be `None`. Rejects both being `None`, nested
-  `ActQuantized`, and forward `rounding == "stochastic"` (`ValueError`). Delegates `_needs_key` to `self.layer` and
-  delegates static Equinox dataclass fields via `_apply._unwrap_layer(self)` (never forwarding dynamic array leaves such
-  as `.weight`/`.bias`). Implements `_call_batched(x, *, key=None, inference=None, site=0, flatten_leading=False)` to
-  quantize the full multi-dimensional activation tensor once before dispatching `self.layer` via
-  `_apply_module_last_dim` (`flatten_leading=True`) or `_apply_linear` (`flatten_leading=False`), and `__call__` for
-  direct unmapped callers (`eqx.nn.Conv` or 1D vectors).
+  `ActQuantized`, `has_compute_layers(layer)` (direct or PEFT-wrapped compute layers), and forward
+  `rounding == "stochastic"` (`ValueError`). Delegates `_needs_key` to `self.layer` and delegates static Equinox
+  dataclass fields via `_apply._unwrap_layer(self)` (never forwarding dynamic array leaves such as `.weight`/`.bias`).
+  Implements `_call_batched(x, *, key=None, inference=None, site=0, flatten_leading=False)` to quantize the full
+  multi-dimensional activation tensor once before dispatching `self.layer` via `_apply_module_last_dim`
+  (`flatten_leading=True`) or `_apply_linear` (`flatten_leading=False`), and `__call__` for direct unmapped callers
+  (`eqx.nn.Conv` or 1D vectors).
 - `[_quantize.py:AttentionActQuant]` (re-exported in `meristax.core.layers.__all__`): `lignax`-free 4-field `eqx.Module`
   (`_is_attention_act_quant = True`, `q`/`k`/`v`/`probs` tagged `"quant.activation"` + `"quant.activation.<site>"`,
   defaulting to `None`). Rejects all-`None` `(q, k, v, probs)` and forward `rounding == "stochastic"` (`ValueError`).
@@ -316,23 +334,25 @@ Not re-exported from `meristax.core.layers.__all__`; import from `meristax.core.
 
 - Layers called on vectors go through `[_apply.py:_apply_linear]` (nested `vmap`) or
   `[_apply.py:_apply_module_last_dim]` (leading axes flattened), which keep the program each call site traced before.
-  Both check `batched = getattr(module, "_call_batched", None)` gated on `getattr(module, "_is_batched_dispatch", True)`
-  ahead of `_needs_key` and 1D `jax.vmap`, passing `flatten_leading=False` from `_apply_linear` and
-  `flatten_leading=True` from `_apply_module_last_dim` (used by `ActQuantized`, `_ResolvedLayer`, `ClippableLinear`, and
-  vector heads with quantized activations). A layer with a truthy `_needs_key` attribute is instead called as
-  `module(v, key=k, inference=inference)` with one key per vector, split from `site_key(key, site, inference=inference)`
-  where `key` is the calling method's own key; without a key, or under `inference=True`, it gets only `inference`.
-  Threaded hosts: `Attention` (`qkv` site 0 through `_project_qkv(x, *, key=None, inference=None)`, `proj` site 1),
-  `CrossAttention` (`q`, `k`, `v`, `proj`: 0 to 3), `Mlp`, `SwiGlu`, `SwiGluFused`, `DINOHead`, `Mamba2Mixer` and
-  `LinearStack` (layer `i` at site `i`). `[_apply.py:_apply_layers]` applies a layer, or each layer of an
-  `eqx.nn.Sequential`, through `_apply_linear` with layer `i` at site `i`, for hosts holding small position MLPs or
-  projection stacks. `[_apply.py:_call_vector_module]` invokes a 1D vector module with `key`/`inference` only when
-  `_needs_key` is truthy (shared by `ClippableLinear` and `finetune/peft/_common.py:call_base`).
-  `[_apply.py:_unwrap_layer]` follows `.base`/`.layer` for both NaFlex patch projection and
-  `[_apply.py:_layer_compute_dtype]`, which delegates to `meristax.core._quantize.logical_weight_dtype(module.weight)`
-  so tower entry casts work across float, PEFT, and quantized layers without importing `lignax` or `finetune`. The
-  `meristax.finetune` heads, adapter modules and PEFT wrappers set `_needs_key` when they or a layer they wrap use
-  dropout, so these hosts hand them the key and mode to pass on.
+  Both check `[_apply.py:wants_batched_dispatch]`
+  (`hasattr(module, "_call_batched") and bool(getattr(module, "_is_batched_dispatch", True))`) ahead of `_needs_key` and
+  1D `jax.vmap`, passing `site: int | None = 0` (`flatten_leading=False` from `_apply_linear` and `flatten_leading=True`
+  from `_apply_module_last_dim`, used by `ComputeLinear`, `ActQuantized`, `_ResolvedLayer`, `ClippableLinear`, batched
+  PEFT wrappers, and vector heads with quantized activations or compute layers). A layer with a truthy `_needs_key`
+  attribute is instead called as `module(v, key=k, inference=inference)` with one key per vector, split from
+  `site_key(key, site, inference=inference)` where `key` is the calling method's own key; without a key, or under
+  `inference=True`, it gets only `inference`. Threaded hosts: `Attention` (`qkv` site 0 through
+  `_project_qkv(x, *, key=None, inference=None)`, `proj` site 1), `CrossAttention` (`q`, `k`, `v`, `proj`: 0 to 3),
+  `Mlp`, `SwiGlu`, `SwiGluFused`, `DINOHead`, `Mamba2Mixer` and `LinearStack` (layer `i` at site `i`).
+  `[_apply.py:_apply_layers]` applies a layer, or each layer of an `eqx.nn.Sequential`, through `_apply_linear` with
+  layer `i` at site `i`, for hosts holding small position MLPs or projection stacks. `[_apply.py:_call_vector_module]`
+  invokes a 1D vector module with `key`/`inference` only when `_needs_key` is truthy (shared by `ClippableLinear` and
+  `finetune/peft/_common.py:call_base`). `[_apply.py:_unwrap_layer]` follows `.base`/`.layer` for both NaFlex patch
+  projection and `[_apply.py:_layer_compute_dtype]`, which delegates to
+  `meristax.core._quantize.logical_weight_dtype(module.weight)` so tower entry casts work across float, PEFT, and
+  quantized layers without importing `lignax` or `finetune`. The `meristax.finetune` heads, adapter modules and PEFT
+  wrappers set `_needs_key` when they or a layer they wrap use dropout, so these hosts hand them the key and mode to
+  pass on.
 - `[attention.py:CrossAttention.__call__]` takes `key=None` and uses it only for projections that need it.
 - `[attention.py:Attention.__call__]`, `[attention.py:AttentionBlock.__call__]`, `[ffn.py:Mlp.__call__]`,
   `[ffn.py:SwiGlu.__call__]`, `[ffn.py:SwiGluFused.__call__]`, `[generic.py:Residual.__call__]`,

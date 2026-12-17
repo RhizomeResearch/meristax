@@ -20,6 +20,7 @@ from meristax.core._quantize import (
     has_quantized_weights,
     is_peft_wrapper,
     is_qarray,
+    require_no_compute_layers,
 )
 from meristax.core.parameters import _module_tags
 from meristax.core.tags import (
@@ -189,6 +190,8 @@ def resolve_target_owners(
     model: eqx.Module,
     target: TargetSpec,
     resolved_tagger: Tagger | None,
+    *,
+    check_base_free: bool = True,
 ) -> frozenset[tuple[str | int, ...]]:
     from meristax.finetune.peft._common import resolve_module_targets
 
@@ -199,6 +202,7 @@ def resolve_target_owners(
         rewrites=("weight",),
         owners=("weight",),
         allow_empty=True,
+        check_base_free=check_base_free,
     )
     return frozenset(resolved_targets.paths)
 
@@ -283,6 +287,7 @@ def select_weights(
     tagger: Tagger | None,
 ) -> tuple[lignax.QuantPlan, dict[str, str]]:
     """Return :func:`weight_plan`, and why each of the other :func:`weight_leaves` is out."""
+    require_no_compute_layers(model, "weight_plan")
     if type(min_in_features) is not int or min_in_features < 1:
         raise ValueError(
             f"min_in_features must be an int >= 1, got {min_in_features!r}."

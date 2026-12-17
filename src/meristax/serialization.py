@@ -37,6 +37,14 @@ from loguru import logger
 
 from meristax import __version__, _hub
 from meristax._checkpoint_limits import CheckpointLimits, limit_error, resolve_limits
+from meristax._compute_serialization import (
+    _ComputeManifest,
+    _paths_collide_with_activation,
+    extract_compute_manifest,
+    validate_compute_headers,
+    validate_compute_manifest,
+    validate_compute_qarray_compatibility,
+)
 from meristax._hub import HubSource, VerifyMode
 from meristax._io import (
     atomic_directory,
@@ -63,16 +71,20 @@ from meristax._safetensors import (
     write_safetensors,
 )
 from meristax.core._quantize import (
+    clear_compute_keys,
+    has_compute_layers,
     has_peft_wrappers,
     has_quantized_nodes,
     has_quantized_weights,
     is_act_quant_wrapper,
     is_activation_quantizer,
     is_attention_act_quant,
+    is_compute_layer,
     is_dynamic_quantizer,
     is_fake_quantized,
     is_fixed_code_weight,
     is_learned_quantizer,
+    is_linear_module,
     is_qarray,
     is_quantized_weight,
     is_static_quantizer,
@@ -83,6 +95,7 @@ from meristax.core._quantize import (
     strip_act_quant_layer_path,
 )
 from meristax.core.factory import DEFAULT_SEED
+from meristax.core.layers._compute import ALLOWED_COMPUTE_DTYPES, ComputeLinear
 from meristax.core.layers._quantize import ActQuantized, AttentionActQuant
 from meristax.core.paths import (
     bind_state,
@@ -165,6 +178,8 @@ class CheckpointInfo:
     weight_files: tuple[str, ...]
     total_weight_bytes: int
     quantization: dict[str, Any] | None = None
+    compute_layer_count: int = 0
+    compute_policy_count: int = 0
 
 
 def save_model(
@@ -218,6 +233,7 @@ def save_model(
     require_replaceable(
         path, _hub.CHECKPOINT_FILE.fullmatch, artifact="Meristax checkpoint"
     )
+    model = clear_compute_keys(model)
     state_paths = state_index_paths(model)
     if state_paths and state is None:
         raise ValueError(
@@ -308,6 +324,7 @@ def load_weights[M: eqx.Module](
     expected_sha256: Mapping[str, str] | str | None = None,
     expected_model_config: dict[str, Any] | None = None,
     limits: CheckpointLimits | None = None,
+    compute: bool = True,
 ) -> M: ...
 
 
@@ -330,6 +347,7 @@ def load_weights[M: eqx.Module](
     expected_sha256: Mapping[str, str] | str | None = None,
     expected_model_config: dict[str, Any] | None = None,
     limits: CheckpointLimits | None = None,
+    compute: bool = True,
 ) -> tuple[M, eqx.nn.State]: ...
 
 
@@ -351,6 +369,7 @@ def load_weights[M: eqx.Module](
     expected_sha256: Mapping[str, str] | str | None = None,
     expected_model_config: dict[str, Any] | None = None,
     limits: CheckpointLimits | None = None,
+    compute: bool = True,
 ) -> M | tuple[M, eqx.nn.State]:
     """Load a checkpoint's weights into *model* and return the loaded model.
 
@@ -419,6 +438,7 @@ def load_weights[M: eqx.Module](
         strict=strict,
         ignore_mismatched_head=ignore_mismatched_head,
         inference_mode=inference_mode,
+        compute=compute,
     )
     expected_config = _canonical_model_config(expected_model_config)
     if state is not None:
@@ -456,6 +476,7 @@ def from_pretrained(
     key: PRNGKeyArray | None = None,
     verify: VerifyMode | None = None,
     limits: CheckpointLimits | None = None,
+    compute: bool = True,
     **config_overrides: Any,
 ) -> eqx.Module:
     """Build the model a checkpoint describes and load its weights.
@@ -470,6 +491,9 @@ def from_pretrained(
             local checkpoint directory.
         key: PRNG key of the constructor, which initializes the leaves the
             checkpoint does not provide. Defaults to ``PRNGKey(42)``.
+        compute: When ``True`` (default), reconstruct recorded compute layers
+            as :class:`~meristax.core.layers.ComputeLinear`. When ``False``,
+            ignore the ``"compute"`` manifest section and load plain weights.
         **config_overrides: Constructor arguments replacing recorded ones,
             such as ``num_classes=10`` with ``ignore_mismatched_head=True``.
 
@@ -489,6 +513,7 @@ def from_pretrained(
         strict=strict,
         ignore_mismatched_head=ignore_mismatched_head,
         inference_mode=inference_mode,
+        compute=compute,
     )
     model, _ = _from_pretrained(
         source,
@@ -515,6 +540,7 @@ def from_pretrained_with_state(
     key: PRNGKeyArray | None = None,
     verify: VerifyMode | None = None,
     limits: CheckpointLimits | None = None,
+    compute: bool = True,
     **config_overrides: Any,
 ) -> tuple[eqx.Module, eqx.nn.State]:
     """Build a stateful model as :func:`from_pretrained` does, with its state.
@@ -535,6 +561,7 @@ def from_pretrained_with_state(
         strict=strict,
         ignore_mismatched_head=ignore_mismatched_head,
         inference_mode=inference_mode,
+        compute=compute,
     )
     model, state = _from_pretrained(
         source,
@@ -577,7 +604,14 @@ def inspect_checkpoint(
         require_state(state)
     directory = _hub.local_source(Path(path))
     resolved_limits = resolve_limits(limits)
-    checkpoint = _open(directory, str(directory), {}, resolved_limits)
+    load_compute = model is not None and has_compute_layers(model)
+    checkpoint = _open(
+        directory,
+        str(directory),
+        {},
+        resolved_limits,
+        load_compute=load_compute,
+    )
     _require_model_config(checkpoint, expected_config)
     if model is not None:
         _check_architecture(checkpoint, model)
@@ -587,9 +621,18 @@ def inspect_checkpoint(
             strict=True,
             ignore_mismatched_head=False,
             limits=resolved_limits,
+            load_compute=load_compute,
         )
         if state is not None:
             _match_state(checkpoint, model, state)
+    quant_cfg = checkpoint.config.get("quantization")
+    compute_cfg = quant_cfg.get("compute") if isinstance(quant_cfg, dict) else None
+    compute_layer_count = (
+        len(compute_cfg["entries"]) if isinstance(compute_cfg, dict) else 0
+    )
+    compute_policy_count = (
+        len(compute_cfg["policies"]) if isinstance(compute_cfg, dict) else 0
+    )
     return CheckpointInfo(
         path=Path(path),
         architecture=checkpoint.config["architecture"],
@@ -609,7 +652,9 @@ def inspect_checkpoint(
                 *([_STATE] if checkpoint.config["has_state"] else []),
             ],
         ),
-        quantization=checkpoint.config.get("quantization"),
+        quantization=quant_cfg,
+        compute_layer_count=compute_layer_count,
+        compute_policy_count=compute_policy_count,
     )
 
 
@@ -794,6 +839,7 @@ class _LoadOptions:
     strict: bool
     ignore_mismatched_head: bool
     inference_mode: bool
+    compute: bool = True
 
     @classmethod
     def of(
@@ -806,7 +852,10 @@ class _LoadOptions:
         strict: bool,
         ignore_mismatched_head: bool,
         inference_mode: bool,
+        compute: bool = True,
     ) -> _LoadOptions:
+        if type(compute) is not bool:
+            raise TypeError(f"compute must be a bool, got {type(compute).__name__}.")
         return cls(
             verify=_hub.resolve_verify_mode(verify),
             limits=resolve_limits(limits),
@@ -814,6 +863,7 @@ class _LoadOptions:
             strict=strict,
             ignore_mismatched_head=ignore_mismatched_head,
             inference_mode=inference_mode,
+            compute=compute,
         )
 
 
@@ -845,7 +895,13 @@ def _open_source(
 
     expected = _expected_digests(expected_sha256)
     if isinstance(resolved, Path):
-        checkpoint = _open(resolved, str(resolved), expected, options.limits)
+        checkpoint = _open(
+            resolved,
+            str(resolved),
+            expected,
+            options.limits,
+            load_compute=options.compute,
+        )
     else:
         fetched = _hub.fetch_checkpoint(resolved, options.limits)
         weight_bytes = _file_bytes(
@@ -867,6 +923,7 @@ def _open_source(
             _hub.describe(resolved),
             hashed | expected,
             options.limits,
+            load_compute=options.compute,
         )
     unknown = expected.keys() - {_CONFIG, _INDEX, _STATE, *checkpoint.headers}
     if unknown:
@@ -892,7 +949,12 @@ def _expected_digests(
 
 
 def _open(
-    directory: Path, label: str, digests: Mapping[str, str], limits: CheckpointLimits
+    directory: Path,
+    label: str,
+    digests: Mapping[str, str],
+    limits: CheckpointLimits,
+    *,
+    load_compute: bool = True,
 ) -> _Checkpoint:
     if directory.is_file():
         raise FileNotFoundError(
@@ -911,7 +973,9 @@ def _open(
         max_bytes=limits.max_metadata_bytes,
         label=f"{label}: {_CONFIG}",
     )
-    config, quant_manifest = _parse_config(config_bytes, label=label)
+    config, quant_manifest = _parse_config(
+        config_bytes, limits=limits, load_compute=load_compute, label=label
+    )
     config_sha256 = hashlib.sha256(config_bytes).hexdigest()
 
     files, weight_map = _weight_files(directory, digests, limits, label)
@@ -1257,7 +1321,18 @@ def _restore(
         strict=options.strict,
         ignore_mismatched_head=options.ignore_mismatched_head,
         limits=options.limits,
+        load_compute=options.compute,
     )
+    if (
+        options.placement.dtype is not None
+        and has_compute_layers(template)
+        and jnp.dtype(options.placement.dtype) not in ALLOWED_COMPUTE_DTYPES
+    ):
+        raise ValueError(
+            f"Unsupported dtype={jnp.dtype(options.placement.dtype)} for a checkpoint "
+            "with low-precision compute layers; expected one of bfloat16, float16, "
+            "or float32."
+        )
 
     kept_quant_names = _quant_protected_leaf_names(template)
     load_placement = (
@@ -1568,7 +1643,11 @@ def _signature(tensors: Mapping[str, Any]) -> str:
 
 
 def _parse_config(
-    data: bytes | bytearray, *, label: str
+    data: bytes | bytearray,
+    *,
+    limits: CheckpointLimits,
+    load_compute: bool = True,
+    label: str,
 ) -> tuple[dict[str, Any], Any | None]:
     config = parse_document(
         data,
@@ -1586,7 +1665,10 @@ def _parse_config(
             raise ValueError(f"{label}: {_CONFIG} field {name!r} has the wrong type.")
     if "quantization" in config:
         manifest = _validate_quantization_config(
-            config["quantization"], label=f"{label}: {_CONFIG}"
+            config["quantization"],
+            limits=limits,
+            load_compute=load_compute,
+            label=f"{label}: {_CONFIG}",
         )
         return config, manifest
     return config, None
@@ -1743,18 +1825,24 @@ class _ActivationManifest:
 class _QuantizationBundle:
     weights: Any | None = None
     activations: _ActivationManifest | None = None
+    compute: _ComputeManifest | None = None
 
 
 def _quantization_fingerprint(
     weights: Any | None,
     activations: _ActivationManifest | None,
+    compute: _ComputeManifest | None = None,
 ) -> str:
-    if activations is None:
+    if activations is None and compute is None:
         assert weights is not None
         return str(weights.fingerprint())
-    pairs: list[list[str]] = [["activations", activations.fingerprint()]]
+    pairs: list[list[str]] = []
     if weights is not None:
         pairs.append(["weights", str(weights.fingerprint())])
+    if activations is not None:
+        pairs.append(["activations", activations.fingerprint()])
+    if compute is not None:
+        pairs.append(["compute", compute.fingerprint()])
     pairs.sort(key=lambda item: item[0])
     raw = canonical_json(pairs, label="Quantization fingerprint")
     return f"sha256:{hashlib.sha256(raw).hexdigest()}"
@@ -1940,9 +2028,18 @@ def _prepare_quantized_save(
         if act_entries
         else None
     )
-    if weights_manifest is None and act_manifest is None:
+    compute_manifest = extract_compute_manifest(model)
+    if compute_manifest is not None and act_manifest is not None:
+        for comp_path in compute_manifest.entries:
+            colliding = _paths_collide_with_activation(comp_path, act_manifest.entries)
+            if colliding is not None:
+                raise ValueError(
+                    f"Cannot save checkpoint where compute layer {comp_path!r} "
+                    f"collides with activation quantizer {colliding!r}."
+                )
+    if weights_manifest is None and act_manifest is None and compute_manifest is None:
         raise ValueError(
-            "Quantized model produced no weight or activation manifest entries."
+            "Quantized model produced no weight, activation, or compute manifest entries."
         )
 
     quant_config: dict[str, Any] = {"schema_version": 1}
@@ -1950,8 +2047,10 @@ def _prepare_quantized_save(
         quant_config["weights"] = weights_manifest.to_dict()
     if act_manifest is not None:
         quant_config["activations"] = act_manifest.to_dict()
+    if compute_manifest is not None:
+        quant_config["compute"] = compute_manifest.to_dict()
     quant_config["fingerprint"] = _quantization_fingerprint(
-        weights_manifest, act_manifest
+        weights_manifest, act_manifest, compute_manifest
     )
     return wire_tensors, quant_config
 
@@ -2050,14 +2149,18 @@ def _validate_activation_manifest(payload: Any, *, label: str) -> _ActivationMan
     )
 
 
-def _validate_quantization_config(payload: Any, *, label: str) -> _QuantizationBundle:
-    import lignax
-
+def _validate_quantization_config(
+    payload: Any,
+    *,
+    limits: CheckpointLimits,
+    load_compute: bool = True,
+    label: str,
+) -> _QuantizationBundle:
     if not isinstance(payload, dict):
         raise ValueError(
             f"{label} field 'quantization' must be a JSON object, got {type(payload).__name__}."
         )
-    allowed = {"schema_version", "weights", "activations", "fingerprint"}
+    allowed = {"schema_version", "weights", "activations", "compute", "fingerprint"}
     unknown = sorted(set(payload) - allowed)
     if unknown:
         raise ValueError(
@@ -2068,9 +2171,14 @@ def _validate_quantization_config(payload: Any, *, label: str) -> _QuantizationB
             raise ValueError(
                 f"{label} quantization is missing required field {required!r}."
             )
-    if "weights" not in payload and "activations" not in payload:
+    if (
+        "weights" not in payload
+        and "activations" not in payload
+        and "compute" not in payload
+    ):
         raise ValueError(
-            f"{label} quantization must contain at least one of 'weights' or 'activations'."
+            f"{label} quantization must contain at least one of 'weights', "
+            "'activations', or 'compute'."
         )
     schema_version = payload["schema_version"]
     if type(schema_version) is not int or schema_version != 1:
@@ -2086,6 +2194,8 @@ def _validate_quantization_config(payload: Any, *, label: str) -> _QuantizationB
         weights = payload["weights"]
         if not isinstance(weights, dict):
             raise ValueError(f"{label} quantization weights must be a JSON object.")
+        import lignax
+
         weights_manifest = lignax.PlanManifest.from_dict(weights)
         if not weights_manifest.entries:
             raise ValueError(f"{label} quantization weights manifest has no entries.")
@@ -2096,13 +2206,28 @@ def _validate_quantization_config(payload: Any, *, label: str) -> _QuantizationB
             payload["activations"], label=label
         )
 
-    expected_fp = _quantization_fingerprint(weights_manifest, act_manifest)
+    compute_manifest: _ComputeManifest | None = None
+    if "compute" in payload:
+        compute_manifest = validate_compute_manifest(
+            payload["compute"],
+            limits=limits,
+            load_compute=load_compute,
+            label=label,
+        )
+
+    expected_fp = _quantization_fingerprint(
+        weights_manifest, act_manifest, compute_manifest
+    )
     if fingerprint != expected_fp:
         raise ValueError(
             f"{label} quantization fingerprint mismatch: recorded {fingerprint!r}, "
             f"computed {expected_fp!r}."
         )
-    return _QuantizationBundle(weights=weights_manifest, activations=act_manifest)
+    return _QuantizationBundle(
+        weights=weights_manifest,
+        activations=act_manifest,
+        compute=compute_manifest,
+    )
 
 
 def _entry_child_specs(
@@ -2313,6 +2438,16 @@ def _validate_quantization_headers(
                 allowed_children.add(child_name)
                 unpacked_entries[child_name] = unpacked_children[child_name]
 
+    if bundle.compute is not None:
+        validate_compute_headers(
+            bundle.compute,
+            bundle.weights,
+            bundle.activations,
+            tensors,
+            limits,
+            label=label,
+        )
+
     stray: list[str] = []
     for name in tensors:
         if name in allowed_children:
@@ -2342,6 +2477,7 @@ def _match_model_template(
     strict: bool,
     ignore_mismatched_head: bool,
     limits: CheckpointLimits,
+    load_compute: bool = True,
 ) -> tuple[
     Any,
     dict[str, Any],
@@ -2351,6 +2487,7 @@ def _match_model_template(
 ]:
     """Prepare *template* for *checkpoint*, check unpacked limits, and match tensor headers."""
 
+    template = clear_compute_keys(template)
     tagger = resolve_tagger(template)
     (
         prepared,
@@ -2363,6 +2500,7 @@ def _match_model_template(
         strict=strict,
         ignore_mismatched_head=ignore_mismatched_head,
         tagger=tagger,
+        load_compute=load_compute,
     )
     expected = named_arrays(prepared)
     if active_bundle is not None or has_quantized_nodes(prepared):
@@ -2926,6 +3064,143 @@ def _prepare_activation_template(
     return template, active_act_manifest
 
 
+def _prepare_compute_template(
+    checkpoint: _Checkpoint,
+    template: Any,
+    bundle: _QuantizationBundle,
+    *,
+    strict: bool,
+    ignore_mismatched_head: bool,
+    load_compute: bool,
+    tagger: Tagger | None,
+) -> Any:
+    """Pass A3: reconstruct or validate ``ComputeLinear`` layers against ``bundle.compute``."""
+    compute_manifest = bundle.compute
+    if not load_compute or compute_manifest is None:
+        return template
+    assert compute_manifest.policies is not None
+
+    tag = tagger or canonical_tags_for_path
+    existing_compute: dict[str, Any] = {
+        tensor_name(kp): node
+        for kp, node in jtu.tree_leaves_with_path(template, is_leaf=is_compute_layer)
+        if is_compute_layer(node)
+    }
+    template_has_compute = bool(existing_compute)
+
+    def _ckpt_weight_shape(weight_name: str) -> tuple[int, ...] | None:
+        if bundle.weights is not None and weight_name in bundle.weights.entries:
+            return tuple(bundle.weights.entries[weight_name].logical_shape)
+        stored = checkpoint.tensors.get(weight_name)
+        return None if stored is None else tuple(stored.shape)
+
+    def _is_pruned_head(path_str: str, node: Any | None) -> bool:
+        if not ignore_mismatched_head:
+            return False
+        weight_name = f"{path_str}.weight" if path_str else "weight"
+        w_path = str_to_path(weight_name)
+        p_path = str_to_path(path_str)
+        if node is None:
+            return "head" in tag(p_path, None) or "head" in tag(w_path, None)
+        if not is_linear_module(node):
+            return False
+        tmpl_weight = node.weight
+        tmpl_shape = logical_weight_shape(tmpl_weight)
+        tmpl_candidate = (
+            jax.ShapeDtypeStruct(tmpl_shape, logical_weight_dtype(tmpl_weight))
+            if is_qarray(tmpl_weight)
+            else tmpl_weight
+        )
+        is_head = "head" in tag(w_path, tmpl_candidate) or "head" in tag(p_path, node)
+        if not is_head:
+            return False
+        ckpt_shape = _ckpt_weight_shape(weight_name)
+        return ckpt_shape is None or ckpt_shape != tmpl_shape
+
+    if template_has_compute:
+        # Pre-prepared compute template with compute=True: enforce per-path
+        # Policy equality on matched paths; under strict=True require matching
+        # compute path sets after ignore_mismatched_head.
+        missing_in_template: list[str] = []
+        matched_paths: set[str] = set()
+        for path_str, entry in compute_manifest.entries.items():
+            expected_policy = compute_manifest.policies[entry.policy_id]
+            if path_str in existing_compute:
+                node = existing_compute[path_str]
+                if _is_pruned_head(path_str, node):
+                    matched_paths.add(path_str)
+                    continue
+                if node.policy != expected_policy:
+                    raise ValueError(
+                        f"{checkpoint.label}: ComputeLinear at {path_str!r} has "
+                        "policy mismatch with checkpoint."
+                    )
+                matched_paths.add(path_str)
+            else:
+                target_node: Any | None = None
+                try:
+                    target_node = _get_tree_path(template, str_to_path(path_str))
+                except (AttributeError, IndexError, KeyError, TypeError):
+                    target_node = None
+                if _is_pruned_head(path_str, target_node):
+                    continue
+                if strict:
+                    missing_in_template.append(path_str)
+        extra_in_template = [
+            p
+            for p, node in existing_compute.items()
+            if p not in matched_paths and not _is_pruned_head(p, node)
+        ]
+        if strict and (missing_in_template or extra_in_template):
+            raise ValueError(
+                f"{checkpoint.label}: pre-prepared compute template paths do not match "
+                f"checkpoint compute manifest (missing={preview(missing_in_template)}, "
+                f"extra={preview(extra_in_template)})."
+            )
+        return template
+
+    # Unwrapped float template with compute=True: reconstruct ComputeLinear layers.
+    replacements: list[tuple[tuple[str | int, ...], ComputeLinear]] = []
+    for path_str, entry in compute_manifest.entries.items():
+        path_tuple = str_to_path(path_str)
+        try:
+            target_node = _get_tree_path(template, path_tuple)
+        except (AttributeError, IndexError, KeyError, TypeError) as exc:
+            if not strict or _is_pruned_head(path_str, None):
+                continue
+            raise ValueError(
+                f"{checkpoint.label}: compute manifest path {path_str!r} does not "
+                "exist in template."
+            ) from exc
+        if _is_pruned_head(path_str, target_node):
+            continue
+        if not isinstance(target_node, eqx.nn.Linear):
+            raise ValueError(
+                f"{checkpoint.label}: compute manifest entry {path_str!r} expects "
+                f"eqx.nn.Linear in template, got {type(target_node).__name__}."
+            )
+        expected_policy = compute_manifest.policies[entry.policy_id]
+        comp = ComputeLinear.from_linear(
+            target_node,
+            expected_policy,
+            backend="native",
+            require_hardware=False,
+        )
+        replacements.append((path_tuple, comp))
+
+    if not replacements:
+        return template
+    if len(replacements) == 1 and replacements[0][0] == ():
+        return replacements[0][1]
+    paths = [path_tuple for path_tuple, _ in replacements]
+    modules = [comp for _, comp in replacements]
+    return eqx.tree_at(
+        lambda tree: [_get_tree_path(tree, path_tuple) for path_tuple in paths],
+        template,
+        modules,
+    )
+
+
 def _prepare_quantized_template(
     checkpoint: _Checkpoint,
     template: Any,
@@ -2933,6 +3208,7 @@ def _prepare_quantized_template(
     strict: bool,
     ignore_mismatched_head: bool,
     tagger: Tagger | None,
+    load_compute: bool = True,
 ) -> tuple[
     Any,
     _QuantizationBundle | None,
@@ -2959,7 +3235,7 @@ def _prepare_quantized_template(
         _register_qarray_logical_parents(template, logical_parents)
         return template, None, logical_parents, frozenset(forced_mismatches)
 
-    # Pass A: Activation container reconstruction (ActQuantized / AttentionActQuant)
+    # Pass A1 & A2: Activation container reconstruction (ActQuantized / AttentionActQuant)
     template, active_act_manifest = _prepare_activation_template(
         checkpoint,
         template,
@@ -2969,6 +3245,17 @@ def _prepare_quantized_template(
         tagger=tagger,
         logical_parents=logical_parents,
         forced_mismatches=forced_mismatches,
+    )
+
+    # Pass A3: Compute layer reconstruction / per-path Policy check (before weights-None early return)
+    template = _prepare_compute_template(
+        checkpoint,
+        template,
+        bundle,
+        strict=strict,
+        ignore_mismatched_head=ignore_mismatched_head,
+        load_compute=load_compute,
+        tagger=tagger,
     )
 
     manifest = bundle.weights
@@ -3111,6 +3398,9 @@ def _prepare_quantized_template(
             template,
             is_leaf=_is_state_or_qarray,
         )
+
+    if has_compute_layers(template):
+        validate_compute_qarray_compatibility(template, label=checkpoint.label)
 
     _register_qarray_logical_parents(template, logical_parents)
 

@@ -5,23 +5,25 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, cast
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-from ...core._prng import split_optional_key
+from ...core._prng import site_key, split_optional_key
 from ...core._quantize import (
     is_inside_activation_quantizer,
     is_quantized_weight,
     logical_owner_slot,
 )
 from ...core.layers._apply import (
+    _apply_linear,
     _apply_module_last_dim,
     _call_vector_module,
     _needs_key,
+    wants_batched_dispatch,
 )
 from .._typing import Path, PyTree
 from ..config import ParamInfo, ProjectionSegment, TargetSpec
@@ -42,12 +44,41 @@ def needs_key(*modules: Any) -> bool:
     return any(_needs_key(module) for module in modules)
 
 
-def call_base(base: Any, x: jax.Array, *, key: Any, inference: bool | None):
-    """Call a wrapper's *base*, handing it the key and mode when it needs them.
+class _BatchedPEFTMixin:
+    """Field-free batched-dispatch opt-in for PEFT wrappers around batched bases."""
 
-    Any other base is called exactly as it was before it was wrapped, so
+    @property
+    def _is_batched_dispatch(self) -> bool:
+        return wants_batched_dispatch(cast(Any, self).base)
+
+    def _call_batched(
+        self,
+        x: jax.Array,
+        *,
+        key: Any = None,
+        inference: bool | None = None,
+        site: int | None = 0,
+        flatten_leading: bool = False,
+    ) -> jax.Array:
+        del flatten_leading
+        call_key = site_key(key, site, inference=inference)
+        return cast(Any, self)(x, key=call_key, inference=inference)
+
+
+def call_base(
+    base: Any,
+    x: jax.Array,
+    *,
+    key: Any = None,
+    inference: bool | None = None,
+):
+    """Call a wrapper's *base*, routing ND inputs through batched dispatch when supported.
+
+    Any non-batched or 1D base is called exactly as before, so pure-float PEFT
     wrapping adds no key requirement and changes no traced program.
     """
+    if x.ndim > 1 and wants_batched_dispatch(base):
+        return _apply_linear(base, x, key=key, inference=inference, site=None)
     return _call_vector_module(base, x, key=key, inference=inference)
 
 
@@ -188,7 +219,7 @@ def apply_last_axis(
     *,
     key: Any = None,
     inference: bool | None = None,
-    site: int = 0,
+    site: int | None = 0,
 ) -> jax.Array:
     """Apply a vector module over the last axis of ``x``, as model layers do.
 
@@ -269,6 +300,7 @@ def resolve_module_targets(
     owners: tuple[str, ...] = ("weight", "bias"),
     allow_empty: bool = False,
     own: type | None = None,
+    check_base_free: bool = True,
 ) -> ModuleTargets:
     """Resolve *target* to the modules owning its selected *owners* leaves.
 
@@ -310,8 +342,9 @@ def resolve_module_targets(
     selected = owning_modules(
         _select_target(model, infos, target, allow_empty=allow_empty)
     )
-    for path in sorted(selected, key=path_to_str):
-        _check_base_is_free(model, path, own)
+    if check_base_free:
+        for path in sorted(selected, key=path_to_str):
+            _check_base_is_free(model, path, own)
     paths = {path for path in selected if writable(path)}
     if not paths and not (allow_empty or target.allow_empty):
         if selected:
@@ -335,7 +368,8 @@ def resolve_module_targets(
         for path in owning_modules(
             _select_target(model, infos, fused_target, allow_empty=True)
         )
-        if writable(path) and _wrapper_reading_base(model, path, own) is None
+        if writable(path)
+        and (not check_base_free or _wrapper_reading_base(model, path, own) is None)
     }
     return ModuleTargets(
         paths=tuple(sorted(paths, key=path_to_str)),

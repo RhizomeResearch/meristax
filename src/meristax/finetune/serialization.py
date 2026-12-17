@@ -65,6 +65,7 @@ from meristax.core._quantize import (
     extract_quantization_fingerprint,
     has_quantized_weights,
     is_learned_quantizer,
+    is_linear_module,
     is_qarray,
     is_static_quantizer,
     iter_qarray_children,
@@ -1440,7 +1441,7 @@ def _extract_ia3_delta(model: PyTree) -> FineTuneBundle:
 
 
 def _build_ia3_wrapper(base: Any, entry: dict[str, Any]) -> Any:
-    if not isinstance(base, eqx.nn.Linear):
+    if not is_linear_module(base):
         raise FineTuneBundleError(
             f"IA3 delta expects linear module at {entry['path']}, "
             f"got {type(base).__name__}."
@@ -1514,7 +1515,7 @@ def _extract_vera_delta(model: PyTree) -> FineTuneBundle:
 
 
 def _build_vera_wrapper(base: Any, entry: dict[str, Any]) -> Any:
-    if not isinstance(base, eqx.nn.Linear):
+    if not is_linear_module(base):
         raise FineTuneBundleError(
             f"VeRA delta expects linear module at {entry['path']}, "
             f"got {type(base).__name__}."
@@ -1589,7 +1590,7 @@ def _extract_dora_delta(model: PyTree) -> FineTuneBundle:
 
 
 def _build_dora_wrapper(base: Any, entry: dict[str, Any]) -> Any:
-    if not isinstance(base, eqx.nn.Linear):
+    if not is_linear_module(base):
         raise FineTuneBundleError(
             f"DoRA delta expects linear module at {entry['path']}, "
             f"got {type(base).__name__}."

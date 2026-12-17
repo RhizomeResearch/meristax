@@ -11,8 +11,10 @@ import jax.numpy as jnp
 import jax.tree_util as jtu
 
 from meristax.core._quantize import (
-    has_quantized_nodes,
+    has_quantized_activations,
+    has_quantized_weights,
     is_activation_quantizer,
+    is_compute_layer,
     is_dynamic_quantizer,
     is_fake_quantized,
     is_fixed_code_weight,
@@ -370,7 +372,7 @@ def validate_onnx_profile(
             )
         )
 
-    quantized = has_quantized_nodes(model)
+    quantized = has_quantized_weights(model) or has_quantized_activations(model)
 
     def _walk(node: Any, key_path: tuple[Any, ...], parent: Any) -> None:
         if node is None:
@@ -384,6 +386,20 @@ def validate_onnx_profile(
                     message=(
                         "Model contains an ephemeral call_resolved wrapper; export the "
                         "unwrapped model instead."
+                    ),
+                )
+            )
+            return
+
+        if is_compute_layer(node):
+            issues.append(
+                OnnxProfileIssue(
+                    path=tensor_name(key_path),
+                    code="compute_layer",
+                    message=(
+                        "ONNX export does not support low-precision compute layers "
+                        f"({type(node).__name__}); call "
+                        "meristax.quantize.strip_compute(model) before exporting."
                     ),
                 )
             )

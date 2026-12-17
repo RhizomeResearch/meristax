@@ -1,5 +1,5 @@
 from collections.abc import Callable, Sequence
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import equinox as eqx
 import jax
@@ -9,8 +9,16 @@ from einops import rearrange, reduce
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from meristax.core._prng import site_key, split_for_mode
-from meristax.core._quantize import is_act_quant_wrapper, is_resolution_wrapper
-from meristax.core.layers._apply import _apply_linear, _apply_module_last_dim
+from meristax.core._quantize import (
+    is_act_quant_wrapper,
+    is_compute_layer,
+    is_resolution_wrapper,
+)
+from meristax.core.layers._apply import (
+    _apply_linear,
+    _apply_module_last_dim,
+    _unwrap_layer,
+)
 from meristax.core.layers._quantize import (
     AttentionActQuant,
     QuantScaleBridges,
@@ -93,12 +101,76 @@ class MaskedKeyAttention(Attention):
         # Taken in inference mode, the constant needs no key and does not
         # depend on dropout. Stripping only the outer ActQuantized wrapper
         # keeps _ResolvedLayer intact for quantized DoRA/LoRA while avoiding
-        # quantizing the synthetic all-zero bias probe.
+        # quantizing the synthetic all-zero bias probe. Replacing any inner
+        # compute layer (or _reads_base_weight wrapper over one) with
+        # _ZeroProbeLinear avoids invoking ComputeLinear or dequantizing
+        # QArray weights for a synthetic zero input.
+        probe_qkv = _replace_compute_with_zero_probe(probe_qkv)
         constant = _apply_module_last_dim(
             probe_qkv, jnp.zeros((1, x.shape[-1]), x.dtype), inference=True
         )[0]
         keys = slice(self.dim, 2 * self.dim)
         return y.at[..., keys].subtract(constant[keys].astype(y.dtype))
+
+
+class _ZeroProbeLinear(eqx.Module):
+    """Zero-input stand-in for compute layers during MaskedKeyAttention bias probing."""
+
+    _is_batched_dispatch: ClassVar[bool] = True
+    _needs_key: ClassVar[bool] = False
+    bias: jax.Array | None
+    out_features: int = eqx.field(static=True)
+
+    def __call__(
+        self,
+        x: jax.Array,
+        *,
+        key: PRNGKeyArray | None = None,
+        inference: bool | None = None,
+    ) -> jax.Array:
+        del key, inference
+        out_shape = (*x.shape[:-1], self.out_features)
+        if self.bias is not None:
+            return jnp.broadcast_to(self.bias.astype(x.dtype), out_shape)
+        return jnp.zeros(out_shape, dtype=x.dtype)
+
+    def _call_batched(
+        self,
+        x: jax.Array,
+        *,
+        key: PRNGKeyArray | None = None,
+        inference: bool | None = None,
+        site: int | None = 0,
+        flatten_leading: bool = False,
+    ) -> jax.Array:
+        del key, inference, site, flatten_leading
+        return self(x)
+
+
+def _replace_compute_with_zero_probe(module: eqx.Module) -> eqx.Module:
+    if is_compute_layer(module):
+        return _ZeroProbeLinear(
+            getattr(module, "bias", None),
+            int(module.out_features),  # type: ignore[attr-defined]
+        )
+    if getattr(module, "_reads_base_weight", False):
+        inner = _unwrap_layer(module)
+        if is_compute_layer(inner):
+            return _ZeroProbeLinear(
+                getattr(inner, "bias", None),
+                int(inner.out_features),  # type: ignore[attr-defined]
+            )
+    if is_act_quant_wrapper(module) or is_resolution_wrapper(module):
+        replaced = _replace_compute_with_zero_probe(module.layer)
+        if replaced is module.layer:
+            return module
+        return eqx.tree_at(lambda wrapper: wrapper.layer, module, replaced)
+    if hasattr(module, "base"):
+        replaced = _replace_compute_with_zero_probe(module.base)
+        if replaced is module.base:
+            return module
+        return eqx.tree_at(lambda wrapper: wrapper.base, module, replaced)
+    return module
 
 
 def _without_key_bias(module: eqx.Module, width: int) -> eqx.Module:

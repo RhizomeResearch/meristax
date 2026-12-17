@@ -2,10 +2,11 @@
 
 ## Overview
 
-Quantization of Equinox models on top of `lignax` (`>=0.2.0,<0.3.0`): weight and activation plans, activation
-calibration, post-training weight quantization (GPTQ, block reconstruction, scale migration, mixed precision), tuning of
-fixed codes, and QLoRA initialization. `lignax` owns formats, quantizers and the solvers for one array; this package
-finds the arrays in a model, observes their inputs, and puts the results back.
+Quantization of Equinox models on top of `lignax` (`>=0.3.0,<0.4.0`): weight, activation, and low-precision hardware
+compute plans (`ComputeLinear`), activation calibration, post-training weight quantization (GPTQ, block reconstruction,
+scale migration, mixed precision), tuning of fixed codes, and QLoRA initialization. `lignax` owns formats, quantizers,
+compute policies/kernels, and the solvers for one array; this package finds the arrays in a model, observes their
+inputs, and puts the results back.
 
 Callers import it as `import meristax.quantize as mxq`. `import meristax` imports neither this package nor `lignax`.
 `[__init__.py]` lists the public names; every module with a leading underscore is private, and its `__all__` lists the
@@ -18,6 +19,7 @@ Modules, each importing only from the lines above it:
 | `_plan.py`                                                     | Types of projections, weight plans, rounding and reading of weights         |
 | `_resolve.py`, `_fixed.py`                                     | Forward pass of quantized models, trainable scales over fixed codes         |
 | `_placement.py`, `_report.py`                                  | Device placement and sharding, finite JSON reports, health check            |
+| `_compute.py`                                                  | Low-precision hardware compute plans, inspection, preparation, and backends |
 | `_paths.py`                                                    | Logical paths, leaves by path, plan matching, model digest                  |
 | `_bias.py`                                                     | Rounds biases to the grid of an integer accumulator                         |
 | `_adaround_math.py`                                            | Pure math of the reconstruction: rounding variable, Adam, Fisher sketch     |
@@ -250,6 +252,36 @@ Conventions that hold for all functions below:
   - `lora_config` must be exactly `LoRAConfig` or `RsLoRAConfig`, with `init="kaiming_A_zero_B"`, `alpha > 0`, and a
     rank that fits each matrix. `key` is required for `svd="lowrank"` and for standard float adapters.
 
+### Low-precision hardware compute (`_compute.py`)
+
+- `ComputeLinear` (re-exported from `meristax.core.layers._compute`) and `bind_compute_keys` (re-exported from
+  `meristax.core._quantize`).
+- `ComputeSite(path, kind, policy, weight_storage, in_features, out_features)`, `ComputePlan(sites)` (sorted by `path`,
+  with `ComputePlan.merge(*plans, conflict="error" | "override")`), and
+  `ComputePlanReport(matched, skipped, explanations)` (subclassing `Report`; overrides `to_dict()` with a deterministic
+  `TypeError` repr fallback for custom `OperandQuantizer`s and implements `summary()`).
+- `compute_plan(model, policy, *, target=None, min_in_features=256, min_out_features=256, include_head=False, include_embeddings=False, backend="native", tagger=None) -> ComputePlan`:
+  selects linear projections (descending into `.base` on all PEFT wrappers except `OrthogonalLinear`), validates
+  alignment and `QArray` compatibility statically via `lignax.compute.explain_policy` with synthetic
+  `ShapeDtypeStruct((128, in_features), logical_weight_dtype(weight))` (zero GPU probes), rejects `lignax.QSpec` with
+  `TypeError`, and raises `ValueError` with skip counts if 0 layers match. Ordered skip reasons: `peft_adapter`,
+  `excluded_tag`, `head`, `embedding`, `target_mismatch`, `non_projection`, `already_compute`, `act_quant_conflict`,
+  `reads_base_weight_unsupported`, `fake_quantized_weight`, `fixed_code_weight`, `packed_qarray_weight`,
+  `below_min_in_features`, `below_min_out_features`, `incompatible_qarray_encoding`, `in_features_not_divisible`,
+  `out_features_not_divisible_for_dgrad`, `unsupported_native_policy`.
+- `explain_compute(model, policy_or_plan, *, sample_tokens=None, backend="native", capabilities=None) -> ComputePlanReport`:
+  pure-Python dry-run inspector (zero JIT/GPU probes when `capabilities=None`); for a prebuilt `ComputePlan`, validates
+  every site against `model` and returns `skipped={}`.
+- `prepare_compute(model, policy_or_plan, *, backend="native", require_hardware=False, shard_axes=None, out_feature_axis=None, vmap_axes="coalesce") -> M`:
+  accepts a bare `Policy` (applying `compute_plan` defaults) or a `ComputePlan`; installs `ComputeLinear` zero-copy.
+  `shard_axes` and `out_feature_axis` accept scalars or `(path: str, layer) -> value` callables.
+- `strip_compute(model) -> M`: restores plain `eqx.nn.Linear` zero-copy (preserving frozen `QArray` weights for ONNX
+  export or `call_resolved`).
+- `with_compute_backend(model, backend=None, *, require_hardware=None, shard_axes=_UNSET, out_feature_axis=_UNSET, vmap_axes=None) -> M`:
+  updates runtime execution fields across all compute layers (scalar or `(path: str, layer) -> value` callables for
+  `shard_axes`/`out_feature_axis`, validating mutual exclusion on the resulting pair); raises `ValueError` if `model`
+  has 0 compute layers.
+
 ### Fixed codes and forward passes
 
 - `prepare_fixed_codes(model, *, train_zero_points=False, min_scale=1e-8) -> M` and `freeze_codes(model) -> M`
@@ -257,9 +289,18 @@ Conventions that hold for all functions below:
   fixed, and turn the result back into `QArray`s. Scales are clamped at `min_scale`; the gradient passes the clamp only
   if it pushes a scale back up. Only `call_resolved` can run such a model.
 - `call_resolved(model, fn, *, key=None, partition_axes=None, checkpoint=False) -> R` `[_resolve.py:call_resolved]` runs
-  `fn` on a model with quantized weights. `checkpoint=False` dequantizes all weights at once with `lignax.resolve`;
-  `checkpoint=True` wraps each layer in `_ResolvedLayer`, which dequantizes inside `jax.checkpoint`. Models without
-  unwrapped quantized weights go to `fn` as they are, and packed `QArray`s are rejected.
+  `fn` on quantized or compute models. When `has_compute_layers(model)` and `key is not None`, it rejects
+  `partition_axes is not None` if any stochastic compute layer has `shard_axes is None` (`ValueError` directing callers
+  to `with_compute_backend(..., shard_axes=...)` so contracting RHT signs are never corrupted) and binds compute keys
+  via `bind_compute_keys(model, key)` without forwarding `partition_axes`, while stashing compute layers intact so
+  compute-owned `QArray`s are never dequantized. Remaining unwrapped `QArray`/`FakeQuantized` weights resolve via
+  `lignax.resolve` (`checkpoint=False`) or per-layer `_ResolvedLayer` (`checkpoint=True`), and packed `QArray`s are
+  rejected.
+- All Designs 03–05 public model-taking entry points (`weight_plan`, `activation_plan`, `explain_activations`,
+  `prepare_activations`, `calibrate_activations`, `collect_input_stats`, `migrate_scales`, `score_sensitivity`,
+  `allocation_to_quant_plan`, `quantize_weights`, `reconstruct_blocks`, `explain_ptq`, `quantize_ptq`, `apply_loftq`,
+  `apply_cloq`, `prepare_fixed_codes`, `freeze_codes`) fail closed on active compute layers via
+  `meristax.core._quantize.require_no_compute_layers`, directing callers to `strip_compute(model)`.
 
 ### Settings
 

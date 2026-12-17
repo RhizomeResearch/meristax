@@ -72,24 +72,32 @@ its submodule.
   `REMAT_SAVE_NAME` (the `jax.ad_checkpoint.checkpoint_name` tag preserved across `call_resolved` remat boundaries),
   `QARRAY_CHILD_FIELDS`, `iter_qarray_children`, `is_qarray`, `is_fake_quantized`, `is_quantized_weight`,
   `is_resolution_wrapper`, `is_fixed_code_weight`, `is_peft_wrapper`, `is_act_quant_wrapper`, `is_attention_act_quant`,
-  `is_static_quantizer`, `is_learned_quantizer`, `is_dynamic_quantizer`, `is_activation_quantizer`, `has_peft_wrappers`,
-  `has_quantized_weights`, `has_quantized_activations`, `has_quantized_nodes`
-  (`has_quantized_weights or has_quantized_activations`), `has_unwrapped_quantized_weights`,
+  `is_static_quantizer`, `is_learned_quantizer`, `is_dynamic_quantizer`, `is_activation_quantizer`, `is_compute_layer`,
+  `is_compute_linear`, `is_linear_module` (`isinstance(node, eqx.nn.Linear) or is_compute_linear(node)`),
+  `has_peft_wrappers`, `has_quantized_weights`, `has_quantized_activations`, `has_compute_layers`, `has_quantized_nodes`
+  (`has_quantized_weights or has_quantized_activations or has_compute_layers`), `has_unwrapped_quantized_weights`
+  (stopping at `is_compute_layer` so compute-owned `QArray`s are self-resolving),
+  `require_no_compute_layers(tree, api_name)`, `clear_compute_keys(tree)` (resets ephemeral `quant_key` buffers to
+  `None` before serialization or digests), `bind_compute_keys(model, key)` (validates `key is not None`, returns
+  pure-float models without importing `lignax`, and otherwise derives live-path
+  `stop_gradient(lignax.paths.derive_leaf_key(key, canonical_path, partition_axes=None))` on every compute layer with
+  `policy.requires_key == True` and `None` on deterministic ones), `canonical_compute_descriptor(node)` (deterministic
+  JSON-encodable dict for `encoder_array_digest` excluding `shard_axes`, `out_feature_axis`, and `quant_key`),
   `strip_act_quant_layer_path` (drops the `"layer"` segments that `ActQuantized` and resolution wrappers add to a path),
   `is_inside_activation_quantizer`, `resolve_unwrapped` (resolves unwrapped quantized weights via `lignax.resolve` while
-  preserving existing resolution wrappers and differentiating the scales of fixed-code weights),
+  stashing both resolution wrappers and compute layers intact and differentiating the scales of fixed-code weights),
   `require_unpacked_qarray`, `logical_weight_shape`, `logical_weight_dtype` (returns `weight.dtype` for plain arrays and
   `ShapeDtypeStruct`, `weight.compute_dtype` for unpacked `QArray`s, `weight.compute_dtype` else `weight.weight.dtype`
   for `FakeQuantized`, and recurses on `weight.base` for fixed-code weights), `logical_owner_slot`, `evaluate_tagger`
   (strips `ActQuantized`'s `"layer"` segment on both float and quantized weights before tagger evaluation, and strips
   `"weight"`, `"bias"`, and projection-slot tags `"attention.*"`, `"block.attention.*"`, `"mlp.*"`, `"block.mlp.*"` on
   leaves inside standalone activation quantizers while preserving block-depth, `"head"`, `"multimodal.*"`, and
-  `"quant.*"` tags), `logical_param_count` (counts trainable standalone `LearnedQuantizer` `raw_scale`/`raw_zero_point`
-  and counts frozen `StaticQuantizer` leaves and `base_scale` as `0`), `materialize_weight_deterministic`,
-  `canonical_quantized_bytes`, and `extract_quantization_fingerprint` (treating standalone activation quantizers as
-  `is_leaf` nodes with structural headers, appending child array byte chunks strictly in
-  `canonical_quantized_bytes(..., include_values=True)` while keeping `extract_quantization_fingerprint` purely
-  structural).
+  `"quant.*"` tags), `logical_param_count` (counts `ComputeLinear` logical weight/bias sizes while excluding
+  `quant_key`, counts trainable standalone `LearnedQuantizer` `raw_scale`/`raw_zero_point`, and counts frozen
+  `StaticQuantizer` leaves and `base_scale` as `0`), `materialize_weight_deterministic`, `canonical_quantized_bytes`,
+  and `extract_quantization_fingerprint` (fingerprinting weight and activation quantization only, omitting runtime
+  compute wrappers; treating standalone activation quantizers as `is_leaf` nodes with structural headers and appending
+  child array byte chunks strictly in `canonical_quantized_bytes(..., include_values=True)`).
 - `[factory.py:build_model_variant]`:
   `build_model_variant(model_cls, registry, variant, *, pretrained=False, inference_mode=True, key=None, deepcopy_cfg=False, pretrained_identifiers=None, pretrained_label=None, allow_pretrained_overrides=True, dtype=None, device=None, ignore_mismatched_head=False, verify=None, revision=None, limits=None, **overrides)`.
   - It builds `model_cls(**(base_cfg | variant_cfg | overrides), key=key)`, where `registry[variant]` is the pair
@@ -126,9 +134,10 @@ its submodule.
   `jr.fold_in(key, data)` otherwise.
 - `[_prng.py:default_key_for_mode]`: returns `key` when it is set or when `inference is True`, and `jr.PRNGKey(seed)`
   otherwise.
-- `[_prng.py:site_key]`: `site_key(key, site, *, inference)` folds `2**30 + site` into `key` through `fold_in_for_mode`.
-  `jr.fold_in(key, i)` equals `jr.split(key, n)[i]` for `i < n`, so the offset keeps a call site's key apart from the
-  keys its method already splits from the same `key`; sites are numbered within one method.
+- `[_prng.py:site_key]`: `site_key(key, site: int | None, *, inference)` returns `key` unchanged when `site is None`
+  (avoiding double folding in stacked batched wrappers) and otherwise folds `2**30 + site` into `key` through
+  `fold_in_for_mode`. `jr.fold_in(key, i)` equals `jr.split(key, n)[i]` for `i < n`, so the offset keeps a call site's
+  key apart from the keys its method already splits from the same `key`; sites are numbered within one method.
 
 Subdirectories:
 

@@ -22,7 +22,11 @@ from jaxtyping import PRNGKeyArray
 from lignax.ptq import GridBrackets
 from loguru import logger
 
-from meristax.core._quantize import has_quantized_weights, is_qarray
+from meristax.core._quantize import (
+    has_quantized_weights,
+    is_qarray,
+    require_no_compute_layers,
+)
 
 from ._act_plan import (
     ActivationPlan,
@@ -1024,6 +1028,9 @@ def reconstruct_blocks[M: eqx.Module](
         BlockStreamUnavailable: If the inputs of the blocks exceed
             ``config.max_host_cache_bytes``, or the blocks cannot run one by one on some batch.
     """
+    require_no_compute_layers(model, "reconstruct_blocks")
+    if warm_start is not None:
+        require_no_compute_layers(warm_start, "reconstruct_blocks")
     config = config or ReconstructionConfig()
     check_reconstruction_arguments(
         model,

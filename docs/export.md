@@ -318,17 +318,35 @@ At opset 21 or later, ONNX Runtime 1.27 to 1.32 can refuse to load an `onnx_qdq`
 ([microsoft/onnxruntime#34457](https://github.com/microsoft/onnxruntime/issues/34457)), for example when a max pooling
 has a quantized input. `session.qdqisint8allowed` avoids the error, and so does `opset=20` for 8-bit models.
 
-## Attention implementation
+## Attention implementation and low-precision compute layers
 
 `with_attention_implementation(model, "cudnn")` switches attention to NVIDIA cuDNN's fused kernel, which ONNX export
 cannot lower (`validate_onnx_profile` flags it offline). Switch a model back to `"xla"` before exporting; parameters do
-not change:
+not change.
+
+Similarly, active low-precision hardware compute layers (`ComputeLinear`, created by `meristax.quantize.prepare_compute`
+or loaded from a compute checkpoint with `compute=True`) fail closed in `validate_onnx_profile`
+(`OnnxProfileIssue(code="compute_layer")`, without importing `lignax`), `export_onnx`, and `verify_onnx`. Call
+`meristax.quantize.strip_compute(model)` first to restore plain `eqx.nn.Linear` modules zero-copy (preserving any frozen
+`QArray` weights for `"plain_onnx"` or `"onnx_qdq"` export):
 
 ```python docs-test:requires=jax2onnx,onnx,onnx_ir,onnxruntime
+import lignax.compute as lc
+
 exportable = with_attention_implementation(model, "xla")
 assert mxonnx.validate_onnx_profile(exportable, profile="plain_onnx", opset=18).ok
-onnx_proto = mxonnx.export_onnx(
+
+comp_model = mxq.prepare_compute(
     exportable,
+    mxq.compute_plan(exportable, lc.presets.fp8_rowwise, min_in_features=16, min_out_features=16),
+    backend="emulated",
+)
+comp_report = mxonnx.validate_onnx_profile(comp_model, profile="plain_onnx", opset=18)
+assert not comp_report.ok and {issue.code for issue in comp_report.issues} == {"compute_layer"}
+
+stripped = mxq.strip_compute(comp_model)
+onnx_proto = mxonnx.export_onnx(
+    stripped,
     extract,
     inputs=[("B", 3, 32, 32)],
     opset=18,

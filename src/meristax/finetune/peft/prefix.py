@@ -12,6 +12,7 @@ import jax.random as jr
 import jax.tree_util as jtu
 
 from meristax.core._prng import split_optional_key
+from meristax.core._quantize import is_linear_module
 from meristax.core.layers._apply import (
     _apply_module_last_dim,
     _layer_compute_dtype,
@@ -402,9 +403,7 @@ def _is_supported_attention(module) -> bool:
     qkv = _unwrap_layer(getattr(module, "qkv", None))
     proj = _unwrap_layer(getattr(module, "proj", None))
     return (
-        isinstance(qkv, eqx.nn.Linear)
-        and isinstance(proj, eqx.nn.Linear)
-        and qkv.out_features % 3 == 0
+        is_linear_module(qkv) and is_linear_module(proj) and qkv.out_features % 3 == 0
     )
 
 

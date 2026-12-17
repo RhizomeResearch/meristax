@@ -9,7 +9,11 @@ from typing import Any
 import equinox as eqx
 import jax.tree_util as jtu
 
-from meristax.core._quantize import logical_owner_slot, strip_act_quant_layer_path
+from meristax.core._quantize import (
+    is_linear_module,
+    logical_owner_slot,
+    strip_act_quant_layer_path,
+)
 
 from ._typing import Path, PyTree
 from .config import ParamInfo, TargetSpec
@@ -150,10 +154,10 @@ def resolve_target_paths(
 
 
 def is_linear(path: Path, node: Any) -> bool:
-    """Return whether ``node`` is an Equinox linear module."""
+    """Return whether ``node`` is a linear module (``eqx.nn.Linear`` or ``ComputeLinear``)."""
 
     del path
-    return isinstance(node, eqx.nn.Linear)
+    return is_linear_module(node)
 
 
 def _resolve_predicate_paths(
@@ -274,7 +278,7 @@ def _iter_selector_modules(model: PyTree) -> tuple[tuple[Path, Any], ...]:
 
 
 def _is_selector_module(node: Any) -> bool:
-    return isinstance(node, _SELECTOR_MODULE_TYPES)
+    return is_linear_module(node) or isinstance(node, _SELECTOR_MODULE_TYPES)
 
 
 _SELECTOR_MODULE_TYPES = (

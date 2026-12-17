@@ -207,10 +207,32 @@ convnet_grads = eqx.filter_jit(eqx.filter_grad(convnet_loss))(convnet, images[0]
 
 Checkpointing does not change results, only the memory and compute trade-off of the backward pass.
 
-## Weight Quantization (QAT, QLoRA, QDoRA)
+## Weight Quantization and Low-Precision Hardware Compute
 
 For 2-bit to 8-bit weight quantization alongside `bfloat16` compute, pair `lignax` with `meristax.quantize` (`mxq`):
 `mxq.weight_plan` builds a quantization plan respecting Meristax's semantic tags,
 `mxq.call_resolved(..., checkpoint=True)` rematerializes per-layer weight dequantization during the backward pass, and
 `load_weights(..., dtype=jnp.bfloat16)` updates `QArray.compute_dtype` while keeping quantized payloads and float32 /
-`float8_e8m0fnu` scales intact. See the [quantization guide](quantization.md).
+`float8_e8m0fnu` scales intact.
+
+To execute matrix multiplications directly on hardware FP8 (Ada, Hopper, Blackwell) or block-scaled MXFP8 and NVFP4
+Tensor Cores (Blackwell with cuBLAS `>= 13.2`), wrap eligible linear projections with `mxq.prepare_compute` (producing
+flat standalone `ComputeLinear` layers):
+
+- **Coalesced `jax.vmap` & non-divisible ViT sequences:** `ComputeLinear` opts into full `(T, K)` token dispatch and
+  uses `vmap_axes="coalesce"` by default so `grad(vmap(model))` emits single coalesced `fprop`/`dgrad`/`wgrad` GEMMs
+  with per-example outer scaling (exact lane independence), zero `(B, N, K)` FP32 `wgrad` buffer blowup, and automatic
+  per-example `Block2D` `T`-padding on odd ViT token counts (`197`, `261`, `1214`). Always bind stochastic keys with
+  `mxq.bind_compute_keys` **outside** `jax.vmap(model)`.
+- **Multi-GPU sharding:** Supports GSPMD `AxisType.Auto`, leading-axis-preserving `AxisType.Explicit`
+  (`out_feature_axis="tp"` for column-parallel and `out_feature_axis=()` for row-parallel layers, including Blackwell
+  `scaled_matmul`), and manual 2D `shard_map(..., check_vma=True)` via `lignax.compute.ShardAxes`.
+- **Dynamic / NaFlex shapes:** Distinct `(M, K, N)` shapes compile separate scaled-GEMM kernels; bucket variable-length
+  inputs (such as `NaFlexImage` sequences) to fixed shapes to keep XLA compile and autotuning time bounded.
+- **Composing with cuDNN attention:** `with_attention_implementation(model, "cudnn")` composes directly with
+  compute-wrapped `qkv` and `proj` projections.
+
+See the [quantization guide](quantization.md#low-precision-hardware-compute-fp8-mxfp8-nvfp4) for recipes, planning,
+PEFT, and checkpointing, and
+[GPU workload profiling](gpu-workloads.md#low-precision-hardware-compute-ada-hopper-blackwell) for multi-tier
+measurements.

@@ -1426,3 +1426,126 @@ def test_activation_quantization_heads_fixed_codes_and_analysis():
     )
     assert encoder_array_digest(vit_act) != encoder_array_digest(vit)
     assert cost_analysis(vit_act, img)["gflops"] > 0.0
+
+
+def test_compute_linear_peft_delta_roundtrip_discovery_and_pure_float_hlo(
+    tmp_path: Path,
+) -> None:
+    import lignax.compute as lc
+    import numpy as np
+
+    import meristax.quantize as mxq
+    from meristax.core._prng import site_key
+    from meristax.core.layers import ComputeLinear
+    from meristax.core.layers._apply import (
+        _apply_module_last_dim,
+        wants_batched_dispatch,
+    )
+    from meristax.finetune.heads import LinearHead
+    from meristax.finetune.selectors import is_linear, resolve_target_paths
+    from meristax.finetune.surgery import (
+        _head_in_features,
+        _head_layer,
+        _head_out_features,
+    )
+
+    # 1) Unchanged pure-float PEFT dispatch & dropout PRNG parity
+    plain = eqx.nn.Linear(32, 32, key=jr.PRNGKey(201))
+    plain_lora = mxft.LoRALinear(
+        plain,
+        rank=4,
+        alpha=8.0,
+        scaling="alpha_over_r",
+        dropout=0.3,
+        train_base=False,
+        mergeable=True,
+        key=jr.PRNGKey(202),
+    )
+    plain_lora = eqx.tree_at(
+        lambda m: m.lora_B,
+        plain_lora,
+        jr.normal(jr.PRNGKey(203), plain_lora.lora_B.shape) * 0.1,
+    )
+    assert wants_batched_dispatch(plain_lora) is False
+    x = jr.normal(jr.PRNGKey(204), (5, 32))
+    k = jr.PRNGKey(205)
+    y_dispatch = _apply_module_last_dim(plain_lora, x, key=k, inference=False, site=1)
+    token_keys = jr.split(site_key(k, 1, inference=False), x.shape[0])
+    y_manual = jax.vmap(lambda xi, ki: plain_lora(xi, key=ki, inference=False))(
+        x, token_keys
+    )
+    np.testing.assert_allclose(y_dispatch, y_manual, rtol=1e-6, atol=1e-6)
+
+    # 2) selectors.py and surgery.py linear discovery on ComputeLinear
+    base_model = _TinyTokenModel(
+        vocab_size=16, dim=32, num_heads=4, depth=1, key=jr.PRNGKey(206)
+    )
+    plan = mxq.compute_plan(
+        base_model, lc.presets.fp8_rowwise, min_in_features=16, min_out_features=16
+    )
+    comp_model = mxq.prepare_compute(base_model, plan, backend="emulated")
+    assert is_linear(("blocks", 0, "mlp", "fc1"), comp_model.blocks[0].mlp.fc1) is True
+    pred_paths = resolve_target_paths(comp_model, TargetSpec(predicate=is_linear))
+    assert "blocks.0.mlp.fc1.weight" in pred_paths
+    assert "blocks.0.attn.qkv.weight" in pred_paths
+
+    comp_head = mxq.prepare_compute(
+        LinearHead(32, 16, key=jr.PRNGKey(207)),
+        mxq.compute_plan(
+            LinearHead(32, 16, key=jr.PRNGKey(207)),
+            lc.presets.fp8_rowwise,
+            min_in_features=16,
+            min_out_features=16,
+            include_head=True,
+        ),
+        backend="emulated",
+    )
+    assert isinstance(_head_layer(comp_head, first=True), ComputeLinear)
+    assert _head_in_features(comp_head) == 32
+    assert _head_out_features(comp_head) == 16
+
+    # 3) Model merging rejects ComputeLinear with strip_compute hint
+    with pytest.raises(ValueError, match="strip_compute"):
+        mx_merging.interpolate_models(comp_model, comp_model)
+
+    # 4) PEFT delta save_delta / load_delta on ComputeLinear AND cross-load onto strip_compute float base
+    target_fc1 = TargetSpec(include=("blocks.0.mlp.fc1.weight",))
+    for method, wrapped in (
+        (
+            "lora",
+            apply_lora(
+                comp_model, LoRAConfig(rank=4, target=target_fc1), key=jr.PRNGKey(210)
+            ),
+        ),
+        (
+            "ia3",
+            apply_ia3(comp_model, IA3Config(target=target_fc1)),
+        ),
+        (
+            "vera",
+            apply_vera(
+                comp_model, VeRAConfig(rank=4, target=target_fc1), key=jr.PRNGKey(211)
+            ),
+        ),
+        (
+            "dora",
+            apply_dora(
+                comp_model, DoRAConfig(rank=4, target=target_fc1), key=jr.PRNGKey(212)
+            ),
+        ),
+        (
+            "scale_shift",
+            apply_scale_shift(comp_model, ScaleShiftConfig(target=target_fc1)),
+        ),
+    ):
+        delta_dir = tmp_path / f"delta_{method}"
+        save_delta(
+            wrapped,
+            delta_dir,
+            method=method,
+            spec=TrainableSpec(mode="peft", method_name=method, train_head=False),
+        )
+        reloaded_comp = load_delta(comp_model, delta_dir)
+        assert isinstance(reloaded_comp.blocks[0].mlp.fc1.base, ComputeLinear)
+        reloaded_float = load_delta(mxq.strip_compute(comp_model), delta_dir)
+        assert isinstance(reloaded_float.blocks[0].mlp.fc1.base, eqx.nn.Linear)

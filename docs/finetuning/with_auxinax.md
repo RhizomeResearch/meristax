@@ -846,8 +846,49 @@ qlora_trainable, qlora_state, info = qlora_step(
 assert bool(info.update_applied) and jnp.isfinite(info.value)
 ```
 
-See the [quantization guide](../quantization.md) for QDoRA, LoftQ, CLoQ, and packed quantized checkpoints, and
-[Calibration data](../calibration.md) for loaders of real datasets for each modality.
+### Low-precision hardware compute with Auxinax
+
+`ComputeLinear` layers (created via `mxq.prepare_compute`) declare `_auxinax_layer_kind = "linear"`, so Auxinax's
+structured matrix optimizers (`Muon`, `NorMuon`, `Kron`, `Dion`, `GaLore`, `APOLLO`, `PRISM`, `Aurora`) automatically
+assign Equinox `(out, in)` `MatrixDimensionNumbers(1, 0)` without importing `meristax` or `lignax`. Float-weight compute
+models compose directly with BF16+INT8 split master weights and `CompandedCodec` optimizer state compression. For
+stochastic recipes (`nvfp4`, `mxfp4`, `nvfp4_four_over_six`, `nvfp4_quartet_ii`), pass `pass_quantization_key=True` to
+`axft.make_finetune_update_step` and bind `mxq.bind_compute_keys(m, quantization_key)` once **outside** `jax.vmap` so
+`quant_key` stays unmapped across the batch:
+
+```python docs-test:requires=auxinax,optax
+import lignax.compute as lc
+
+compute_plan = mxq.compute_plan(model, lc.presets.nvfp4, min_in_features=16, min_out_features=16)
+compute_model = mxq.prepare_compute(model, compute_plan, backend="emulated")
+compute_ft_plan = mxft.prepare_finetune(compute_model, trainable=mxft.TrainableSpec(mode="full"))
+compute_optim = axft.compile_optimizer(
+    compute_ft_plan,
+    recipe=axft.full_ft_adamw(total_steps=4, base_lr=1e-3, weight_decay=0.05),
+    method=axft.MuonConfig(),
+    convolution_spec="fourier",
+)
+
+
+def compute_loss_fn(m, model_state, forward_key, batch_x, batch_y, *, quantization_key):
+    del forward_key
+    bound = mxq.bind_compute_keys(m, quantization_key)
+    logits = jax.vmap(lambda x: bound(x, inference=True))(batch_x)
+    return optax.softmax_cross_entropy_with_integer_labels(logits, batch_y).mean(), model_state
+
+
+compute_step = eqx.filter_jit(
+    axft.make_finetune_update_step(compute_loss_fn, compute_optim, pass_quantization_key=True)
+)
+compute_state = axft.init_finetune_step_state(compute_optim, compute_ft_plan.trainable, rng_seed=0)
+_, _, compute_info = compute_step(
+    compute_ft_plan.trainable, compute_state, compute_ft_plan.frozen, images, labels
+)
+assert bool(compute_info.update_applied) and jnp.isfinite(compute_info.value)
+```
+
+See the [quantization guide](../quantization.md) for QDoRA, LoftQ, CLoQ, low-precision hardware compute, and packed
+quantized checkpoints, and [Calibration data](../calibration.md) for loaders of real datasets for each modality.
 
 ## Related pages
 

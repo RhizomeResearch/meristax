@@ -14,9 +14,14 @@ import jax.random as jr
 
 from meristax.core._quantize import (
     REMAT_SAVE_NAME,
+    is_compute_linear,
+    is_linear_module,
     is_quantized_weight,
+    logical_weight_dtype,
+    logical_weight_shape,
     materialize_weight_deterministic,
 )
+from meristax.core.layers._compute import ComputeLinear
 from meristax.core.ops._norm import l2_norm, sqrt_nonnegative
 
 from .._typing import Path, PyTree
@@ -24,7 +29,7 @@ from ..config import TargetSpec
 from ..paths import path_to_str
 from ..tags import Tagger
 from . import _common
-from ._compat import linear_weight_dtype
+from ._compat import linear_weight, linear_weight_dtype
 from .base import get_path, iter_wrappers, map_wrappers
 from .lora import ScalingMode, _init_lora, _scaling
 
@@ -56,12 +61,13 @@ class DoRAConfig:
     )
 
 
-class DoRALinear(eqx.Module):
+class DoRALinear(_common._BatchedPEFTMixin, eqx.Module):
     """Weight-decomposed low-rank adaptation for linear modules."""
 
     _is_peft_wrapper: ClassVar[bool] = True
     _reads_base_weight: ClassVar[bool] = True
-    base: eqx.nn.Linear
+    _supports_compute_base: ClassVar[bool] = True
+    base: eqx.nn.Linear | ComputeLinear
     lora_A: jax.Array
     lora_B: jax.Array
     magnitude: jax.Array
@@ -77,7 +83,7 @@ class DoRALinear(eqx.Module):
 
     def __init__(
         self,
-        base: eqx.nn.Linear,
+        base: eqx.nn.Linear | ComputeLinear,
         *,
         rank: int,
         alpha: float,
@@ -106,6 +112,12 @@ class DoRALinear(eqx.Module):
         self.norm_impl = norm_impl
         if self.norm_impl not in {"dense", "factored"}:
             raise ValueError("DoRA norm_impl must be 'dense' or 'factored'.")
+        if self.norm_impl == "dense" and is_quantized_weight(base.weight):
+            raise ValueError(
+                "DoRALinear with quantized base weights does not support "
+                "norm_impl='dense'; use norm_impl='factored' or "
+                "DoRAConfig(norm_impl='auto')."
+            )
         if lora_A is None or lora_B is None:
             lora_A, lora_B = _init_lora(base, rank, key)
         self.lora_A = lora_A
@@ -119,13 +131,14 @@ class DoRALinear(eqx.Module):
         return _scaling(self.scaling_mode, self.alpha, self.rank)
 
     def weight(self) -> jax.Array:
-        dtype = jnp.result_type(self.base.weight, self.lora_A, self.lora_B)
+        base_weight = linear_weight(self.base)
+        dtype = jnp.result_type(base_weight, self.lora_A, self.lora_B)
         delta = jnp.matmul(
             self.lora_B,
             self.lora_A,
             preferred_element_type=jnp.result_type(dtype, jnp.float32),
         )
-        direction = self.base.weight + self.scaling * delta
+        direction = base_weight + self.scaling * delta
         # Differentiating two separately rounded directions can leave a
         # spurious gradient when the base and adapter nearly cancel.
         return (direction * self._magnitude_scale(direction)[:, None]).astype(
@@ -160,10 +173,12 @@ class DoRALinear(eqx.Module):
         key: jax.Array | None = None,
         inference: bool | None = None,
     ) -> jax.Array:
+        base_dtype = logical_weight_dtype(self.base.weight)
+        is_compute = is_compute_linear(self.base)
         # XLA can elide the BF16 rounding of a decoded weight when the
         # direct norm and projection both consume it in FP32.
         layer = self
-        if self._direct_norm and self.base.weight.dtype.itemsize < 4:
+        if not is_compute and self._direct_norm and base_dtype.itemsize < 4:
             layer = eqx.tree_at(
                 lambda m: m.base.weight,
                 self,
@@ -174,27 +189,44 @@ class DoRALinear(eqx.Module):
             if layer.dropout > 0.0 and not inference
             else x
         )
-        dtype = jnp.result_type(
-            x, layer.base.weight, layer.lora_A, layer.lora_B, jnp.float32
-        )
-        hidden = jnp.matmul(layer.lora_A, low_rank_input, preferred_element_type=dtype)
-        delta = (layer.lora_B @ hidden) * layer.scaling
+        dtype = jnp.result_type(x, base_dtype, layer.lora_A, layer.lora_B, jnp.float32)
+        if low_rank_input.ndim == 1:
+            hidden = jnp.matmul(
+                layer.lora_A, low_rank_input, preferred_element_type=dtype
+            )
+            delta = (layer.lora_B @ hidden) * layer.scaling
+        else:
+            hidden = jnp.matmul(
+                low_rank_input, layer.lora_A.T, preferred_element_type=dtype
+            )
+            delta = (hidden @ layer.lora_B.T) * layer.scaling
         scale = layer._magnitude_scale()
 
-        def project():
-            return jnp.matmul(layer.base.weight, x, preferred_element_type=dtype)
-
         bias = layer.base.bias
-        if bias is not None and jnp.result_type(layer.base.weight, x) != dtype:
-            # Native bias fusion varies between GEMV and GEMM. Select one
-            # projection per layer and retain both adapter derivatives.
-            native = jnp.all(scale == 1) & jnp.all(layer.lora_B == 0)
-            base = jax.lax.cond(native, lambda: layer.base(x).astype(dtype), project)
-            # Cancel the scaled bias in the native branch, including its
-            # contribution to the magnitude gradient.
-            bias = jnp.where(native, (1 - scale) * bias, bias)
+        if is_compute:
+            assert isinstance(layer.base, ComputeLinear)
+            base = layer.base.without_bias()(x).astype(dtype)
         else:
-            base = project()
+
+            def project():
+                if x.ndim == 1:
+                    return jnp.matmul(
+                        layer.base.weight, x, preferred_element_type=dtype
+                    )
+                return jnp.matmul(x, layer.base.weight.T, preferred_element_type=dtype)
+
+            if bias is not None and jnp.result_type(base_dtype, x) != dtype:
+                # Native bias fusion varies between GEMV and GEMM. Select one
+                # projection per layer and retain both adapter derivatives.
+                native = jnp.all(scale == 1) & jnp.all(layer.lora_B == 0)
+                base = jax.lax.cond(
+                    native, lambda: layer.base(x).astype(dtype), project
+                )
+                # Cancel the scaled bias in the native branch, including its
+                # contribution to the magnitude gradient.
+                bias = jnp.where(native, (1 - scale) * bias, bias)
+            else:
+                base = project()
         base = jax.ad_checkpoint.checkpoint_name(base, REMAT_SAVE_NAME)
         y = scale * (base + delta)
         if bias is not None:
@@ -203,17 +235,48 @@ class DoRALinear(eqx.Module):
 
     @property
     def _direct_norm(self) -> bool:
-        dtype = jnp.promote_types(self.base.weight.dtype, jnp.float32)
+        if is_quantized_weight(self.base.weight):
+            return False
+        base_dtype = logical_weight_dtype(self.base.weight)
+        base_shape = logical_weight_shape(self.base.weight)
+        dtype = jnp.promote_types(base_dtype, jnp.float32)
         return (
             self.norm_impl == "dense"
-            or self.base.weight.size * dtype.itemsize <= _DIRECT_NORM_BYTES
+            or math.prod(base_shape) * dtype.itemsize <= _DIRECT_NORM_BYTES
         )
 
     def _direction_norm(self, direction: jax.Array | None = None) -> jax.Array:
         """Row norms of the adapted weight in at least FP32."""
-        acc_dtype = jnp.promote_types(self.base.weight.dtype, jnp.float32)
+        base_dtype = logical_weight_dtype(self.base.weight)
+        acc_dtype = jnp.promote_types(base_dtype, jnp.float32)
         if direction is not None:
             direction_norm = l2_norm(direction, axis=1)
+        elif is_quantized_weight(self.base.weight):
+            dyn, stat = eqx.partition(
+                (
+                    jax.lax.stop_gradient(self.base.weight),
+                    self.lora_A,
+                    self.lora_B,
+                ),
+                eqx.is_array,
+            )
+
+            def _run(d):
+                d = jax.lax.optimization_barrier(d)
+                w_q, la, lb = eqx.combine(d, stat)
+                w = materialize_weight_deterministic(w_q, out_dtype=base_dtype)
+                return _factored_norm(
+                    w,
+                    la,
+                    lb,
+                    self.scaling,
+                    acc_dtype=acc_dtype,
+                )
+
+            direction_norm = jax.checkpoint(
+                _run,
+                policy=jax.checkpoint_policies.save_only_these_names(REMAT_SAVE_NAME),
+            )(dyn)
         elif self._direct_norm:
             weight = self.base.weight.astype(acc_dtype)
             lora_A = self.lora_A.astype(acc_dtype)
@@ -255,10 +318,10 @@ def apply_dora(
         module = get_path(updated, module_path)
         if _common.inside_wrapper(updated, module_path, DoRALinear):
             continue
-        if not isinstance(module, eqx.nn.Linear):
+        if not is_linear_module(module):
             raise TypeError(
                 f"DoRA target {path_to_str(module_path)!r} is "
-                f"{type(module).__name__}, expected eqx.nn.Linear."
+                f"{type(module).__name__}, expected eqx.nn.Linear or ComputeLinear."
             )
         wrapper_type = (
             DoRAMergedLinear if targets.is_fused_qkv(module_path) else DoRALinear
@@ -373,7 +436,9 @@ def _factored_norm(
     )
 
 
-def _init_magnitude(base: eqx.nn.Linear, magnitude_init: str) -> jax.Array:
+def _init_magnitude(
+    base: eqx.nn.Linear | ComputeLinear, magnitude_init: str
+) -> jax.Array:
     if magnitude_init == "base_weight_norm":
         base_dtype = linear_weight_dtype(base)
         acc_dtype = jnp.promote_types(base_dtype, jnp.float32)

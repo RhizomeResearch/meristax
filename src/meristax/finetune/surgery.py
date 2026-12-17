@@ -10,8 +10,13 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
-from meristax.core._quantize import is_act_quant_wrapper, logical_owner_slot
+from meristax.core._quantize import (
+    is_act_quant_wrapper,
+    is_linear_module,
+    logical_owner_slot,
+)
 from meristax.core.layers._apply import _unwrap_layer
+from meristax.core.layers._compute import ComputeLinear
 from meristax.core.layers.dropout import DropPath, DropPathAdd
 
 from ._typing import Path, PyTree
@@ -436,20 +441,23 @@ def _validate_head_call(head: Any, sample_features: jax.Array) -> None:
         )
 
 
-_HEAD_LAYERS = (eqx.nn.Linear, eqx.nn.Conv)
+def _is_head_layer(node: Any) -> bool:
+    return is_linear_module(node) or isinstance(node, eqx.nn.Conv)
 
 
-def _head_layer(head: Any, *, first: bool) -> eqx.nn.Linear | eqx.nn.Conv | None:
+def _head_layer(
+    head: Any, *, first: bool
+) -> eqx.nn.Linear | ComputeLinear | eqx.nn.Conv | None:
     """Return the first (or last) linear or conv layer of a head, if inspectable."""
 
     unwrapped = _unwrap_layer(head)
-    if isinstance(unwrapped, _HEAD_LAYERS):
+    if _is_head_layer(unwrapped):
         return unwrapped
     for name in ("linear", "projection"):
         layer = getattr(unwrapped, name, None)
         if layer is not None:
             inner = _unwrap_layer(layer)
-            if isinstance(inner, _HEAD_LAYERS):
+            if _is_head_layer(inner):
                 return inner
     nested_head = getattr(unwrapped, "head", None)
     if nested_head is not None and nested_head is not unwrapped:
@@ -459,23 +467,27 @@ def _head_layer(head: Any, *, first: bool) -> eqx.nn.Linear | eqx.nn.Conv | None
     layers = getattr(unwrapped, "layers", None)
     if layers:
         edge = _unwrap_layer(layers[0] if first else layers[-1])
-        if isinstance(edge, _HEAD_LAYERS):
+        if _is_head_layer(edge):
             return edge
     return None
 
 
 def _head_in_features(head: Any) -> int | None:
     layer = _head_layer(head, first=True)
-    if isinstance(layer, eqx.nn.Linear):
-        return int(layer.in_features)
-    return None if layer is None else int(layer.in_channels)
+    if layer is None:
+        return None
+    if isinstance(layer, eqx.nn.Conv):
+        return int(layer.in_channels)
+    return int(layer.in_features)
 
 
 def _head_out_features(head: Any) -> int | None:
     layer = _head_layer(head, first=False)
-    if isinstance(layer, eqx.nn.Linear):
-        return int(layer.out_features)
-    return None if layer is None else int(layer.out_channels)
+    if layer is None:
+        return None
+    if isinstance(layer, eqx.nn.Conv):
+        return int(layer.out_channels)
+    return int(layer.out_features)
 
 
 def _validate_declared_head_dimensions(

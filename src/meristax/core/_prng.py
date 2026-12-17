@@ -45,14 +45,17 @@ def fold_in_for_mode(key: Any, data: Any, *, inference: bool | None):
 _SITE_OFFSET = 1 << 30
 
 
-def site_key(key: Any, site: int, *, inference: bool | None):
+def site_key(key: Any, site: int | None, *, inference: bool | None):
     """Return the key for call site *site* of a module that received *key*.
 
     Sites are numbered within one method. Outside static inference the key is
     derived from *key* without consuming it, so the method's existing splits
-    keep their values.
+    keep their values. Pass ``site=None`` to skip folding (for nested wrappers
+    whose enclosing call site already folded its own key).
     """
 
+    if site is None:
+        return key
     return fold_in_for_mode(key, _SITE_OFFSET + site, inference=inference)
 
 

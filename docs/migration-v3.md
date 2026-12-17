@@ -218,5 +218,10 @@ Beyond the rename, 3.0.0 includes the breaking API and behavioral changes accumu
 - Started `DEQBlock` solves from zeros in training as well as inference, as locuslab/deq does; pass
   `DEQ(fpi_z0_init="mixed")` or `DEQBlock(z0_init="mixed")` for the earlier noisy training start. `DEQ.readout` runs in
   the mode you pass and needs `inference=True` without a key.
+- Raised minimum dependencies to `jax>=0.11.2`, `jaxlib>=0.11.2`, and `lignax>=0.3.0,<0.4.0` to support native
+  low-precision hardware compute (`ComputeLinear`,
+  `meristax.quantize.{compute_plan, explain_compute, prepare_compute, strip_compute, with_compute_backend, bind_compute_keys}`,
+  and `compute: bool = True` on `load_weights` / `from_pretrained`). See the
+  [quantization guide](quantization.md#low-precision-hardware-compute-fp8-mxfp8-nvfp4).
 
 The full compatibility contract is documented in the [stability policy](stability.md).

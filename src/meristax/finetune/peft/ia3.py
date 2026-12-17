@@ -9,7 +9,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
-from meristax.core._quantize import logical_weight_shape
+from meristax.core._quantize import is_linear_module, logical_weight_shape
+from meristax.core.layers._compute import ComputeLinear
 
 from .._typing import Path, PyTree
 from ..config import ProjectionSegment, TargetSpec
@@ -33,18 +34,18 @@ class IA3Config:
     mergeable: bool = True
 
 
-class IA3Linear(eqx.Module):
+class IA3Linear(_common._BatchedPEFTMixin, eqx.Module):
     """Wrap a linear module with trainable output-channel IA3 scaling."""
 
     _is_peft_wrapper: ClassVar[bool] = True
-    base: eqx.nn.Linear
+    base: eqx.nn.Linear | ComputeLinear
     ia3: jax.Array
     projection_segments: tuple[ProjectionSegment, ...] = eqx.field(static=True)
     mergeable: bool = eqx.field(static=True)
 
     def __init__(
         self,
-        base: eqx.nn.Linear,
+        base: eqx.nn.Linear | ComputeLinear,
         *,
         init: float = 1.0,
         ia3: jax.Array | None = None,
@@ -102,7 +103,7 @@ class IA3Linear(eqx.Module):
 
 
 def _ia3_dim(
-    base: eqx.nn.Linear,
+    base: eqx.nn.Linear | ComputeLinear,
     projection_segments: tuple[ProjectionSegment, ...],
 ) -> int:
     shape = logical_weight_shape(base.weight)
@@ -148,10 +149,10 @@ def apply_ia3(
         module = get_path(updated, module_path)
         if _common.inside_wrapper(updated, module_path, IA3Linear):
             continue
-        if not isinstance(module, eqx.nn.Linear):
+        if not is_linear_module(module):
             raise TypeError(
                 f"IA3 target {path_to_str(module_path)!r} is "
-                f"{type(module).__name__}, expected eqx.nn.Linear."
+                f"{type(module).__name__}, expected eqx.nn.Linear or ComputeLinear."
             )
         updated = eqx.tree_at(
             lambda tree, p=module_path: get_path(tree, p),
@@ -216,7 +217,7 @@ def _target_linear_specs(
             if module_path in specs and not specs[module_path]:
                 continue
             module = get_path(model, module_path)
-            if not isinstance(module, eqx.nn.Linear):
+            if not is_linear_module(module):
                 continue
             shape = logical_weight_shape(module.weight)
             if len(shape) != 2:

@@ -1790,3 +1790,80 @@ def test_loaded_checkpoint_runs_in_onnx_runtime_with_integer_weights(tmp_path: P
     assert sorted(codes) == sorted(shapes)
     report = mxonnx.verify_onnx(exported, loaded, _features, [(np.asarray(batch),)])
     assert all(output.max_abs_diff < 1e-3 for output in report.opt_off_vs_jax)
+
+
+def test_onnx_compute_layer_fail_closed_and_strip_compute_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lignax.compute as lc
+
+    from meristax.core.layers import ComputeLinear
+
+    blk = _TinyLinearBlock(jr.PRNGKey(80))
+    plan = mxq.compute_plan(
+        blk,
+        lc.presets.fp8_rowwise,
+        min_in_features=8,
+        min_out_features=8,
+        include_head=True,
+    )
+    comp_blk = mxq.prepare_compute(blk, plan, backend="emulated")
+
+    # 1) Float ComputeLinear -> single compute_layer issue per compute layer
+    report = mxonnx.validate_onnx_profile(comp_blk, profile="onnx_qdq")
+    assert not report.ok
+    assert {issue.code for issue in report.issues} == {"compute_layer"}
+    assert {issue.path for issue in report.issues} == {"fc1", "fc2"}
+
+    # 2) Float LoRALinear(ComputeLinear) -> compute_layer only (no spurious unmerged_peft)
+    lora_comp = apply_lora(
+        comp_blk,
+        LoRAConfig(rank=4, target=mxft.TargetSpec(include=("fc1.weight",))),
+        key=jr.PRNGKey(81),
+    )
+    lora_report = mxonnx.validate_onnx_profile(lora_comp, profile="onnx_qdq")
+    assert not lora_report.ok
+    assert {issue.code for issue in lora_report.issues} == {"compute_layer"}
+
+    # 3) QArray ComputeLinear -> early return avoids secondary ort_cpu / qdq issues
+    q_w = lignax.quantize(
+        blk.fc1.weight.astype(jnp.bfloat16),
+        lignax.presets.nvfp4_2d,
+        compute_dtype=jnp.bfloat16,
+    )
+    q_comp = ComputeLinear(q_w, None, policy=lc.presets.nvfp4, backend="emulated")
+    q_report = mxonnx.validate_onnx_profile(q_comp, profile="ort_cpu")
+    assert not q_report.ok
+    assert [issue.code for issue in q_report.issues] == ["compute_layer"]
+
+    # 4) verify_onnx rejects compute models BEFORE importing onnx / onnxruntime
+    from meristax.onnx import _verify
+
+    def _boom():
+        raise AssertionError("_import_verify_deps must not run for compute models")
+
+    monkeypatch.setattr(_verify, "_import_verify_deps", _boom)
+    with pytest.raises(ValueError, match="strip_compute"):
+        mxonnx.verify_onnx(
+            "unused.onnx",
+            comp_blk,
+            lambda m, x: jax.vmap(m)(x),
+            [(np.zeros((2, 16), dtype=np.float32),)],
+        )
+
+    # 5) strip_compute restores plain float export + verification cleanly
+    monkeypatch.undo()
+    stripped = mxq.strip_compute(comp_blk)
+    x = jr.normal(jr.PRNGKey(82), (2, 16), dtype=jnp.float32)
+    proto = mxonnx.export_onnx(
+        stripped,
+        lambda m, z: jax.vmap(m)(z),
+        inputs=[jax.ShapeDtypeStruct(x.shape, x.dtype)],
+    )
+    verify_rep = mxonnx.verify_onnx(
+        proto,
+        stripped,
+        lambda m, z: jax.vmap(m)(z),
+        [(np.asarray(x),)],
+    )
+    assert all(stat.max_abs_diff < 1e-4 for stat in verify_rep.opt_off_vs_jax)

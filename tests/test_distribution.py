@@ -165,6 +165,7 @@ assert meristax.__version__ == importlib.metadata.version("meristax") == expecte
 environment = Path(sys.prefix).resolve()
 for name in (
     "meristax",
+    "meristax.core.layers",
     "meristax.vision",
     "meristax.language",
     "meristax.audio",

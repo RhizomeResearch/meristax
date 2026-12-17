@@ -14,6 +14,7 @@ import lignax
 from jax.typing import DTypeLike
 from jaxtyping import PRNGKeyArray
 
+from meristax.core._quantize import require_no_compute_layers
 from meristax.core.tags import Tagger
 
 from ._paths import detach_act_quant, reattach_act_quant, with_leaves
@@ -88,6 +89,7 @@ def apply_loftq[M: eqx.Module](
             when ``svd == "lowrank"`` or ``target \\ plan`` is non-empty.
         TypeError: On non-linear modules matched by ``lora_config.target``.
     """
+    require_no_compute_layers(model, "apply_loftq")
     if type(num_iters) is not int or num_iters < 1:
         raise ValueError(f"num_iters must be an int >= 1, got {num_iters!r}.")
     layers = select_qlora_layers(

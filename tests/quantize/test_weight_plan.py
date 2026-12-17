@@ -335,3 +335,17 @@ assert "meristax.finetune" not in sys.modules, "meristax.finetune was eagerly im
         check=False,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_weight_plan_rejects_compute_layers():
+    import lignax.compute as lc
+
+    lin = eqx.nn.Linear(64, 64, key=jr.PRNGKey(0))
+    comp = mxq.prepare_compute(
+        lin,
+        mxq.compute_plan(
+            lin, lc.presets.fp8_rowwise, min_in_features=16, min_out_features=16
+        ),
+    )
+    with pytest.raises(ValueError, match="strip_compute"):
+        mxq.weight_plan(comp, lignax.presets.w4_per_channel, min_in_features=16)

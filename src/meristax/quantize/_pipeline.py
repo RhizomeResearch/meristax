@@ -16,6 +16,7 @@ from jax.typing import DTypeLike
 from jaxtyping import PRNGKeyArray
 from lignax.allocate import AllocationReport
 
+from meristax.core._quantize import require_no_compute_layers
 from meristax.core.tags import Tagger
 
 from ._act_plan import ActivationPlan, activation_plan, prepare_activations
@@ -582,6 +583,7 @@ def explain_ptq(
         ValueError: If only one of *fn* and *sample_batch* is given, or an option selects
             nothing.
     """
+    require_no_compute_layers(model, "explain_ptq")
     if (fn is None) != (sample_batch is None):
         raise ValueError("fn and sample_batch must be passed together.")
     weight_options = _expand_weights(weights)
@@ -678,6 +680,7 @@ def quantize_ptq[M: eqx.Module](
         ValueError: If options contradict each other, lack data or would be ignored, which
             is checked before any batch is run, or a stage fails.
     """
+    require_no_compute_layers(model, "quantize_ptq")
     weight_options = _expand_weights(weights)
     activation_options = _expand_activations(activations)
     migration = _expand_migration(migration, weight_options)

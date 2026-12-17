@@ -38,7 +38,11 @@ is experimental. Its supported dtypes, masks, and module coverage follow cuDNN a
 may change in a minor release. The default `implementation="xla"` is stable.
 
 Two settings of `meristax.quantize` are experimental and may change in a minor release: `WeightPTQConfig(magr=True)`,
-with `magr_alpha` and `magr_iters`, and `ReconstructionConfig(loss="fim")`, with `fim_rank`. Both are off by default.
+with `magr_alpha` and `magr_iters`, and `ReconstructionConfig(loss="fim")`, with `fim_rank`. Both are off by default. In
+low-precision hardware compute (`ComputeLinear`, `compute_plan`, `prepare_compute`), the Meristax APIs, checkpoint
+`"compute"` schema v1, and `lignax.compute.presets.{fp8_tensorwise, fp8_rowwise, mxfp8, nvfp4}` are stable; the upstream
+`Provisional` presets `mxfp4`, `nvfp4_four_over_six`, and `nvfp4_quartet_ii` are experimental and their defaults or
+serialized policy schemas may evolve across `lignax 0.x` releases.
 
 SAM 3.1 is covered in two tiers. The image endpoints (`Sam3.features`, `encode_image`, `detect`, `predict_interactive`,
 `decode_concepts`, `encode_concept`), the `sam31_text` model and `ClipBpeTokenizer` are stable. `TrackerState`,

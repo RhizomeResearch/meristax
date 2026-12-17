@@ -11,7 +11,13 @@ import jax.core
 import jax.numpy as jnp
 import jax.random as jr
 
-from meristax.core._quantize import is_quantized_weight, logical_weight_shape
+from meristax.core._prng import site_key
+from meristax.core._quantize import (
+    is_linear_module,
+    is_quantized_weight,
+    logical_weight_shape,
+)
+from meristax.core.layers._compute import ComputeLinear
 from meristax.core.layers.norm import (
     DyT,
     LayerNorm2d,
@@ -170,7 +176,7 @@ class ScaleShift(eqx.Module):
         return out.astype(x.dtype)
 
 
-class ScaleShiftWrapper(eqx.Module):
+class ScaleShiftWrapper(_common._BatchedPEFTMixin, eqx.Module):
     """Wrap a module output with a trainable scale/shift transform."""
 
     _is_peft_wrapper: ClassVar[bool] = True
@@ -182,6 +188,21 @@ class ScaleShiftWrapper(eqx.Module):
     def _needs_key(self) -> bool:
         # A base that needs the key and mode gets them through this wrapper.
         return _common.needs_key(self.base)
+
+    def _call_batched(
+        self,
+        x: jax.Array,
+        *,
+        key: jax.Array | None = None,
+        inference: bool | None = None,
+        site: int | None = 0,
+        flatten_leading: bool = False,
+    ) -> jax.Array:
+        del flatten_leading
+        call_key = site_key(key, site, inference=inference)
+        y = _common.call_base(self.base, x, key=call_key, inference=inference)
+        # Batched linear outputs are feature-last even when ScaleShift.axis='channel'.
+        return (y * self.scale_shift.scale + self.scale_shift.shift).astype(y.dtype)
 
     def __call__(
         self,
@@ -281,6 +302,7 @@ def register_affine_output(module_type: type, *, axis: AffineAxis) -> type:
 
 for _module_type, _axis in (
     (eqx.nn.Linear, None),
+    (ComputeLinear, None),
     (eqx.nn.LayerNorm, None),
     (eqx.nn.RMSNorm, None),
     (eqx.nn.Conv, "channel"),
@@ -345,7 +367,7 @@ def _fold_scale_shift(wrapper: ScaleShiftWrapper) -> eqx.Module:
         )
     # A vector-output layer other than a linear has one weight entry per
     # output; a multi-axis norm weight has no single channel axis to scale.
-    if axis is None and weight.ndim != 1 and not isinstance(base, eqx.nn.Linear):
+    if axis is None and weight.ndim != 1 and not is_linear_module(base):
         raise ValueError(f"Cannot merge scale/shift into a multi-axis {name}.")
     scale = wrapper.scale_shift.scale.astype(weight.dtype)
     shift = wrapper.scale_shift.shift.astype(weight.dtype)
@@ -440,7 +462,7 @@ def _target_module_paths(
 
 
 def _infer_output_dim(module: eqx.Module) -> int:
-    if isinstance(module, eqx.nn.Linear):
+    if is_linear_module(module):
         return int(module.out_features)
     shape = getattr(module, "shape", None)
     if isinstance(shape, int):

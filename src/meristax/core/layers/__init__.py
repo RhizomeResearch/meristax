@@ -4,6 +4,7 @@ __all__ = [
     "AttentionActQuant",
     "AttentionBlock",
     "BlockChunk",
+    "ComputeLinear",
     "CrossAttention",
     "DINOHead",
     "DropPath",
@@ -45,6 +46,7 @@ __all__ = [
     "with_attention_implementation",
 ]
 
+from ._compute import ComputeLinear
 from ._quantize import ActQuantized, AttentionActQuant
 from .activation import get_act, register_act
 from .attention import (

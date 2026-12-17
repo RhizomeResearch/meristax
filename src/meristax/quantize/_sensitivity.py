@@ -24,6 +24,7 @@ from lignax.allocate import (
 )
 from loguru import logger
 
+from meristax.core._quantize import require_no_compute_layers
 from meristax.core.paths import get_at_path, str_to_path
 from meristax.core.tags import Tagger
 
@@ -455,6 +456,7 @@ def score_sensitivity(
             scores of a weight are zero, as for a layer that never runs (unless
             *allow_zero_sensitivity* is set).
     """
+    require_no_compute_layers(model, "score_sensitivity")
     validate_candidates(candidates)
     _validate_sources(
         metric, fn=fn, batches=batches, loss_fn=loss_fn, stats=stats, fisher=fisher
@@ -683,6 +685,7 @@ def allocation_to_quant_plan(
         ValueError: If *alloc* is infeasible or does not belong to *table* and
             *candidates*, or *model* does not hold a weight that the chosen spec fits.
     """
+    require_no_compute_layers(model, "allocation_to_quant_plan")
     # Validates the choices against the table and the candidates.
     alloc.to_quant_plan(table, candidates)
     assigned = {

@@ -18,6 +18,7 @@ from jax.typing import DTypeLike
 from lignax.allocate import score_hessian_trace
 from lignax.ptq import GPTQDiagnostics, HessianFactor, InputStats
 
+from meristax.core._quantize import require_no_compute_layers
 from meristax.core.paths import get_at_path, path_to_str, str_to_path
 
 from ._collector_rt import Batches, DEQConvergenceStats, describe_deq_stats
@@ -610,6 +611,7 @@ def quantize_weights[M: eqx.Module](
         ValueError: If the settings contradict each other or lack data, *stats* belong to
             other parameter values, or a weight has no usable statistics.
     """
+    require_no_compute_layers(model, "quantize_weights")
     config = WeightPTQConfig() if config is None else config
     if config.spec not in (None, plan):
         raise ValueError("config.spec must be None, because plan selects the weights.")

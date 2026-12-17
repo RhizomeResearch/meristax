@@ -626,7 +626,7 @@ Defined in `meristax.finetune.peft.dora`.
 ## `DoRALinear`
 
 ```python
-class meristax.finetune.DoRALinear(base: 'eqx.nn.Linear', *, rank: 'int', alpha: 'float', scaling: 'ScalingMode', dropout: 'float', eps: 'float', train_base: 'bool', mergeable: 'bool', key: 'jax.Array', magnitude_init: 'str' = 'base_weight_norm', norm_gradient: "Literal['full', 'detached']" = 'full', norm_impl: "Literal['dense', 'factored']" = 'dense', lora_A: 'jax.Array | None' = None, lora_B: 'jax.Array | None' = None, magnitude: 'jax.Array | None' = None)
+class meristax.finetune.DoRALinear(base: 'eqx.nn.Linear | ComputeLinear', *, rank: 'int', alpha: 'float', scaling: 'ScalingMode', dropout: 'float', eps: 'float', train_base: 'bool', mergeable: 'bool', key: 'jax.Array', magnitude_init: 'str' = 'base_weight_norm', norm_gradient: "Literal['full', 'detached']" = 'full', norm_impl: "Literal['dense', 'factored']" = 'dense', lora_A: 'jax.Array | None' = None, lora_B: 'jax.Array | None' = None, magnitude: 'jax.Array | None' = None)
 ```
 
 Defined in `meristax.finetune.peft.dora`.
@@ -640,7 +640,7 @@ Defined in `meristax.finetune.peft.dora`.
 ## `DoRAMergedLinear`
 
 ```python
-class meristax.finetune.DoRAMergedLinear(base: 'eqx.nn.Linear', *, rank: 'int', alpha: 'float', scaling: 'ScalingMode', dropout: 'float', eps: 'float', train_base: 'bool', mergeable: 'bool', key: 'jax.Array', magnitude_init: 'str' = 'base_weight_norm', norm_gradient: "Literal['full', 'detached']" = 'full', norm_impl: "Literal['dense', 'factored']" = 'dense', lora_A: 'jax.Array | None' = None, lora_B: 'jax.Array | None' = None, magnitude: 'jax.Array | None' = None)
+class meristax.finetune.DoRAMergedLinear(base: 'eqx.nn.Linear | ComputeLinear', *, rank: 'int', alpha: 'float', scaling: 'ScalingMode', dropout: 'float', eps: 'float', train_base: 'bool', mergeable: 'bool', key: 'jax.Array', magnitude_init: 'str' = 'base_weight_norm', norm_gradient: "Literal['full', 'detached']" = 'full', norm_impl: "Literal['dense', 'factored']" = 'dense', lora_A: 'jax.Array | None' = None, lora_B: 'jax.Array | None' = None, magnitude: 'jax.Array | None' = None)
 ```
 
 Defined in `meristax.finetune.peft.dora`.
@@ -738,7 +738,7 @@ Defined in `meristax.finetune.peft.ia3`.
 ## `IA3Linear`
 
 ```python
-class meristax.finetune.IA3Linear(base: 'eqx.nn.Linear', *, init: 'float' = 1.0, ia3: 'jax.Array | None' = None, projection_segments: 'tuple[ProjectionSegment, ...]' = (), mergeable: 'bool' = True)
+class meristax.finetune.IA3Linear(base: 'eqx.nn.Linear | ComputeLinear', *, init: 'float' = 1.0, ia3: 'jax.Array | None' = None, projection_segments: 'tuple[ProjectionSegment, ...]' = (), mergeable: 'bool' = True)
 ```
 
 Defined in `meristax.finetune.peft.ia3`.
@@ -1689,7 +1689,7 @@ Defined in `meristax.finetune.peft.vera`.
 ## `VeRALinear`
 
 ```python
-class meristax.finetune.VeRALinear(base: 'eqx.nn.Linear', *, rank: 'int', key: 'jax.Array', shared: 'bool' = True, frozen_A_init: 'str' = 'kaiming_uniform', frozen_B_init: 'str' = 'kaiming_uniform', input_scale_init: 'float' = 1.0, output_scale_init: 'float' = 0.0, mergeable: 'bool' = True, vera_A: 'jax.Array | None' = None, vera_B: 'jax.Array | None' = None, vera_input_scale: 'jax.Array | None' = None, vera_output_scale: 'jax.Array | None' = None, basis_generation: 'str' = 'jax.random.PRNGKey_split', basis_key_data: 'tuple[int, ...]' = (), basis_pool_key: 'tuple[int | str, ...]' = (), share_scope: 'str' = 'shape_compatible')
+class meristax.finetune.VeRALinear(base: 'eqx.nn.Linear | ComputeLinear', *, rank: 'int', key: 'jax.Array', shared: 'bool' = True, frozen_A_init: 'str' = 'kaiming_uniform', frozen_B_init: 'str' = 'kaiming_uniform', input_scale_init: 'float' = 1.0, output_scale_init: 'float' = 0.0, mergeable: 'bool' = True, vera_A: 'jax.Array | None' = None, vera_B: 'jax.Array | None' = None, vera_input_scale: 'jax.Array | None' = None, vera_output_scale: 'jax.Array | None' = None, basis_generation: 'str' = 'jax.random.PRNGKey_split', basis_key_data: 'tuple[int, ...]' = (), basis_pool_key: 'tuple[int | str, ...]' = (), share_scope: 'str' = 'shape_compatible')
 ```
 
 Defined in `meristax.finetune.peft.vera`.

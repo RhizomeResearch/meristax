@@ -124,6 +124,37 @@ def is_activation_quantizer(node: Any) -> bool:
     )
 
 
+def is_compute_layer(node: Any) -> bool:
+    """Return whether *node* is an active low-precision compute layer."""
+
+    return not isinstance(node, type) and bool(
+        getattr(node, "_is_compute_layer", False)
+    )
+
+
+def is_compute_linear(node: Any) -> bool:
+    """Return whether *node* is a ``ComputeLinear`` layer."""
+
+    return not isinstance(node, type) and bool(
+        getattr(node, "_is_compute_linear", False)
+    )
+
+
+def has_compute_layers(tree: Any) -> bool:
+    """Return whether *tree* contains any active low-precision compute layer."""
+
+    return any(
+        is_compute_layer(leaf)
+        for leaf in jtu.tree_leaves(tree, is_leaf=is_compute_layer)
+    )
+
+
+def is_linear_module(node: Any) -> bool:
+    """Return whether *node* is an ``eqx.nn.Linear`` or ``ComputeLinear``."""
+
+    return isinstance(node, eqx.nn.Linear) or is_compute_linear(node)
+
+
 def is_resolution_wrapper(node: Any) -> bool:
     """Return whether *node* is an ephemeral per-layer quantization resolution wrapper."""
 
@@ -180,9 +211,13 @@ def has_quantized_activations(tree: Any) -> bool:
 
 
 def has_quantized_nodes(tree: Any) -> bool:
-    """Return whether *tree* contains any quantized weight or activation quantization node."""
+    """Return whether *tree* contains any quantized weight, activation, or compute node."""
 
-    return has_quantized_weights(tree) or has_quantized_activations(tree)
+    return (
+        has_quantized_weights(tree)
+        or has_quantized_activations(tree)
+        or has_compute_layers(tree)
+    )
 
 
 def iter_qarray_children(qarray: Any) -> Iterator[tuple[str, Any]]:
@@ -197,6 +232,7 @@ def iter_qarray_children(qarray: Any) -> Iterator[tuple[str, Any]]:
 def _is_wrapper_or_quantized(node: Any) -> bool:
     return (
         is_resolution_wrapper(node)
+        or is_compute_layer(node)
         or is_quantized_weight(node)
         or is_fixed_code_weight(node)
     )
@@ -241,7 +277,7 @@ def resolve_unwrapped[T](
             has_unwrapped = needs_rewrite = True
         elif is_quantized_weight(leaf):
             has_unwrapped = True
-        elif is_resolution_wrapper(leaf):
+        elif is_resolution_wrapper(leaf) or is_compute_layer(leaf):
             needs_rewrite = True
         if has_unwrapped and needs_rewrite:
             break
@@ -263,7 +299,7 @@ def resolve_unwrapped[T](
     def _stash(node: Any) -> Any:
         if is_fixed_code_weight(node):
             return node.dequantize()
-        if is_resolution_wrapper(node):
+        if is_resolution_wrapper(node) or is_compute_layer(node):
             idx = len(wrappers)
             wrappers.append(node)
             return _StashedWrapperSlot(idx)
@@ -297,6 +333,110 @@ def require_unpacked_qarray(tree: Any) -> None:
                 f"Packed QArray{loc} is not supported; call lignax.unpack_tree(model) "
                 "first to unpack sub-byte weights."
             )
+
+
+def require_no_compute_layers(tree: Any, api_name: str) -> None:
+    """Raise ``ValueError`` if *tree* contains any active low-precision compute layer."""
+
+    for key_path, leaf in jtu.tree_leaves_with_path(tree, is_leaf=is_compute_layer):
+        if is_compute_layer(leaf):
+            loc = f" at {jtu.keystr(key_path)}" if key_path else ""
+            raise ValueError(
+                f"{api_name} does not support active compute layer "
+                f"{type(leaf).__name__}{loc}; call meristax.quantize.strip_compute(model) "
+                "first."
+            )
+
+
+def clear_compute_keys[T](tree: T) -> T:
+    """Reset any bound ephemeral ``quant_key`` buffers on compute layers to ``None``."""
+
+    if not has_compute_layers(tree):
+        return tree
+
+    def _clear(node: Any) -> Any:
+        if is_compute_layer(node) and getattr(node, "quant_key", None) is not None:
+            return eqx.tree_at(
+                lambda n: n.quant_key,
+                node,
+                None,
+                is_leaf=lambda x: x is None,
+            )
+        return node
+
+    return jtu.tree_map(_clear, tree, is_leaf=is_compute_layer)
+
+
+def bind_compute_keys[M](model: M, key: Any) -> M:
+    """Bind per-layer PRNG keys from live PyTree paths onto stochastic compute layers."""
+
+    if key is None:
+        raise ValueError(
+            "bind_compute_keys requires a non-None PRNG key; pass a JAX PRNG key "
+            "outside jax.vmap."
+        )
+    if not has_compute_layers(model):
+        return model
+
+    import lignax.paths
+
+    def _bind(key_path: tuple[Any, ...], node: Any) -> Any:
+        if not is_compute_layer(node):
+            return node
+        if getattr(node.policy, "requires_key", False):
+            canonical_path = lignax.paths.key_path_to_str(key_path)
+            subkey = jax.lax.stop_gradient(
+                lignax.paths.derive_leaf_key(
+                    key,
+                    canonical_path,
+                    partition_axes=None,
+                )
+            )
+        else:
+            subkey = None
+        return eqx.tree_at(
+            lambda n: n.quant_key,
+            node,
+            subkey,
+            is_leaf=lambda x: x is None,
+        )
+
+    return jtu.tree_map_with_path(_bind, model, is_leaf=is_compute_layer)
+
+
+def _canonical_custom_repr(obj: Any) -> Any:
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, (tuple, list)):
+        return [_canonical_custom_repr(item) for item in obj]
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return {
+            "__type__": f"{type(obj).__module__}.{type(obj).__qualname__}",
+            "fields": {
+                field.name: _canonical_custom_repr(getattr(obj, field.name))
+                for field in dataclasses.fields(obj)
+            },
+        }
+    return f"{type(obj).__module__}.{type(obj).__qualname__}:{obj!r}"
+
+
+def canonical_compute_descriptor(node: Any) -> dict[str, Any]:
+    """Return a deterministic JSON-encodable descriptor for a compute layer."""
+
+    if not is_compute_layer(node):
+        raise TypeError(f"Expected a compute layer, got {type(node).__name__}.")
+    policy = node.policy
+    try:
+        policy_id: Any = policy.fingerprint()
+    except TypeError:
+        policy_id = _canonical_custom_repr(policy)
+    return {
+        "kind": "linear" if is_compute_linear(node) else type(node).__name__,
+        "backend": str(node.backend),
+        "require_hardware": bool(node.require_hardware),
+        "vmap_axes": str(node.vmap_axes),
+        "policy": policy_id,
+    }
 
 
 def logical_weight_shape(weight: Any) -> tuple[int, ...]:
@@ -531,22 +671,35 @@ def _is_quant_leaf_for_accounting(node: Any) -> bool:
     return is_quantized_weight(node) or is_activation_quantizer(node)
 
 
+def _is_accounting_leaf(node: Any) -> bool:
+    return is_compute_layer(node) or _is_quant_leaf_for_accounting(node)
+
+
 def logical_param_count(tree: Any, *, inexact_only: bool = False) -> int:
-    """Count logical parameters across float, ``QArray``, ``FakeQuantized``, and quantizer trees."""
+    """Count logical parameters across float, compute, ``QArray``, ``FakeQuantized``, and quantizer trees."""
 
     leaf_pred = eqx.is_inexact_array if inexact_only else eqx.is_array
-    if "lignax" not in sys.modules:
+    if "lignax" not in sys.modules and not has_compute_layers(tree):
         return sum(int(leaf.size) for leaf in jtu.tree_leaves(tree) if leaf_pred(leaf))
 
-    import lignax
-
     total = 0
-    for leaf in jtu.tree_leaves(tree, is_leaf=_is_quant_leaf_for_accounting):
-        if is_qarray(leaf):
+    for leaf in jtu.tree_leaves(tree, is_leaf=_is_accounting_leaf):
+        if is_compute_layer(leaf):
+            weight = leaf.weight
+            if is_quantized_weight(weight):
+                total += math.prod(logical_weight_shape(weight))
+            elif weight is not None and leaf_pred(weight):
+                total += int(weight.size)
+            bias = leaf.bias
+            if bias is not None and leaf_pred(bias):
+                total += int(bias.size)
+        elif is_qarray(leaf):
             require_unpacked_qarray(leaf)
             if leaf.values is not None:
                 total += math.prod(leaf.values.shape)
         elif is_fake_quantized(leaf):
+            import lignax
+
             if leaf.weight is not None and leaf_pred(leaf.weight):
                 total += int(leaf.weight.size)
             quantizer = leaf.quantizer
@@ -558,6 +711,8 @@ def logical_param_count(tree: Any, *, inexact_only: bool = False) -> int:
                 ):
                     total += int(quantizer.raw_zero_point.size)
         elif is_activation_quantizer(leaf):
+            import lignax
+
             if isinstance(leaf, lignax.LearnedQuantizer):
                 if leaf.raw_scale is not None and leaf_pred(leaf.raw_scale):
                     total += int(leaf.raw_scale.size)
@@ -735,9 +890,13 @@ def extract_quantization_fingerprint(
 __all__ = (
     "QARRAY_CHILD_FIELDS",
     "REMAT_SAVE_NAME",
+    "bind_compute_keys",
+    "canonical_compute_descriptor",
     "canonical_quantized_bytes",
+    "clear_compute_keys",
     "evaluate_tagger",
     "extract_quantization_fingerprint",
+    "has_compute_layers",
     "has_peft_wrappers",
     "has_quantized_activations",
     "has_quantized_nodes",
@@ -746,11 +905,14 @@ __all__ = (
     "is_act_quant_wrapper",
     "is_activation_quantizer",
     "is_attention_act_quant",
+    "is_compute_layer",
+    "is_compute_linear",
     "is_dynamic_quantizer",
     "is_fake_quantized",
     "is_fixed_code_weight",
     "is_inside_activation_quantizer",
     "is_learned_quantizer",
+    "is_linear_module",
     "is_peft_wrapper",
     "is_qarray",
     "is_quantized_weight",
@@ -762,6 +924,7 @@ __all__ = (
     "logical_weight_dtype",
     "logical_weight_shape",
     "materialize_weight_deterministic",
+    "require_no_compute_layers",
     "require_unpacked_qarray",
     "resolve_unwrapped",
     "strip_act_quant_layer_path",

@@ -13,7 +13,9 @@ import jax.tree_util as jtu
 
 from meristax.core._prng import split_optional_key
 from meristax.core._quantize import (
+    is_compute_layer,
     is_inside_activation_quantizer,
+    is_linear_module,
     strip_act_quant_layer_path,
 )
 from meristax.core.ops import softmax
@@ -561,6 +563,11 @@ class OrthogonalLinear(eqx.Module):
         unmerged_weight: jax.Array | None = None,
         merged: bool = False,
     ):
+        if is_compute_layer(base):
+            raise ValueError(
+                "OrthogonalLinear does not support compute-layer bases; "
+                "call meristax.quantize.strip_compute(model) first."
+            )
         weight_shape = _linear_weight_shape(base)
         weight_dtype = _linear_weight_dtype(base)
         dim = weight_shape[1] if side == "input" else weight_shape[0]
@@ -1017,6 +1024,12 @@ def apply_orthogonal_adapters(
         module = get_path(updated, module_path)
         if _common.inside_wrapper(updated, module_path, OrthogonalLinear):
             continue
+        if is_compute_layer(module):
+            raise ValueError(
+                f"Orthogonal adapter target {path_to_str(module_path)!r} is a "
+                "compute layer, which OrthogonalLinear does not support; "
+                "call meristax.quantize.strip_compute(model) first."
+            )
         if not _is_linear_like(module):
             raise TypeError(
                 f"Orthogonal adapter target {path_to_str(module_path)!r} is "
@@ -1313,6 +1326,11 @@ def _adaptformer_from_state(state: dict[str, Any]) -> AdaptFormerAdapter:
 
 
 def _orthogonal_from_state(base: eqx.Module, state: dict[str, Any]) -> OrthogonalLinear:
+    if is_compute_layer(base):
+        raise ValueError(
+            "Cannot load OrthogonalLinear delta onto a compute-layer base; "
+            "call meristax.quantize.strip_compute(model) first."
+        )
     return OrthogonalLinear(
         base,
         side=state["side"],
@@ -1561,8 +1579,8 @@ def _block_path(path: Path, *, model: PyTree | None = None) -> Path:
 
 
 def _infer_dim(block: eqx.Module) -> int:
-    for leaf in jtu.tree_leaves(block, is_leaf=lambda x: isinstance(x, eqx.nn.Linear)):
-        if isinstance(leaf, eqx.nn.Linear):
+    for leaf in jtu.tree_leaves(block, is_leaf=is_linear_module):
+        if is_linear_module(leaf):
             return int(leaf.in_features)
     raise ValueError(
         f"Could not infer adapter feature dimension for {type(block).__name__}."

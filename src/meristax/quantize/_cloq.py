@@ -20,6 +20,7 @@ from loguru import logger
 from meristax.core._quantize import (
     is_quantized_weight,
     logical_weight_shape,
+    require_no_compute_layers,
     require_unpacked_qarray,
 )
 from meristax.core.tags import Tagger
@@ -443,6 +444,9 @@ def apply_cloq[M: eqx.Module](
             needs ``base_method="rtn"`` or *quantized_base*.
         TypeError: If ``lora_config.target`` matches a module that is not linear.
     """
+    require_no_compute_layers(model, "apply_cloq")
+    if quantized_base is not None:
+        require_no_compute_layers(quantized_base, "apply_cloq")
     if (fn is None) != (batches is None):
         raise ValueError("fn and batches must be passed together.")
     if (fn is None) == (stats is None):

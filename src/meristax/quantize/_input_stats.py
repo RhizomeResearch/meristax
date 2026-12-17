@@ -21,6 +21,7 @@ from lignax.ptq import InputStats
 from loguru import logger
 
 from meristax._safetensors import _host_array
+from meristax.core._quantize import require_no_compute_layers
 from meristax.core.paths import str_to_path
 
 from ._block_stream import (
@@ -877,6 +878,7 @@ def collect_input_stats(
             *allow_unobserved* is set), or more than 10% of the solves of a ``DEQBlock`` do
             not converge (unless *allow_nonconverged_deq* is set).
     """
+    require_no_compute_layers(model, "collect_input_stats")
     requested = frozenset(stats)
     known = get_args(InputStatistic.__value__)
     if not requested or not requested <= set(known):

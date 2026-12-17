@@ -8,6 +8,7 @@ from typing import Any, ClassVar
 import equinox as eqx
 import jax
 
+from .._quantize import has_compute_layers
 from ..parameters import tagged
 from ._apply import (
     _apply_linear,
@@ -105,6 +106,11 @@ class ActQuantized(eqx.Module):
                 "ActQuantized cannot wrap another ActQuantized module; "
                 "strip existing activation wrappers first."
             )
+        if has_compute_layers(layer):
+            raise ValueError(
+                "ActQuantized cannot wrap a module containing active compute layers; "
+                "call meristax.quantize.strip_compute(model) first."
+            )
         for site, slot in (("input", quantizer), ("output", output_quantizer)):
             if slot is not None:
                 _reject_stochastic_quantizer(slot, site=site)
@@ -134,7 +140,7 @@ class ActQuantized(eqx.Module):
         *,
         key: Any = None,
         inference: bool | None = None,
-        site: int = 0,
+        site: int | None = 0,
         flatten_leading: bool = False,
     ) -> jax.Array:
         x_q = _apply_act_quant(self.quantizer, x)

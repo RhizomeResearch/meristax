@@ -13,9 +13,12 @@ from jaxtyping import PRNGKeyArray
 
 from meristax.core._quantize import (
     REMAT_SAVE_NAME,
+    bind_compute_keys,
+    has_compute_layers,
     has_quantized_nodes,
     has_unwrapped_quantized_weights,
     is_activation_quantizer,
+    is_compute_layer,
     is_quantized_weight,
     is_resolution_wrapper,
     require_unpacked_qarray,
@@ -80,7 +83,7 @@ class _ResolvedLayer(eqx.Module):
         *,
         key: Any = None,
         inference: bool | None = None,
-        site: int = 0,
+        site: int | None = 0,
         flatten_leading: bool = False,
     ) -> jax.Array:
         dyn, stat = eqx.partition((self.layer, self.quant_key, x, key), eqx.is_array)
@@ -144,7 +147,7 @@ def _stash_selected_projections(
     selected: list[tuple[str | None, Any]] = []
 
     def _rewrite(node: Any, key_path: tuple[Any, ...], *, allow_select: bool) -> Any:
-        if is_resolution_wrapper(node):
+        if is_resolution_wrapper(node) or is_compute_layer(node):
             idx = len(selected)
             selected.append((None, node))
             return _SelectedSlot(idx)
@@ -206,6 +209,23 @@ def call_resolved[M: eqx.Module, R](
         return fn(model)
 
     require_unpacked_qarray(model)
+    if has_compute_layers(model) and key is not None:
+        if partition_axes is not None and any(
+            is_compute_layer(leaf)
+            and getattr(leaf.policy, "requires_key", False)
+            and leaf.shard_axes is None
+            for leaf in jtu.tree_leaves(model, is_leaf=is_compute_layer)
+        ):
+            raise ValueError(
+                "call_resolved does not fold partition_axes into compute-layer "
+                "PRNG keys (folding contracting shard indices would corrupt "
+                "Random Hadamard Transform orthogonality under 2D shard_map). "
+                "Configure ShardAxes via "
+                "meristax.quantize.with_compute_backend(model, shard_axes=...) "
+                "instead."
+            )
+        model = bind_compute_keys(model, key)
+
     if not has_unwrapped_quantized_weights(model):
         return fn(model)
 

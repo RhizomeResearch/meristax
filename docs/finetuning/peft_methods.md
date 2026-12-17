@@ -113,7 +113,9 @@ print("PiSSA", summarize(pissa, "lora"))  # identity holds up to float32 roundin
 ### DoRA
 
 DoRA splits each weight into a direction, updated by LoRA factors, and a per-output-row magnitude vector initialized to
-the row norms of the base weight. It trains slightly more than LoRA at the same rank.
+the row norms of the base weight. It trains slightly more than LoRA at the same rank, and composes natively with
+`ComputeLinear` bases (running the token projection natively through bias-free `ComputeLinear` while evaluating FP32
+direction norms inside a per-layer rematerialization boundary on frozen `QArray` weights).
 
 ```python
 dora = mxft.apply_dora(model, mxft.DoRAConfig(rank=4), key=key)
@@ -227,7 +229,11 @@ print("EVA", summarize(eva, "lora"))
 Orthogonal fine-tuning multiplies each weight by a learned orthogonal matrix (Cayley parameterization), which preserves
 the angles between neurons. `block_size=None` (the default) uses one dense rotation; a `block_size` makes it block
 diagonal. BOFT composes `num_factors` butterfly-permuted block rotations and needs an explicit `block_size`. The default
-target is the attention and MLP linears. These functions take no key: the rotations start at the identity.
+target is the attention and MLP linears. These functions take no key: the rotations start at the identity. Because
+orthogonal adaptation rotates the weight matrix directly before projection, `OrthogonalLinear` fails closed on active
+`ComputeLinear` bases (call `meristax.quantize.strip_compute(model)` first). All other call-forwarding linear PEFT
+wrappers (`LoRA`, `LoRA-FA`, `RandLoRA`, `FourierFT`, `AdaLoRA`, `IA3`, `VeRA`, `ScaleShift`) and `DoRA` compose with
+`ComputeLinear` in either order via batched dispatch.
 
 ```python
 oft = mxft.apply_orthogonal_adapters(model, mxft.OrthogonalAdapterConfig(block_size=8))

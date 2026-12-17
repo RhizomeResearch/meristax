@@ -109,4 +109,5 @@ def audit_health(model: Any) -> dict[str, Any]:
 __all__ = [
     "Report",
     "audit_health",
+    "to_finite_json",
 ]

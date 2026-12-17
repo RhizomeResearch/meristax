@@ -9,6 +9,8 @@ import numpy as np
 from jaxtyping import Array, Float
 
 from meristax.core._quantize import (
+    bind_compute_keys,
+    has_compute_layers,
     has_quantized_nodes,
     logical_param_count,
     require_unpacked_qarray,
@@ -321,10 +323,14 @@ def cost_analysis(model: t.Any, input_example: Float[Array, "..."]):
     if has_quantized_nodes(model):
         dyn, stat = eqx.partition(model, eqx.is_array)
         fwd_key, quant_key = jr.split(jr.PRNGKey(42))
+        bind_keys = has_compute_layers(model)
 
         @jax.jit
         def fpass_quant(d, x):
-            return resolve_unwrapped(eqx.combine(d, stat), key=quant_key)(
+            combined = eqx.combine(d, stat)
+            if bind_keys:
+                combined = bind_compute_keys(combined, quant_key)
+            return resolve_unwrapped(combined, key=quant_key)(
                 x, inference=True, key=fwd_key
             )
 
