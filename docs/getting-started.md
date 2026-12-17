@@ -4,31 +4,48 @@ This page covers the conventions every Meristax model shares: installation and o
 lives, the unbatched-module contract, PRNG keys and the `inference` flag, compilation with `eqx.filter_jit`, and loading
 pretrained weights. Read it once before the modality guides; they assume these conventions.
 
+For a smaller model, start with [weight-only quantization](quantization.md#quick-start). If you have held-out examples,
+[compare checkpoint sizes and quality](quantization.md#compare-reloaded-checkpoints). Continue to
+[training and recovery](finetuning/quantized-recovery.md) when rounding alone costs too much accuracy.
+
 ## Install
 
-Meristax supports Python 3.12 to 3.14 and installs from PyPI:
+Meristax supports Python 3.12 to 3.14. These guides describe Meristax 3.0 with Lignax 0.3. To use the source versions
+before publication, check out [Lignax](https://github.com/RhizomeResearch/lignax) next to Meristax as `../lignax`. Run
+these commands from the Meristax checkout.
 
 ```bash
-pip install meristax
+uv venv .venv --python 3.12
+uv pip install --python .venv/bin/python -e ../lignax -e .
+.venv/bin/python -c "import meristax.quantize"
 ```
 
-The core install depends only on JAX, Equinox, and a few small libraries. Features that need heavier packages are
-optional extras, imported lazily: using one without its extra raises an `ImportError` that names the extra to install.
-
-| Extra        | Installs                         | Needed for                                                                                                                 |
-| ------------ | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `extras`     | Pillow, scikit-learn, matplotlib | `meristax.vision.io.load_image`, `meristax.utils.PCAVisualizer`, `plot_image_and_feature_map`                              |
-| `tokenizers` | `tokenizers` (Rust)              | `ClipBpeTokenizer`, `SentencePieceTokenizer`, `EmbeddingGemma2Tokenizer`                                                   |
-| `multimodal` | `meristax[tokenizers]`, Pillow   | EmbeddingGemma 2 image and video host preprocessing alongside text and audio                                               |
-| `onnx`       | jax2onnx, onnx, onnx-ir          | `meristax.onnx` export (float, quantized, >2 GiB); install `onnxruntime` or `onnxruntime-gpu` separately for `verify_onnx` |
-| `torch`      | torch, timm                      | Converting PyTorch checkpoints with `meristax.conversion`                                                                  |
+For joint training, the [offline recovery example](finetuning/quantized-recovery.md#run-the-offline-classifier-example)
+also installs the adjacent Auxinax checkout. Once the packages are published, install the matching major release from
+PyPI.
 
 ```bash
-pip install "meristax[extras,multimodal]"
+pip install "meristax>=3,<4"
 ```
 
-To work on Meristax itself, clone the [repository](https://github.com/RhizomeResearch/meristax) and run
-`uv sync --locked --group dev`; [CONTRIBUTING.md](../CONTRIBUTING.md) describes the full development setup.
+The core install includes JAX, Equinox and Lignax. Features that need heavier packages are optional extras, imported
+lazily. Using one without its extra raises an `ImportError` that names the extra to install.
+
+| Extra        | Installs                         | Needed for                                                                                    |
+| ------------ | -------------------------------- | --------------------------------------------------------------------------------------------- |
+| `extras`     | Pillow, scikit-learn, matplotlib | `meristax.vision.io.load_image`, `meristax.utils.PCAVisualizer`, `plot_image_and_feature_map` |
+| `tokenizers` | `tokenizers` (Rust)              | `ClipBpeTokenizer`, `SentencePieceTokenizer`, `EmbeddingGemma2Tokenizer`                      |
+| `multimodal` | `meristax[tokenizers]`, Pillow   | EmbeddingGemma 2 image and video host preprocessing alongside text and audio                  |
+| `onnx`       | jax2onnx, onnx, onnx-ir          | [ONNX export and CPU verification](export.md) including quantized models and files over 2 GiB |
+| `torch`      | torch, timm                      | Converting PyTorch checkpoints with `meristax.conversion`                                     |
+
+```bash
+pip install "meristax[extras,multimodal]>=3,<4"
+```
+
+For extras from source, replace `-e .` above with `-e ".[extras,multimodal]"`. For development, run
+`uv sync --locked --group dev` with `../lignax` in place. See [CONTRIBUTING.md](../CONTRIBUTING.md) and
+[isolated wheel checks](testing.md#isolated-sibling-builds).
 
 ## Import Layout
 

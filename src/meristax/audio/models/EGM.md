@@ -40,6 +40,8 @@ family today is the Audio Spectrogram Transformer (AST).
 
 ## Invariants
 
+- The AST input carries no original frame count or frame-validity mask. Calibration observes all patch tokens. Inferring
+  padding from spectrogram values is ambiguous because preprocessing normalizes after padding.
 - Two prefix tokens (CLS then distillation) precede the patch tokens: `num_prefix_tokens = 2`, and `pos_embed` has shape
   `(num_patches + 2, dim)` [ast.py:AudioSpectrogramTransformer.\_\_init\_\_]. Prefix tokens are cast to the patch
   embedding's output dtype before concatenation, and positional embeddings are cast to that dtype and added afterwards

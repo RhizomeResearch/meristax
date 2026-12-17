@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import importlib.metadata
+import inspect
 import os
 import tempfile
 from collections.abc import Callable, Sequence
@@ -23,6 +24,7 @@ from meristax.core._quantize import (
     has_quantized_nodes,
     is_act_quant_wrapper,
     is_qarray,
+    is_quantized_leaf,
     is_static_quantizer,
     resolve_unwrapped,
 )
@@ -33,7 +35,7 @@ from ._profiles import OnnxProfileName, validate_onnx_profile
 
 type ExportProfileArg = Literal["auto", "plain_onnx", "onnx_qdq", "ort_cpu"]
 
-_DEFAULT_EXTERNAL_DATA_THRESHOLD = 1_932_735_283  # 2 GiB - 64 MiB safety margin
+_DEFAULT_EXTERNAL_DATA_THRESHOLD = 1_932_735_283  # 90% of the protobuf 2 GiB limit
 _EXTERNAL_DATA_SIZE_THRESHOLD = 1024
 
 
@@ -58,49 +60,37 @@ def _import_onnx_deps() -> tuple[Any, Any, Any]:
 
 
 def _estimate_ir_constant_bytes(ir_model: Any, onnx_ir: Any) -> int:
-    """Recursively sum constant tensor bytes across initializers, subgraphs, and functions."""
-    seen: set[int] = set()
-    total = 0
+    """Count serialized tensor payloads, including each use of a shared attribute."""
+    kind = onnx_ir.AttributeType
 
-    def _add_tensor(tensor: Any) -> None:
-        nonlocal total
-        if tensor is None:
-            return
-        tid = id(tensor)
-        if tid in seen:
-            return
-        seen.add(tid)
-        total += int(getattr(tensor, "nbytes", 0))
-
-    def _walk_nodes(nodes: Any) -> None:
-        for node in nodes:
+    def graph_bytes(graph: Any) -> int:
+        total = sum(
+            val.const_value.nbytes
+            for val in graph.initializers.values()
+            if val.const_value is not None
+        )
+        for node in graph:
             for attr in node.attributes.values():
-                attr_type = attr.type
-                if attr_type == onnx_ir.AttributeType.TENSOR:
-                    _add_tensor(attr.value)
-                elif attr_type == onnx_ir.AttributeType.TENSORS and attr.value:
-                    for tensor in attr.value:
-                        _add_tensor(tensor)
-                elif (
-                    attr_type == onnx_ir.AttributeType.GRAPH and attr.value is not None
-                ):
-                    _walk_graph(attr.value)
-                elif attr_type == onnx_ir.AttributeType.GRAPHS and attr.value:
-                    for subgraph in attr.value:
-                        _walk_graph(subgraph)
+                if attr.is_ref() or attr.value is None:
+                    continue
+                if attr.type == kind.TENSOR:
+                    total += attr.value.nbytes
+                elif attr.type == kind.TENSORS:
+                    total += sum(t.nbytes for t in attr.value)
+                elif attr.type == kind.GRAPH:
+                    total += graph_bytes(attr.value)
+                elif attr.type == kind.GRAPHS:
+                    total += sum(graph_bytes(g) for g in attr.value)
+        return total
 
-    def _walk_graph(graph: Any) -> None:
-        for val in graph.initializers.values():
-            _add_tensor(getattr(val, "const_value", None))
-        _walk_nodes(graph)
-
-    _walk_graph(ir_model.graph)
-    for func in ir_model.functions.values():
-        _walk_nodes(func)
-    return total
+    return graph_bytes(ir_model.graph) + sum(
+        graph_bytes(fn.graph) for fn in ir_model.functions.values()
+    )
 
 
-def _collect_qarray_state_inputs(model: eqx.Module, jax2onnx: Any) -> list[Any]:
+def _collect_qarray_state_inputs(
+    model: eqx.Module, jax2onnx: Any, *, optimize_w4: bool
+) -> list[Any]:
     seen_ids: set[int] = set()
     state_inputs: list[Any] = []
     for key_path, leaf in jtu.tree_leaves_with_path(model, is_leaf=is_qarray):
@@ -109,103 +99,120 @@ def _collect_qarray_state_inputs(model: eqx.Module, jax2onnx: Any) -> list[Any]:
             if arr_id in seen_ids:
                 continue
             seen_ids.add(arr_id)
+            # Only the exporter can prove the dense kernel has one consumer.
+            allow_repack = (
+                optimize_w4
+                and leaf.values.ndim == 2
+                and leaf.values.dtype.name in ("int4", "uint4")
+            )
             state_inputs.append(
                 jax2onnx.StateInput(
                     leaf.values,
                     name=f"mx_q_{len(state_inputs)}",
                     metadata={"meristax.path": tensor_name(key_path)},
                     overridable=False,
+                    **({"allow_layout_change": True} if allow_repack else {}),
                 )
             )
     return state_inputs
 
 
-def _unsigned_activation_codes[M: eqx.Module](model: M) -> M:
-    """Give signed 8-bit static activation quantizers unsigned codes on the same grid.
+@jax.jit
+def _shift_int8(codes: jax.Array) -> jax.Array:
+    return (codes.astype(jnp.int16) + 128).astype(jnp.uint8)
 
-    ONNX Runtime keeps a signed activation in floating point as soon as two
-    operators read it, and fuses an unsigned one. Shifting the codes and the
-    zero point by 128 leaves every dequantized value unchanged.
-    """
+
+@jax.jit
+def _constant_weight(weight: Any) -> jax.Array:
+    """Freeze a nonportable constant using the ordinary Lignax decoder."""
+    import lignax.export_ops
+
+    with lignax.export_ops.lowering_context(mode="default"):
+        return weight.dequantize()
+
+
+def _prepare_codes[M: eqx.Module](model: M, profile: OnnxProfileName) -> M:
+    """Select a representation for each grid without changing the caller's model."""
+    if profile == "onnx_qdq":
+        return model
     import lignax
 
-    def to_unsigned(node: Any) -> Any:
-        if not is_static_quantizer(node):
+    # A decoded constant depends on the whole QArray. Only conversion of
+    # the codes can be shared across uses with different scales or offsets.
+    converted: dict[int, jax.Array] = {}
+
+    def prepare(node: Any) -> Any:
+        if not isinstance(node, (lignax.QArray, lignax.StaticQuantizer)):
             return node
-        encoding = node.spec.encoding
+        activation = isinstance(node, lignax.StaticQuantizer)
+        encoding = node.spec.encoding if activation else node.encoding
         fmt = encoding.format
-        if not (
-            isinstance(fmt, lignax.IntFormat)
-            and fmt.bits == 8
-            and fmt.signed
-            and not fmt.narrow
-        ):
-            return node
-        signed_zero_point = (
-            jnp.zeros(node.scale.shape, jnp.int16)
-            if node.zero_point is None
-            else node.zero_point.astype(jnp.int16)
-        )
-        level = dataclasses.replace(encoding.scales[0], symmetric=False)
-        spec = dataclasses.replace(
-            node.spec,
-            encoding=dataclasses.replace(
-                encoding,
-                format=dataclasses.replace(fmt, signed=False),
-                scales=(level, *encoding.scales[1:]),
-            ),
-        )
-        return lignax.StaticQuantizer.from_parts(
-            node.scale, spec, zero_point=(signed_zero_point + 128).astype(jnp.uint8)
-        )
-
-    return jtu.tree_map(to_unsigned, model, is_leaf=is_static_quantizer)
-
-
-def _unsigned_weight_codes[M: eqx.Module](model: M) -> M:
-    """Give signed 8-bit weights unsigned codes on the same grid.
-
-    On x86 CPUs without VNNI, ONNX Runtime adds the products of unsigned
-    activations and signed weights in 16 bits, and large sums saturate. Its
-    session entry ``session.x64quantprecision`` avoids that for weights that are
-    constants of the graph, not for one that a loop body receives. Unsigned
-    weights are multiplied exactly on every CPU. Shifting the codes and the
-    zero point by 128 leaves every dequantized value unchanged.
-    """
-    import lignax
-
-    # Layers that share a kernel keep sharing it, so the file stores it once.
-    converted: dict[int, Any] = {}
-
-    def to_unsigned(node: Any) -> Any:
-        if not is_qarray(node) or node.values is None:
-            return node
-        encoding = node.encoding
-        fmt = encoding.format
-        if not (isinstance(fmt, lignax.IntFormat) and fmt.bits == 8 and fmt.signed):
-            return node
-        if id(node.values) not in converted:
-            signed_zero_point = (
-                jnp.zeros(node.scale.shape, jnp.int16)
+        if profile == "plain_onnx":
+            if activation:
+                return node
+            if not isinstance(fmt, lignax.IntFormat) or node.scale.dtype != jnp.float32:
+                if id(node) not in converted:
+                    converted[id(node)] = _constant_weight(node)
+                return converted[id(node)]
+            if fmt.bits > 4:
+                return node
+            # Even at opset 21 ORT CPU lacks an INT4/UINT4 Identity kernel.
+            # Widen integer storage without requantizing or expanding to FP32.
+            wide = dataclasses.replace(fmt, bits=8)
+            # Grouped rows describe sub-byte packing only.
+            encoding = dataclasses.replace(encoding, format=wide, row_ndim=1)
+            zero = (
+                None
                 if node.zero_point is None
-                else node.zero_point.astype(jnp.int16)
+                else node.zero_point.astype(wide.native_dtype)
             )
+        else:
+            # U8 allows more activation fusions and avoids saturated U8 x S8
+            # pair sums on x86 CPUs without VNNI, including in loop bodies.
+            if not (
+                isinstance(fmt, lignax.IntFormat)
+                and fmt.bits == 8
+                and fmt.signed
+                and not (activation and fmt.narrow)
+            ):
+                return node
             level = dataclasses.replace(encoding.scales[0], symmetric=False)
-            converted[id(node.values)] = lignax.QArray.from_parts(
-                (node.values.astype(jnp.int16) + 128).astype(jnp.uint8),
-                node.scale,
-                dataclasses.replace(
-                    encoding,
-                    format=dataclasses.replace(fmt, signed=False, narrow=False),
-                    scales=(level, *encoding.scales[1:]),
-                ),
-                zero_point=(signed_zero_point + 128).astype(jnp.uint8),
-                global_scale=node.global_scale,
-                compute_dtype=node.compute_dtype,
+            encoding = dataclasses.replace(
+                encoding,
+                format=dataclasses.replace(fmt, signed=False, narrow=False),
+                scales=(level, *encoding.scales[1:]),
             )
-        return converted[id(node.values)]
+            zero = (
+                jnp.full_like(node.scale, 128, dtype=jnp.uint8)
+                if node.zero_point is None
+                else _shift_int8(node.zero_point)
+            )
+            if activation:
+                # The calibrated scale is fixed. Its original initializer can
+                # require symmetric codes, which the shifted grid no longer has.
+                spec = dataclasses.replace(
+                    node.spec, encoding=encoding, range=lignax.fixed
+                )
+                return lignax.StaticQuantizer.from_parts(
+                    node.scale, spec, zero_point=zero
+                )
+        key = id(node.values)
+        if key not in converted:
+            converted[key] = (
+                _shift_int8(node.values)
+                if profile == "ort_cpu"
+                else node.values.astype(encoding.format.native_dtype)
+            )
+        return lignax.QArray.from_parts(
+            converted[key],
+            node.scale,
+            encoding,
+            zero_point=zero,
+            global_scale=node.global_scale,
+            compute_dtype=node.compute_dtype,
+        )
 
-    return jtu.tree_map(to_unsigned, model, is_leaf=is_qarray)
+    return jtu.tree_map(prepare, model, is_leaf=is_quantized_leaf)
 
 
 def _insert_zeros(x: jax.Array, stride: tuple[int, ...]) -> jax.Array:
@@ -244,9 +251,8 @@ class _ZeroInserted(ActQuantized):
 def _as_convolution(layer: eqx.nn.ConvTranspose) -> eqx.nn.Conv | None:
     """Return the convolution that ``layer`` applies to its zero-filled input.
 
-    ``"SAME"`` padding depends on the stride and circular padding wraps the
-    input, so those layers have no such convolution here; neither has one whose
-    padding crops the zero-filled input.
+    ``"SAME"`` and ``"SAME_LOWER"`` depend on the stride. This rewrite handles
+    ``"VALID"`` and explicit zero padding that leaves the expanded input intact.
     """
     if layer.padding_mode != "ZEROS":
         return None
@@ -265,7 +271,10 @@ def _as_convolution(layer: eqx.nn.ConvTranspose) -> eqx.nn.Conv | None:
     )
     if any(amount < 0 for pair in padding for amount in pair):
         return None
-    conv = eqx.nn.Conv(
+    # Only the convolution layout is needed. A concrete constructor would
+    # initialize a second full kernel just to discard it.
+    conv = eqx.filter_eval_shape(
+        eqx.nn.Conv,
         layer.num_spatial_dims,
         layer.in_channels,
         layer.out_channels,
@@ -300,9 +309,16 @@ def _integer_transposed_convolutions[M: eqx.Module](model: M) -> M:
         if type(node) is not ActQuantized:
             return node
         layer = node.layer
+        # Subclasses can change the call or the padding calculation.
+        if type(layer) not in (
+            eqx.nn.ConvTranspose,
+            eqx.nn.ConvTranspose1d,
+            eqx.nn.ConvTranspose2d,
+            eqx.nn.ConvTranspose3d,
+        ):
+            return node
         if not (
-            isinstance(layer, eqx.nn.ConvTranspose)
-            and is_qarray(layer.weight)
+            is_qarray(layer.weight)
             and is_static_quantizer(node.quantizer)
             and is_static_quantizer(node.output_quantizer)
         ):
@@ -329,17 +345,23 @@ def export_onnx(
     input_names: Sequence[str] | None = None,
     output_names: Sequence[str] | None = None,
     model_name: str | None = None,
+    optimize_w4: bool = False,
     **to_onnx_kwargs: Any,
 ) -> Any:
     """Trace *fn(model, *inputs)* to ONNX, returning a ``ModelProto`` or written ``Path``.
 
-    Pure-float models never import ``lignax``. Quantized models under
-    ``mode="qdq"`` lift deduplicated non-empty ``QArray.values`` via
-    ``jax2onnx.StateInput(..., overridable=False)`` so scales fold into 0D/1D
+    Pure-float models never import ``lignax``. Plain export widens sub-byte
+    integer codes to eight bits and freezes noninteger weights or weights
+    with non-FP32 scales at their compute dtype. The file can grow accordingly.
+    Quantized models under ``mode="qdq"`` lift deduplicated non-empty ``QArray.values`` via
+    ``jax2onnx.StateInput(..., overridable=False)`` so scales fold into
     constants while weights remain un-folded ``DequantizeLinear`` inputs.
-    ``profile="ort_cpu"`` exports signed 8-bit static activations with unsigned
-    codes on the same grid, which ONNX Runtime fuses whatever reads them, and
-    signed 8-bit weights likewise, which it multiplies exactly on every CPU.
+    ``profile="ort_cpu"`` represents signed 8-bit weights and full-range static
+    activations on the same grid with unsigned codes. This allows more fusions
+    and avoids saturated pair sums on x86 CPUs without VNNI.
+    With this profile, set ``optimize_w4=True`` to permit jax2onnx to repack fixed
+    four-bit matrices in a layout eligible for ONNX Runtime's MatMulNBits fusion.
+    The default preserves the orientation of four-bit matrices.
     """
     if profile not in ("auto", "plain_onnx", "onnx_qdq", "ort_cpu"):
         raise ValueError(
@@ -347,6 +369,10 @@ def export_onnx(
         )
     if type(opset) is not int or opset < 1:
         raise ValueError(f"opset must be a positive int, got {opset!r}.")
+    if type(optimize_w4) is not bool or (optimize_w4 and profile != "ort_cpu"):
+        raise ValueError(
+            "optimize_w4 must be a bool and requires profile='ort_cpu' when enabled."
+        )
     if type(external_data_threshold) is not int or external_data_threshold <= 0:
         raise ValueError(
             f"external_data_threshold must be a positive int, got {external_data_threshold!r}."
@@ -357,38 +383,27 @@ def export_onnx(
         )
 
     jax2onnx, _onnx, onnx_ir = _import_onnx_deps()
-    from jax2onnx.plugins import plugin_system
-
-    plugin_system.import_all_plugins()
-    has_qdq_plugins = (
-        "lignax.dequantize_linear" in plugin_system.PLUGIN_REGISTRY
-        and "lignax.quantize_dequantize_linear" in plugin_system.PLUGIN_REGISTRY
-    )
-
     quantized = has_quantized_nodes(model)
+    has_qdq_plugins = False
+    if quantized and profile != "plain_onnx":
+        from jax2onnx.plugins import plugin_system
+
+        plugin_system.import_all_plugins()
+        has_qdq_plugins = (
+            "lignax.dequantize_linear" in plugin_system.PLUGIN_REGISTRY
+            and "lignax.quantize_dequantize_linear" in plugin_system.PLUGIN_REGISTRY
+        )
+
     resolved_profile: OnnxProfileName
     if profile == "auto":
-        if quantized:
-            qdq_report = validate_onnx_profile(
-                model, "onnx_qdq", opset=opset, allow_unconverted=False
-            )
-            if qdq_report.ok and has_qdq_plugins:
-                resolved_profile = "onnx_qdq"
-            else:
-                resolved_profile = "plain_onnx"
-                validate_onnx_profile(
-                    model, "plain_onnx", opset=opset, allow_unconverted=False
-                ).raise_for_issues()
-        else:
-            resolved_profile = "plain_onnx"
-            validate_onnx_profile(
-                model, "plain_onnx", opset=opset, allow_unconverted=False
-            ).raise_for_issues()
+        resolved_profile = "onnx_qdq" if has_qdq_plugins else "plain_onnx"
     else:
         resolved_profile = profile
-        validate_onnx_profile(
-            model, resolved_profile, opset=opset, allow_unconverted=False
-        ).raise_for_issues()
+    report = validate_onnx_profile(model, resolved_profile, opset=opset)
+    if profile == "auto" and resolved_profile == "onnx_qdq" and not report.ok:
+        resolved_profile = "plain_onnx"
+        report = validate_onnx_profile(model, resolved_profile, opset=opset)
+    report.raise_for_issues()
 
     lowering_mode = "plain_onnx" if resolved_profile == "plain_onnx" else "qdq"
     if lowering_mode == "qdq" and quantized and not has_qdq_plugins:
@@ -397,6 +412,16 @@ def export_onnx(
             "'lignax.dequantize_linear' and 'lignax.quantize_dequantize_linear', "
             "which are not registered in jax2onnx.plugins.plugin_system.PLUGIN_REGISTRY; "
             "pass profile='plain_onnx' or install a jax2onnx version with lignax Q/DQ support."
+        )
+
+    if (
+        optimize_w4
+        and "allow_layout_change"
+        not in inspect.signature(jax2onnx.StateInput).parameters
+    ):
+        raise RuntimeError(
+            "optimize_w4 requires a jax2onnx build with StateInput(allow_layout_change=...). "
+            "Install a compatible build or disable optimize_w4."
         )
 
     trace_kwargs: dict[str, Any] = dict(to_onnx_kwargs)
@@ -408,19 +433,16 @@ def export_onnx(
     lowering: contextlib.AbstractContextManager[Any] = contextlib.nullcontext()
     if not quantized:
         traced_fn: Any = jtu.Partial(fn, model)
-        state_inputs: list[Any] | None = None
     else:
         import lignax
 
-        traced_model = (
-            _unsigned_weight_codes(
-                _integer_transposed_convolutions(_unsigned_activation_codes(model))
-            )
-            if resolved_profile == "ort_cpu"
-            else model
-        )
+        traced_model = _prepare_codes(model, resolved_profile)
+        if resolved_profile == "ort_cpu":
+            traced_model = _integer_transposed_convolutions(traced_model)
         state_inputs = (
-            _collect_qarray_state_inputs(traced_model, jax2onnx)
+            _collect_qarray_state_inputs(
+                traced_model, jax2onnx, optimize_w4=optimize_w4
+            )
             if lowering_mode == "qdq"
             else None
         )
@@ -465,6 +487,8 @@ def export_onnx(
     ir_model.metadata_props["meristax.onnx.profile"] = resolved_profile
     ir_model.metadata_props["meristax.onnx.lowering_mode"] = lowering_mode
     ir_model.metadata_props["meristax.onnx.opset"] = str(opset)
+    if optimize_w4:
+        ir_model.metadata_props["meristax.onnx.optimize_w4"] = "true"
     if quantized:
         import lignax
 
@@ -512,8 +536,9 @@ def export_onnx(
             else:
                 ir_model.metadata_props.pop("meristax.onnx.external_data_file", None)
                 onnx_ir.save(ir_model, staged_onnx)
-                data_dest.unlink(missing_ok=True)
             os.replace(staged_onnx, dest)
+            if not has_external_payload:
+                data_dest.unlink(missing_ok=True)
     else:
         with atomic_file(dest) as tmp_path:
             onnx_ir.save(ir_model, tmp_path)

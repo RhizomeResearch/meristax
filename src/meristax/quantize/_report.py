@@ -61,37 +61,13 @@ def _to_finite_json(obj: Any, where: str) -> Any:
     raise TypeError(f"{where} has type {type(obj).__name__}, which JSON cannot hold.")
 
 
-def _health(leaves: list[Any]) -> dict[str, Any]:
-    return lignax.quantizer_health(leaves, include_qarray=True)
-
-
-_jitted_health = jax.jit(_health)
-
-
 def audit_health(model: Any) -> dict[str, Any]:
     """Return ``lignax`` quantizer health of *model*, weights included, as Python scalars.
 
     Raises:
         ValueError: If a scale is not finite, or a quantized leaf is inconsistent.
     """
-    leaves = {
-        path: leaf
-        for _, path, leaf, _ in lignax.paths.iter_tree_leaves(model)
-        if lignax.paths.is_atomic_node(leaf)
-    }
-    for path, leaf in leaves.items():
-        lignax.validate_node_integrity(leaf, path=path)
-    # On CUDA, a program that reads 2-bit codes and reduces them can miscount.
-    has_2_bit_codes = any(
-        isinstance(leaf, lignax.QArray) and leaf.encoding.format.bits == 2
-        for leaf in leaves.values()
-    )
-    measure = _health if has_2_bit_codes else _jitted_health
-    health = jax.device_get(measure(list(leaves.values())))
-    paths = list(leaves)
-    health["per_leaf"] = {
-        paths[int(index)]: entry for index, entry in health["per_leaf"].items()
-    }
+    health = lignax.quantizer_health_host(model, include_qarray=True)
     if health["nonfinite_scale_count"]:
         broken = [
             path
@@ -103,7 +79,7 @@ def audit_health(model: Any) -> dict[str, Any]:
             "values they were made from are not."
         )
 
-    return jax.tree.map(lambda value: value.item(), health)
+    return health
 
 
 __all__ = [

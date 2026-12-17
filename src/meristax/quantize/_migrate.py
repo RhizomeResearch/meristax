@@ -101,60 +101,80 @@ def _is_dominated(stats: InputStats, shift: np.ndarray) -> bool:
     The spread is the root mean square distance of the input vectors from their mean.
     """
     count = num_input_vectors(stats)
-    mean_square = np.diagonal(np.asarray(stats.xxt)) / count
-    variance = np.sum(mean_square - np.square(np.asarray(stats.x_sum) / count))
-    return bool(np.linalg.norm(shift) > 10 * np.sqrt(max(variance, 0)))
-
-
-def _rescale_site(site: SiteInputStats, scale: np.ndarray) -> SiteInputStats:
-    """Return the statistics of ``x / scale`` from those of ``x``."""
-
-    def _divide(values: Any, divisor: np.ndarray = scale) -> np.ndarray | None:
-        return None if values is None else np.asarray(values) / divisor
-
-    stats = site.input_stats
-    if stats is not None:
-        stats = replace(
-            stats,
-            xxt=_divide(stats.xxt, np.outer(scale, scale)),
-            x_sum=_divide(stats.x_sum),
-            act_abs_sum=_divide(stats.act_abs_sum),
-        )
-    return replace(
-        site,
-        input_stats=stats,
-        hessian_diag=_divide(site.hessian_diag, np.square(scale)),
-        act_abs_max=_divide(site.act_abs_max),
-        act_min=_divide(site.act_min),
-        act_max=_divide(site.act_max),
+    mean_square = np.diagonal(np.asarray(stats.xxt)).astype(np.float64) / count
+    variance = np.sum(
+        mean_square - np.square(np.asarray(stats.x_sum, np.float64) / count)
+    )
+    return bool(
+        np.linalg.norm(shift.astype(np.float64)) > 10 * np.sqrt(max(variance, 0))
     )
 
 
-def _shift_site(site: SiteInputStats, shift: np.ndarray) -> SiteInputStats:
-    """Return the statistics of ``x - shift``, as far as those of ``x`` determine them."""
-    stats, hessian_diag = site.input_stats, None
+def _transport_site(
+    site: SiteInputStats, scale: np.ndarray, shift: np.ndarray | None
+) -> SiteInputStats:
+    """Transport raw moments directly to (x - shift) / scale, rounding once."""
+    inverse = 1.0 / scale.astype(np.float64)
+    stats = site.input_stats
+    diagonal = site.hessian_diag
     if stats is not None:
         count = num_input_vectors(stats)
-        x_sum = np.asarray(stats.x_sum)
-        # These terms cancel, so they are added in double precision.
-        shift = shift.astype(np.float64)
-        cross = np.outer(x_sum, shift)
-        xxt = np.asarray(stats.xxt) - cross - cross.T + count * np.outer(shift, shift)
+        total = np.asarray(stats.x_sum, np.float64)
+        if shift is not None:
+            shift = shift.astype(np.float64)
+            # Subtract half the quadratic term from each cross term. This keeps
+            # the result symmetric even when the terms nearly cancel.
+            centered = total - 0.5 * count * shift
+            total = total - count * shift
+
+        # A full float64 copy and the outer products can dwarf the model itself.
+        gram = np.asarray(stats.xxt)
+        moved = np.empty_like(gram)
+        rows = max(1, (1 << 17) // scale.size)
+        for start in range(0, scale.size, rows):
+            block = slice(start, start + rows)
+            values = gram[block]
+            if shift is not None:
+                cross = np.outer(centered[block], shift)
+                cross += np.outer(shift[block], centered)
+                values = values - cross
+            np.multiply(values, np.outer(inverse[block], inverse), out=moved[block])
         stats = replace(
             stats,
-            xxt=xxt.astype(np.float32),
-            x_sum=(x_sum - count * shift).astype(np.float32),
-            act_abs_sum=np.zeros_like(x_sum),
+            xxt=moved,
+            x_sum=(total * inverse).astype(np.float32),
+            act_abs_sum=(
+                np.zeros_like(stats.act_abs_sum)
+                if shift is not None
+                else (np.asarray(stats.act_abs_sum) * inverse).astype(np.float32)
+            ),
         )
-        if site.hessian_diag is not None:
-            hessian_diag = (np.diagonal(xxt) / count).astype(np.float32)
-    return SiteInputStats(
+        if shift is not None and diagonal is not None:
+            diagonal = np.diagonal(moved) / count
+    elif shift is not None:
+        diagonal = None
+
+    if shift is not None:
+        return SiteInputStats(
+            stats, diagonal, None, None, None, act_abs_mean_valid=False
+        )
+
+    def _divide(values: Any) -> np.ndarray | None:
+        return (
+            None
+            if values is None
+            else (np.asarray(values) * inverse).astype(np.float32)
+        )
+
+    return replace(
+        site,
         input_stats=stats,
-        hessian_diag=hessian_diag,
-        act_abs_max=None,
-        act_min=None,
-        act_max=None,
-        act_abs_mean_valid=False,
+        hessian_diag=None
+        if diagonal is None
+        else (np.asarray(diagonal) * inverse**2).astype(np.float32),
+        act_abs_max=_divide(site.act_abs_max),
+        act_min=_divide(site.act_min),
+        act_max=_divide(site.act_max),
     )
 
 
@@ -220,8 +240,13 @@ def transport_input_stats(
         site = stats.sites[path]
         key = (id(site), scale.tobytes(), None if shift is None else shift.tobytes())
         if key not in moved:
-            unshifted = site if shift is None else _shift_site(site, shift)
-            moved[key] = _rescale_site(unshifted, scale)
+            try:
+                with np.errstate(over="raise", invalid="raise"):
+                    moved[key] = _transport_site(site, scale, shift)
+            except FloatingPointError as exc:
+                raise ValueError(
+                    f"The transformed statistics of {path!r} do not fit in float32."
+                ) from exc
         sites[path] = moved[key]
         if shift is not None:
             shifted.append(path)
@@ -358,6 +383,14 @@ class _Rescaling:
 # --- Choice of the scales --------------------------------------------------------------
 
 
+@jax.jit
+def _channel_peaks(weights: Sequence[jax.Array]) -> jax.Array:
+    return functools.reduce(
+        jnp.maximum,
+        (jnp.max(jnp.abs(w), axis=(0, *range(2, w.ndim))) for w in weights),
+    )
+
+
 def _smoothquant_scale(
     weights: Sequence[jax.Array], act_abs_max: np.ndarray, alpha: float
 ) -> np.ndarray:
@@ -366,12 +399,16 @@ def _smoothquant_scale(
     SmoothQuant, Eq. 4 (arXiv:2211.10438), with the maximum over all weights that read the
     channel. Channels that are always zero keep their scale.
     """
-    weight_abs_max = functools.reduce(
-        jnp.maximum,
-        [jnp.max(jnp.abs(w), axis=(0, *range(2, w.ndim))) for w in weights],
+    # Only the reduced channel vector crosses to the host. A dead input or
+    # a column that no weight reads has no range to balance.
+    peaks = np.asarray(_channel_peaks(weights), np.float64)
+    magnitudes = act_abs_max.astype(np.float64)
+    return np.divide(
+        magnitudes**alpha,
+        peaks ** (1 - alpha),
+        where=(magnitudes > 0) & (peaks > 0),
+        out=np.ones_like(peaks),
     )
-    scale = act_abs_max**alpha / weight_abs_max ** (1 - alpha)
-    return np.array(jnp.where(act_abs_max > 0, scale, 1))
 
 
 def _repq_scale_and_shift(
@@ -385,7 +422,9 @@ def _repq_scale_and_shift(
     the full range here and ``z`` is not rounded. Ranges include zero, like those of every
     asymmetric quantizer, which also bounds the zero points of nearly constant channels.
     """
-    low, high = np.minimum(low, 0), np.maximum(high, 0)
+    # A range spanning both signs can exceed float32 before normalization.
+    low = np.minimum(low.astype(np.float64), 0)
+    high = np.maximum(high.astype(np.float64), 0)
     span = high - low
     active = span > 0
     if not np.any(active):
@@ -428,8 +467,8 @@ def _awq_scale(
     upstream_spec: lignax.QSpec | None,
     rows: tuple[int, int] | None,
     config: MigrationConfig,
-) -> jax.Array:
-    """Return the power of the mean input magnitudes that quantizes the weights best.
+) -> tuple[jax.Array, jax.Array]:
+    """Return the best scale and whether every candidate had finite error.
 
     AWQ, Eqs. 4 and 5 (arXiv:2306.00978): ``scale = mean|X|**gamma``, normalized to a
     geometric mean of 1, with a grid search over ``gamma``. The error of the linear outputs
@@ -465,7 +504,8 @@ def _awq_scale(
         return error
 
     gammas = jnp.arange(config.num_grid) / (config.num_grid - 1)
-    return _raw_scale(gammas[jnp.argmin(jax.lax.map(_error, gammas))])
+    errors = jax.lax.map(_error, gammas)
+    return _raw_scale(gammas[jnp.argmin(errors)]), jnp.all(jnp.isfinite(errors))
 
 
 # --- Migration ----------------------------------------------------------------------------
@@ -550,7 +590,7 @@ class _Migration:
         if (upstream_path := self._quantized_upstream(bridge)) is not None:
             upstream = self.pending.weight(upstream_path), self._hessian(upstream_path)
             upstream_spec = self.specs[upstream_path]
-        scale = _awq_scale(
+        result = _awq_scale(
             weights,
             hessians=tuple(self._hessian(path) for path in paths),
             specs=tuple(self.specs[path] for path in paths),
@@ -560,13 +600,23 @@ class _Migration:
             rows=bridge.rows,
             config=self.config,
         )
-        return np.array(scale), None
+        scale, finite = jax.device_get(result)
+        if not finite:
+            raise ValueError(
+                f"AWQ output errors are not finite at {bridge.upstream_path!r}. "
+                "Check the weights and calibration data or narrow the scale bounds."
+            )
+        return scale, None
 
     def migrate(self, bridge: ScaleBridge) -> BridgeMigrationEntry:
         """Move the scales, and the shift if any, of one bridge."""
         raw_scale, shift = self.choose(bridge)
         scale = np.clip(raw_scale, self.config.scale_min, self.config.scale_max)
-        self.pending.fold(bridge, scale, shift)
+        self.pending.fold(
+            bridge,
+            scale.astype(np.float32, copy=False),
+            None if shift is None else shift.astype(np.float32, copy=False),
+        )
         return replace(
             bridge.entry(),
             status="migrated",

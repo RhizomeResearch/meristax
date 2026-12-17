@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 
 from meristax.core.layers import ActQuantized
+from meristax.core.layers._apply import _apply_linear
 from meristax.core.layers._quantize import _apply_act_quant
 from meristax.multimodal.models.embeddinggemma2.audio import ClippableLinear
 from meristax.quantize._collector_rt import u64_to_int
@@ -138,8 +139,8 @@ def batches() -> list[jax.Array]:
     ("kwargs", "num_waves"),
     [
         ({}, 1),
-        # Nine groups of weights, each with one matrix and six vectors. Four fit at once.
-        ({"max_stats_device_bytes": 4 * 4 * _DIM * (_DIM + 6)}, 3),
+        # Nine groups of weights, each with one matrix, six vectors and six counters.
+        ({"max_stats_device_bytes": 4 * (6 * 8 + 4 * _DIM * (_DIM + 6))}, 3),
         # One wave for each of the four blocks, and one for the projection between them.
         ({"device": jax.devices()[0]}, 5),
         # The two groups of each block no longer fit together.
@@ -148,6 +149,7 @@ def batches() -> list[jax.Array]:
     ],
     ids=["one_pass", "waves", "blocks", "waves_in_blocks", "chunks"],
 )
+@jax.default_matmul_precision("highest")
 def test_statistics_match_their_definition_however_they_are_collected(
     kwargs: dict[str, Any],
     num_waves: int,
@@ -171,6 +173,7 @@ def test_statistics_match_their_definition_however_they_are_collected(
     assert f"13 of 13 weights observed in {num_waves} waves" in bundle.report.summary()
 
 
+@jax.default_matmul_precision("highest")
 def test_only_requested_statistics_of_planned_weights_are_returned(
     model: _Model, batches: list[jax.Array]
 ):
@@ -188,6 +191,7 @@ def test_only_requested_statistics_of_planned_weights_are_returned(
     assert bundle.stats_requested == {"hessian_diag"}
 
 
+@jax.default_matmul_precision("highest")
 def test_activation_wrappers_change_neither_paths_nor_statistics(
     model: _Model, batches: list[jax.Array]
 ):
@@ -287,6 +291,19 @@ def test_conv_statistics_relate_folded_weights_to_outputs():
         weight = np.asarray(weight, dtype=np.float64)
         assert np.linalg.matrix_rank(weight) == features
         hessian = np.asarray(stats.input_stats.hessian())
+        if (
+            isinstance(layer, transposed)
+            and layer.kernel_size == (2, 2)
+            and layer.stride == (2, 2)
+        ):
+            # Zero insertion leaves each output phase with one tap per
+            # channel. Pooling all four phases recovers a full-rank Gram.
+            assert np.linalg.matrix_rank(hessian) == features
+            assert np.isfinite(np.linalg.cond(hessian))
+            off_phase = (
+                np.arange(features)[:, None] % 4 != np.arange(features)[None, :] % 4
+            )
+            np.testing.assert_array_equal(hessian[off_phase], 0)
         np.testing.assert_allclose(
             weight @ hessian @ weight.T, y.T @ y / len(y), atol=1e-5, err_msg=str(layer)
         )
@@ -367,6 +384,23 @@ def test_nested_vmaps_observe_every_vector_once():
     assert bundle.report.sites["proj.weight"].macs_per_example == 15 * 12
 
 
+def test_shared_statistics_account_for_repeated_inputs(model: _Model):
+    def forward(block, x, y):
+        return block.proj(
+            block.q(x) + block.q(y) + block.q(x) + block.k(y) + block.k(x) + block.k(y)
+        )
+
+    x, y = normal(3, _DIM), normal(3, _DIM, seed=2)
+    bundle = collect_input_stats(
+        model.first[0],
+        jax.vmap(forward, in_axes=(None, 0, 0)),
+        [(x, y)],
+        stats=_ALL_STATS,
+    )
+    _assert_describes(bundle.sites["q.weight"], np.concatenate([x, y, x]))
+    _assert_describes(bundle.sites["k.weight"], np.concatenate([y, x, y]))
+
+
 class _Masked(eqx.Module):
     """Hide padding tokens from whatever observes the input of the projection."""
 
@@ -379,10 +413,12 @@ class _Masked(eqx.Module):
         return jax.vmap(self.proj)(x)
 
 
-def test_masked_tokens_are_left_out():
+@pytest.mark.parametrize("lengths", [(4, 2), (6, 6)])
+def test_masked_tokens_are_left_out(lengths):
     model = _Masked(random_module(partial(eqx.nn.Linear, 4, 3)))
     x = np.array(normal(2, 6, 4))
-    valid = np.arange(6) < np.asarray([[4], [2]])
+    valid = np.arange(6) < np.asarray(lengths)[:, None]
+    x[:, 0] = 0
     x[~valid] = np.nan
     bundle = collect_input_stats(
         model,
@@ -391,17 +427,55 @@ def test_masked_tokens_are_left_out():
         stats=_ALL_STATS,
     )
     _assert_describes(bundle.sites["proj.weight"], x[valid])
-    assert bundle.report.sites["proj.weight"].valid_mask_active
+    report = bundle.report.sites["proj.weight"]
+    assert report.valid_mask_active
+    assert report.excluded_rows == (~valid).sum()
+    assert report.zero_row_fraction == pytest.approx(2 / valid.sum())
+
+
+@pytest.mark.parametrize("sharing", ["always", "never", "first_batch"])
+@pytest.mark.parametrize("batched", [True, False])
+def test_shared_inputs_must_use_the_same_valid_tokens(sharing: str, batched: bool):
+    model = tuple(
+        _Masked(random_module(partial(eqx.nn.Linear, 4, 3))) for _ in range(2)
+    )
+    x = normal(6, 4)
+    valid = jnp.arange(6) < 3
+
+    def forward(pair, x, valid):
+        shared = sharing == "always" or (sharing == "first_batch" and len(x) == 6)
+        other = valid if shared else ~valid
+        if batched:
+            return _apply_linear(
+                pair[0].proj, x, valid_mask=valid[:, None]
+            ) + _apply_linear(pair[1].proj, x, valid_mask=other[:, None])
+        return pair[0](x, valid[:, None]) + pair[1](x, other[:, None])
+
+    batches = [(x, valid), (x[2:5], valid[2:5])]
+    bundle = collect_input_stats(model, forward, batches, stats=_ALL_STATS)
+    a, b = bundle.sites.values()
+    assert (a is b) == (sharing == "always")
+    _assert_describes(a, np.concatenate([x[:3], x[2:3]]))
+    first = x[3:] if sharing == "never" else x[:3]
+    last = x[2:3] if sharing == "always" else x[3:5]
+    _assert_describes(b, np.concatenate([first, last]))
+
+    if sharing == "first_batch":
+        source = iter(batches) if batched else lambda: batches
+        with pytest.raises(ValueError, match="Shared inputs.*list or tuple"):
+            collect_input_stats(model, forward, source)
 
 
 def test_patches_that_cover_a_masked_position_are_left_out():
     conv = random_module(partial(eqx.nn.Conv1d, 1, 1, 2, padding=[(1, 0)]))
-    reducer = InputReducer(2, True, 1 << 20, PatchLayout.of(conv))
+    reducer = InputReducer(
+        2, frozenset({"hessian_full"}), 1 << 20, PatchLayout.of(conv)
+    )
     x = jnp.asarray([[[1.0, 2.0, 3.0, 4.0]]])
     sums = reducer.observe(x, jnp.asarray([[True, True, False, True]]))
     # Patches are (0, 1), (1, 2), (2, 3) and (3, 4).
     np.testing.assert_array_equal(sums.gram, [[1, 2], [2, 5]])
-    np.testing.assert_array_equal(u64_to_int(sums.counts), [2, 0, 0, 2])
+    np.testing.assert_array_equal(u64_to_int(sums.counts), [2, 0, 0, 2, 2, 0])
 
 
 def test_deq_cells_are_observed_at_their_fixed_point():
@@ -430,6 +504,14 @@ def test_nonfinite_inputs_are_rejected(value: float):
         collect_input_stats(linear, _forward, [x])
 
 
+@pytest.mark.parametrize("statistic", ["hessian_full", "hessian_diag"])
+def test_finite_inputs_can_overflow_their_second_moments(statistic: str):
+    linear = random_module(partial(eqx.nn.Linear, 4, 2))
+    x = jnp.full((4, 4), 1e19, dtype=jnp.float32)
+    with pytest.raises(ValueError, match="moments of 'weight' overflow float32"):
+        collect_input_stats(linear, _forward, [x], stats=(statistic,))
+
+
 def test_padding_is_suspected_if_many_vectors_are_zero(log_messages: list[str]):
     linear = random_module(partial(eqx.nn.Linear, 4, 2))
     x = jnp.ones((10, 4)).at[:4].set(0)
@@ -455,8 +537,9 @@ def test_weights_that_never_run_are_left_out_only_if_allowed():
 def test_single_use_batches_suffice_for_one_pass_only(
     model: _Model, batches: list[jax.Array]
 ):
+    batches = [batches[0], batches[1][:2]]
     bundle = collect_input_stats(model, _forward, iter(batches), stats=("act_abs_max",))
-    assert bundle.report.sites["middle.weight"].sample_count == 30
+    assert bundle.report.sites["middle.weight"].sample_count == 25
     for kwargs in ({"max_stats_device_bytes": 1}, {"device": jax.devices()[0]}):
         with pytest.raises(ValueError, match="single-use iterator"):
             collect_input_stats(model, _forward, iter(batches), **kwargs)
@@ -501,7 +584,7 @@ def _visit(
         calls.append(set(sites))
         return visit(model, sites)
 
-    model, _ = visit_input_stats(
+    model, _, _ = visit_input_stats(
         model,
         fn,
         batches,
@@ -520,10 +603,23 @@ def _quantize(model: _Model, sites: Mapping[str, ObservedSite]) -> dict[str, Any
     return {path: lignax.quantize(node_at(model, path), spec) for path in sites}
 
 
+@jax.default_matmul_precision("highest")
 def test_later_statistics_include_the_effect_of_new_values(
     model: _Model, batches: list[jax.Array]
 ):
-    quantized, observed, calls = _visit(model, batches, _quantize, dual_stream=True)
+    # The per-stream second moments cannot reveal a row permutation,
+    # but the cross moments must still pair the same observations.
+    class ShufflingBatches(list):
+        reverse_rows = False
+
+        def __iter__(self):
+            self.reverse_rows = not self.reverse_rows
+            for batch in super().__iter__():
+                yield batch[::-1] if self.reverse_rows else batch
+
+    quantized, observed, calls = _visit(
+        model, ShufflingBatches(batches), _quantize, dual_stream=True
+    )
     # Two streams are compared again after each layer of a block, in execution order.
     assert calls == [
         {f"{stack}.{k}.{layer}.weight" for layer in layers}
@@ -574,6 +670,7 @@ def test_later_statistics_include_the_effect_of_new_values(
     ],
     ids=["not_a_trunk", "cache_too_small", "disabled"],
 )
+@jax.default_matmul_precision("highest")
 def test_weights_outside_of_streamed_blocks_use_the_whole_model(
     kwargs: dict[str, Any],
     mode: str,
@@ -625,13 +722,17 @@ def test_paired_streams_are_compared_chunk_by_chunk():
     rng = np.random.default_rng(0)
     x, reference = rng.normal(size=(2, 23, 5)).astype(np.float32)
     valid = np.arange(23) % 4 != 1
-    reducer = InputReducer(5, True, chunk_bytes=4 * 5 * 7)
-    sums = reducer.observe(*map(jnp.asarray, (x, valid, reference)))
+    reducer = InputReducer(5, frozenset({"hessian_full"}), chunk_bytes=4 * 5 * 7)
+    sums = reducer.observe(*map(jnp.asarray, (x, valid, reference, valid)))
     used, others = x[valid], reference[valid]
     np.testing.assert_allclose(sums.gram, used.T @ used, rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(sums.cross, used.T @ (others - used), atol=1e-4)
     np.testing.assert_allclose(sums.reference_sum, others.sum(0), atol=1e-5)
-    np.testing.assert_array_equal(u64_to_int(sums.counts), [17, 0, 0, 6])
+    np.testing.assert_array_equal(u64_to_int(sums.counts), [17, 0, 0, 6, 17, 0])
+    different = valid.copy()
+    different[-2:] = ~different[-2:]
+    mismatched = reducer.observe(*map(jnp.asarray, (x, valid, reference, different)))
+    assert u64_to_int(mismatched.counts)[-1] == 2
 
 
 # --- Several devices and processes -----------------------------------------------------------
@@ -675,10 +776,41 @@ if jax.process_count() > 1:
     # The hosts see a different number of examples.
     batch = jnp.asarray(x[:6] if host == 0 else x[6:])
     runs = [(fn, None), (fn, jax.local_devices()[0])]
+
+    def routed(block, x):
+        other = x if len(x) < 8 else 2 * x
+        return jax.vmap(block.fc1)(x) + jax.vmap(block.fc2)(other)
+
+    # Different routing would leave one host waiting for a second reduction.
+    for data, message in (
+        ([batch], "routing differs"),
+        ([batch] if host else [], "failed on host 0" if host else "batches is empty"),
+    ):
+        try:
+            collect_input_stats(model.blocks[0], routed, data)
+        except ValueError as exc:
+            assert message in str(exc), exc
+        else:
+            raise AssertionError(message)
 else:
     assert jax.device_count() == 4
     mesh = jax.make_mesh((4,), ("data",))
     batch = jax.device_put(x, NamedSharding(mesh, P("data")))
+
+    # The scan processes one example at a time even with an explicit data
+    # axis. The gradient at the last output is exactly the example itself.
+    from meristax.quantize._reconstruct import _output_fishers
+    from meristax.quantize._topology import trace_trunk
+
+    with jax.set_mesh(mesh):
+        replica = jax.device_put(model, NamedSharding(mesh, P()))
+        trunk = trace_trunk(replica, fn, batch, "blocks")
+        fisher = _output_fishers(
+            replica, lambda m, x: jnp.sum(fn(m, x) * x), [batch], trunk.calls, rank=4
+        )["blocks.1"]
+        dense = x.T @ x
+        actual = np.diag(fisher.diagonal) + np.asarray(fisher.factor @ fisher.factor.T)
+        np.testing.assert_allclose(actual, dense / np.diag(dense).mean(), atol=1e-5)
 
     @eqx.filter_jit
     def mapped(model, x):

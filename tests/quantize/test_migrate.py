@@ -103,6 +103,7 @@ _MIXED_PLAN = exact_path_plan(
 
 
 @pytest.fixture(scope="module")
+@jax.default_matmul_precision("highest")
 def mixed() -> tuple[_Mixed, list[jax.Array], InputStatsBundle]:
     """A model with uneven channels, batches, and all their input statistics."""
     model = eqx.tree_at(
@@ -147,6 +148,7 @@ def _statuses(report: Any) -> dict[str, str]:
         ("repq_ln", {"norm", "rms", "image_norm"}),
     ],
 )
+@jax.default_matmul_precision("highest")
 def test_migration_keeps_the_function_and_predicts_the_new_statistics(
     mixed: tuple[_Mixed, list[jax.Array], InputStatsBundle],
     method: Any,
@@ -263,6 +265,12 @@ def test_smoothquant_balances_the_largest_inputs_and_weights_of_each_channel():
             model.norm.bias.at[0].set(0.0),
         ),
     )
+    # A channel can be active even when all downstream weights ignore it.
+    model = eqx.tree_at(
+        lambda m: (m.first.weight, m.second.weight),
+        model,
+        replace_fn=lambda w: w.at[:, 2].set(0),
+    )
     batch = normal(16, 8, seed=22)
     rescaled, stats, report = migrate_scales(
         model, _run, [batch], config=MigrationConfig(alpha=0.6, scale_max=50.0)
@@ -271,7 +279,10 @@ def test_smoothquant_balances_the_largest_inputs_and_weights_of_each_channel():
 
     act_max = np.abs(_observed_inputs(_run(model.norm, batch))).max(axis=0)
     weights = np.concatenate([model.first.weight, model.second.weight])
-    scale = act_max**0.6 / np.abs(weights).max(axis=0) ** 0.4
+    width = np.abs(weights).max(axis=0)
+    scale = np.divide(
+        act_max**0.6, width**0.4, where=width > 0, out=np.ones_like(width)
+    )
     scale[0] = 1.0
     assert scale[1] > 50
     scale[1] = 50.0
@@ -346,6 +357,7 @@ def test_repq_ln_matches_its_published_reparameterization():
     assert report.bridges[0].shift_folded
 
 
+@jax.default_matmul_precision("highest")
 def test_repq_ln_keeps_channels_without_spread_from_moving_the_others():
     model = _uneven_normed()
     model = eqx.tree_at(
@@ -417,6 +429,15 @@ def test_awq_picks_the_scale_with_the_least_output_error(quantize_upstream: bool
     np.testing.assert_allclose(rescaled.w3.weight, w3 * candidates[best], rtol=1e-4)
 
 
+def test_awq_rejects_an_overflowing_search_objective():
+    model = eqx.tree_at(
+        lambda m: m.first.weight, _uneven_normed(), replace_fn=lambda w: w * 1e22
+    )
+    plan = exact_path_plan([("first.weight", _W4), ("second.weight", _W4)])
+    with pytest.raises(ValueError, match="AWQ output errors are not finite at 'norm'"):
+        migrate_scales(model, _run, [normal(8, 8)], config="awq", plan=plan)
+
+
 def test_awq_skips_rows_that_share_their_weight_scale_with_others():
     model = random_module(partial(SwiGluFused, 8, hidden_dim=24))
     plan = exact_path_plan(
@@ -429,6 +450,21 @@ def test_awq_skips_rows_that_share_their_weight_scale_with_others():
     assert _statuses(report) == {"w12": "upstream_rows_share_scale"}
     assert eqx.tree_equal(same, model)
     assert report.model_digest_before == report.model_digest_after
+
+
+def test_norm_with_an_extra_consumer_on_the_last_batch_cannot_move():
+    model = _uneven_normed()
+
+    def forward(net, x):
+        normalized = jax.vmap(net.norm)(x)
+        y = jax.vmap(net.first)(normalized) + jax.vmap(net.second)(normalized)
+        return y if len(x) == 4 else y + normalized
+
+    same, _, report = migrate_scales(
+        model, forward, [normal(4, 8), normal(2, 8)], allow_empty=True
+    )
+    assert _statuses(report) == {"norm": "batch_dependent_bridge"}
+    assert eqx.tree_equal(same, model)
 
 
 def test_plans_without_observable_weights_are_an_error_unless_allowed():
@@ -578,6 +614,28 @@ def test_transport_warns_when_a_shift_dwarfs_the_spread_of_the_inputs():
     assert moved.shared_groups == ()
 
 
+def test_transport_rounds_only_after_scaling_shifted_moments():
+    model = _normed(eqx.nn.Identity())
+    x = normal(64, 8, seed=30)
+    stats = collect_input_stats(
+        model, _run, [x], stats=("hessian_full", "hessian_diag")
+    )
+    # The unscaled sum of squared shifts is too large to represent in float32.
+    scale = np.full(8, 2.0**80, np.float32)
+    shift = np.arange(8, dtype=np.float32) * scale
+    moved = transport_input_stats(
+        stats, {"first.weight": (scale, shift)}, new_model_digest="sha256:new"
+    ).sites["first.weight"]
+    expected = (np.asarray(x, dtype=np.float64) - shift) / scale
+    np.testing.assert_allclose(
+        moved.input_stats.xxt, (expected.T @ expected).astype(np.float32), rtol=2e-6
+    )
+    np.testing.assert_allclose(
+        moved.hessian_diag, np.mean(expected**2, axis=0).astype(np.float32), rtol=2e-6
+    )
+    np.testing.assert_allclose(moved.input_stats.x_sum, expected.sum(axis=0), rtol=2e-6)
+
+
 def test_transport_rejects_transforms_that_do_not_fit():
     layers = [random_module(partial(eqx.nn.Linear, 8, 8))] * 2
     stats = collect_input_stats(
@@ -595,11 +653,14 @@ def test_transport_rejects_transforms_that_do_not_fit():
             transport({"0.weight": (scale, None)})
     with pytest.raises(ValueError, match="shift of '0.weight' must hold"):
         transport({"0.weight": (ones, ones * np.nan)})
+    with pytest.raises(ValueError, match="transformed statistics.*float32"):
+        transport({"0.weight": (ones * 1e-21, None)})
     with pytest.raises(ValueError, match="model with other values"):
         transport({}, expected_model_digest="sha256:other")
     transport({}, expected_model_digest="sha256:other", allow_stale=True)
 
 
+@jax.default_matmul_precision("highest")
 def test_staged_migration_from_batches_matches_given_statistics(
     mixed: tuple[_Mixed, list[jax.Array], InputStatsBundle],
 ):

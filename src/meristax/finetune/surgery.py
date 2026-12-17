@@ -43,7 +43,7 @@ from .peft import _common
 from .peft.adapters import AdapterFusion, BottleneckAdapter
 from .peft.base import get_path, iter_wrappers
 from .peft.dora import DoRALinear
-from .peft.lora import LoRALinear
+from .peft.lora import LoRAFALinear, LoRALinear
 from .peft.prefix import PrefixAttention, PrefixTunedModel
 from .peft.prompts import PromptedModel
 from .selectors import resolve_target
@@ -222,7 +222,7 @@ def set_dropout_rate(
     """Return ``model`` with its dropout rates set to ``rate``.
 
     Sets the rate of every ``eqx.nn.Dropout`` module and the dropout of every
-    fine-tuning module that has one outside *exclude*: LoRA and DoRA wrappers,
+    fine-tuning module that has one outside *exclude*: LoRA, LoRA-FA and DoRA wrappers,
     bottleneck adapters, adapter fusion, prefix and prompt tuning, and the
     ``MLPHead``, ``AttentionPoolingClassifierHead`` and ``DenseFeatureAdapter``
     heads.
@@ -294,6 +294,7 @@ def _set_prefix_config_dropout(
 _DROPOUT_RATES: dict[type[Any], Callable[[Any, float], Any]] = {
     eqx.nn.Dropout: _set_field("p"),
     LoRALinear: _set_field("dropout"),
+    LoRAFALinear: _set_field("dropout"),
     DoRALinear: _set_field("dropout"),
     BottleneckAdapter: _set_field("dropout"),
     AdapterFusion: _set_field("dropout"),

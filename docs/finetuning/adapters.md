@@ -89,17 +89,41 @@ modules.
 
 ## AdapterFusion
 
-AdapterFusion (Pfeiffer et al. 2021) trains a small attention module that mixes the outputs of the existing named
-adapters at each site, with the task adapters frozen by default (`freeze_task_adapters=True`):
+[AdapterFusion](https://arxiv.org/abs/2005.00247) learns to mix task adapters at each site. First train or load at least
+two different adapters on the same backbone. Freezing newly initialized adapters leaves their outputs identical, so
+attention has no learning signal. For this small example, take one gradient step on each task with a different label.
 
 ```python
-fused = mxft.apply_adapter_fusion(bank, mxft.AdapterFusionConfig(fusion="attention"), key=jr.PRNGKey(7))
-plan = mxft.prepare_finetune(fused, trainable=mxft.adapter_fusion_trainable_spec())
-print(plan.report.target_paths[0])  # blocks.0.blocks.0.mlp.adapter_fusion.query.weight
-print(fused(image, inference=True).shape)  # (10,)
+import equinox as eqx
+import jax
+
+
+def gradients(plan, label):
+    def loss(params):
+        logits = plan.combine(params)(image, inference=True)
+        return -jax.nn.log_softmax(logits)[label]
+
+    return eqx.filter_grad(loss)(plan.trainable)
+
+
+spec = mxft.TrainableSpec(mode="peft", method_name="adapter", train_head=False)
+for label, name in enumerate(("dataset_a", "dataset_b")):
+    task = mxft.prepare_finetune(mxft.set_active_adapter(bank, name), trainable=spec)
+    updates = jax.tree.map(lambda grad: -0.1 * grad, gradients(task, label))
+    bank = task.combine(eqx.apply_updates(task.trainable, updates))
 ```
 
-`adapter_fusion_trainable_spec()` selects the `adapter_fusion` leaves and the head.
+Now attach the fusion module. By default `adapter_fusion_trainable_spec()` selects the fusion parameters and the head
+while keeping task adapters frozen. The initial weights are uniform. A nonzero query gradient lets the model learn which
+adapter to favor for an input.
+
+```python
+fused = mxft.apply_adapter_fusion(bank, mxft.AdapterFusionConfig(), key=jr.PRNGKey(7))
+plan = mxft.prepare_finetune(fused, trainable=mxft.adapter_fusion_trainable_spec())
+query_grad = gradients(plan, 2).blocks[0].blocks[0].mlp.adapter_fusion.query.weight
+assert jnp.any(query_grad)
+assert fused(image, inference=True).shape == (10,)
+```
 
 ## Saving
 

@@ -16,7 +16,7 @@ import jax.tree_util as jtu
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec
 
-from ._collector_rt import add_u64, to_u64
+from ._collector_rt import add_u64, count_true
 
 
 @jtu.register_dataclass
@@ -24,8 +24,9 @@ from ._collector_rt import add_u64, to_u64
 class InputSums:
     """Running sums over input vectors ``x``, and optionally reference vectors ``r``.
 
-    ``counts`` holds four split 64-bit counters: vectors in the sums, vectors left out
-    because they are not finite, zero vectors in the sums, and vectors that a mask excludes.
+    The split 64-bit counters track included vectors, nonfinite vectors, included zero
+    vectors, excluded vectors, included vectors with an explicit mask, and differences
+    in validity between paired streams.
     """
 
     gram: Any  # sum of x xᵀ
@@ -182,36 +183,53 @@ def _vector_reader(
 class InputReducer:
     """Reduce the inputs of one weight to :class:`InputSums`, in chunks of bounded size.
 
-    ``features`` is the length of the vectors that the weight multiplies. Without ``full``,
-    only sums that are linear in it are kept. At most ``chunk_bytes`` of vectors exist in
-    ``float32`` at a time.
+    ``features`` is the length of the vectors that the weight multiplies. Only the
+    requested statistics have accumulators. At most ``chunk_bytes`` of vectors per
+    stream exist in ``float32`` at a time, or one vector if it exceeds that limit.
     """
 
     features: int
-    full: bool
+    stats: frozenset[str]
     chunk_bytes: int
     layout: PatchLayout | None = None
 
     def num_bytes(self, *, paired: bool) -> int:
-        """Return the size of the sums, with those of a second stream if *paired*."""
-        matrices = self.full + paired
-        return 4 * self.features * (matrices * self.features + 6 + paired)
+        """Return the size of the sums, including the split 64-bit counters."""
+        full = "hessian_full" in self.stats
+        matrices = full + paired
+        vectors = (
+            2 * full
+            + ("hessian_diag" in self.stats)
+            + ("act_abs_max" in self.stats)
+            + 2 * ("act_minmax" in self.stats)
+            + paired
+        )
+        return 6 * 8 + 4 * self.features * (matrices * self.features + vectors)
 
     def empty(self, *, paired: bool) -> InputSums:
         """Return the sums over no vectors."""
+        full = "hessian_full" in self.stats
         zeros = jnp.zeros(self.features, dtype=jnp.float32)
-        matrix = jnp.zeros((self.features, self.features), dtype=jnp.float32)
+        matrix = (
+            jnp.zeros((self.features, self.features), dtype=jnp.float32)
+            if full or paired
+            else None
+        )
         return InputSums(
-            gram=matrix if self.full else None,
+            gram=matrix if full else None,
             cross=matrix if paired else None,
             reference_sum=zeros if paired else None,
-            square_sum=zeros,
-            x_sum=zeros,
-            abs_sum=zeros,
-            abs_max=zeros,
-            minimum=jnp.full_like(zeros, jnp.inf),
-            maximum=jnp.full_like(zeros, -jnp.inf),
-            counts=jnp.zeros((4, 2), dtype=jnp.uint32),
+            square_sum=zeros if "hessian_diag" in self.stats else None,
+            x_sum=zeros if full else None,
+            abs_sum=zeros if full else None,
+            abs_max=zeros if "act_abs_max" in self.stats else None,
+            minimum=jnp.full_like(zeros, jnp.inf)
+            if "act_minmax" in self.stats
+            else None,
+            maximum=jnp.full_like(zeros, -jnp.inf)
+            if "act_minmax" in self.stats
+            else None,
+            counts=jnp.zeros((6, 2), dtype=jnp.uint32),
         )
 
     def _reader(
@@ -228,16 +246,22 @@ class InputReducer:
         x: jax.Array,
         valid: jax.Array | None = None,
         reference: jax.Array | None = None,
+        reference_valid: jax.Array | None = None,
     ) -> InputSums:
         """Reduce inputs of shape ``(examples, *event_shape)``.
 
         *valid* has the same shape without the feature axis. A patch counts if every
         position it covers does. *reference* holds what the same weight receives for the
-        same examples in another model.
+        same examples in another model. The two streams must agree on valid rows.
         """
-        empty = self.empty(paired=reference is not None)
+        if reference is not None and (
+            reference.shape != x.shape or (valid is None) != (reference_valid is None)
+        ):
+            raise ValueError(
+                "Paired streams require matching shapes and validity masks."
+            )
         if x.size == 0:
-            return empty
+            return self.empty(paired=reference is not None)
         # Each chunk takes some positions of all examples, which keeps an example axis that
         # is sharded over devices whole. Only if one position is too much already, several
         # examples count as positions of one.
@@ -248,13 +272,13 @@ class InputReducer:
         )
         total, read = self._reader(x, valid, groups)
         if total == 0:
-            return empty
+            return self.empty(paired=reference is not None)
         count = min(total, max_vectors // groups)
         read_reference = None
         if reference is not None:
-            read_reference = self._reader(reference, None, groups)[1]
+            read_reference = self._reader(reference, reference_valid, groups)[1]
 
-        def _add_chunk(sums: InputSums, start: jax.Array) -> tuple[InputSums, None]:
+        def _chunk(start: jax.Array) -> InputSums:
             # The last chunk reads some vectors again, to have the size of the others.
             first = jnp.minimum(start, total - count)
             is_new = first + jnp.arange(count) >= start
@@ -262,8 +286,13 @@ class InputReducer:
             x = x.astype(jnp.float32)
             finite = jnp.all(jnp.isfinite(x), axis=-1)
             r = None
+            mismatch = jnp.zeros_like(keep)
             if read_reference is not None:
-                r = read_reference(first, count)[0].astype(jnp.float32)
+                r, ref_keep = read_reference(first, count)
+                r = r.astype(jnp.float32)
+                if valid is not None:
+                    mismatch = is_new & (keep != ref_keep)
+                    keep &= ref_keep
                 finite &= jnp.all(jnp.isfinite(r), axis=-1)
             used = is_new & keep & finite
             flags = (
@@ -271,27 +300,32 @@ class InputReducer:
                 is_new & keep & ~finite,
                 used & ~jnp.any(x != 0, axis=-1),
                 is_new & ~keep,
+                used if valid is not None else jnp.zeros_like(used),
+                mismatch,
             )
-            counts = [jnp.sum(flag, dtype=jnp.uint32) for flag in flags]
-            chunk = dataclasses.replace(
-                _sum_vectors(x, r, used, full=self.full),
-                counts=to_u64(jnp.stack(counts)),
+            return dataclasses.replace(
+                _sum_vectors(x, r, used, stats=self.stats),
+                counts=jnp.stack([count_true(flag) for flag in flags]),
             )
-            return merge_sums(sums, chunk), None
 
-        # Under ``shard_map``, the sums may only differ between devices if their initial
-        # value is computed from the inputs.
+        if count == total:
+            return _chunk(jnp.int32(0))
+
+        def _add_chunk(i: jax.Array, sums: InputSums) -> InputSums:
+            return merge_sums(sums, _chunk(i * count))
+
+        # Under shard_map the initial carry must vary over the same axes as x.
+        empty = self.empty(paired=reference is not None)
         zero = 0 * jnp.sum(jnp.isnan(x), dtype=jnp.uint32)
         initial = jax.tree.map(lambda leaf: leaf + zero.astype(leaf.dtype), empty)
-        sums, _ = jax.lax.scan(_add_chunk, initial, jnp.arange(0, total, count))
-        return sums
+        return jax.lax.fori_loop(0, (total + count - 1) // count, _add_chunk, initial)
 
     def merge(self, a: InputSums, b: InputSums) -> InputSums:
         return merge_sums(a, b)
 
 
 def _sum_vectors(
-    x: jax.Array, r: jax.Array | None, used: jax.Array, *, full: bool
+    x: jax.Array, r: jax.Array | None, used: jax.Array, *, stats: frozenset[str]
 ) -> InputSums:
     """Sum over the vectors that are *used*, without counting them."""
 
@@ -317,16 +351,25 @@ def _sum_vectors(
         cross = _product(x, r - x)
         reference_sum = _unshard(jnp.sum(r, axis=axes))
     magnitudes = jnp.abs(x)
+    full = "hessian_full" in stats
     return InputSums(
         gram=_product(x, x) if full else None,
         cross=cross,
         reference_sum=reference_sum,
-        square_sum=_unshard(jnp.sum(x * x, axis=axes)),
-        x_sum=_unshard(jnp.sum(x, axis=axes)),
-        abs_sum=_unshard(jnp.sum(magnitudes, axis=axes)),
-        abs_max=_unshard(jnp.max(magnitudes, axis=axes)),
-        minimum=_unshard(jnp.min(x, axis=axes, where=where, initial=jnp.inf)),
-        maximum=_unshard(jnp.max(x, axis=axes, where=where, initial=-jnp.inf)),
+        square_sum=_unshard(jnp.sum(x * x, axis=axes))
+        if "hessian_diag" in stats
+        else None,
+        x_sum=_unshard(jnp.sum(x, axis=axes)) if full else None,
+        abs_sum=_unshard(jnp.sum(magnitudes, axis=axes)) if full else None,
+        abs_max=_unshard(jnp.max(magnitudes, axis=axes))
+        if "act_abs_max" in stats
+        else None,
+        minimum=_unshard(jnp.min(x, axis=axes, where=where, initial=jnp.inf))
+        if "act_minmax" in stats
+        else None,
+        maximum=_unshard(jnp.max(x, axis=axes, where=where, initial=-jnp.inf))
+        if "act_minmax" in stats
+        else None,
         counts=None,
     )
 

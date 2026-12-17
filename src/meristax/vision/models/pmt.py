@@ -120,7 +120,10 @@ class PMT(eqx.Module):
             key=key,
         )
         self.backbone_id = backbone_id
-        self.backbone_digest = encoder_array_digest(backbone)
+        # Decoder shape inference may trace this constructor with a concrete,
+        # frozen backbone. Its host transfers belong outside the trace.
+        with jax.ensure_compile_time_eval():
+            self.backbone_digest = encoder_array_digest(backbone)
         self.input_view = input_view
         self.class_ontology = ontology
 

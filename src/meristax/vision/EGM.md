@@ -107,17 +107,14 @@ without initializing JAX or Equinox; import subpackages explicitly (`meristax.vi
 
 ### Encoder identity (`_encoder_identity.py`)
 
-- `encoder_array_digest(encoder) -> str`: clears ephemeral compute `quant_key` buffers via
-  `meristax.core._quantize.clear_compute_keys`, then computes SHA-256 (with `sort_keys=True` canonical JSON) over every
-  array leaf's path, shape, dtype and contiguous bytes (hashed without an extra copy, with unpacked `QArray`,
-  `FakeQuantized`, and standalone activation quantizer nodes hashed via
-  `meristax.core._quantize.canonical_quantized_bytes`), the static fields of modules that compute tables from their
-  configuration (RoPE and Swin position embeddings), a nonzero `num_suffix_tokens` (ViT-5's trailing registers), and a
-  `jtu.tree_leaves_with_path(..., is_leaf=is_compute_layer)` pass encoding
-  `[path, "compute", canonical_compute_descriptor(node)]` so PMT feature caches distinguish float, FP8, NVFP4,
-  `"native"`, and `"emulated"` encoders without encoding mesh-dependent sharding fields; used for the PMT
-  `backbone_digest` and `base_digest`. `[_encoder_identity.py:encoder_array_digest]`,
-  `[../core/paths.py:computed_value_settings]`
+- `encoder_array_digest(encoder) -> str` computes the SHA-256 hex digest used for PMT `backbone_digest` and
+  `base_digest`. After `clear_compute_keys` it hashes each array path, shape, dtype and row-ordered value bytes via
+  `iter_host_bytes`. For `QArray`, `FakeQuantized` and standalone quantizers it uses the path and
+  `iter_quantized_bytes(..., include_values=True)`, so equivalent packed and unpacked weights match. It includes
+  computed table settings (RoPE and Swin), nonzero `num_suffix_tokens` (ViT-5's trailing registers) and the path and
+  `canonical_compute_descriptor` of each compute layer. Policy and backend affect cache identity. Ephemeral keys, mesh
+  placement and stream chunking do not. `[_encoder_identity.py:encoder_array_digest]`,
+  `[../core/paths.py:computed_value_settings]`, `[../core/_quantize.py:iter_quantized_bytes]`
 
 ## Invariants
 
@@ -182,8 +179,8 @@ without initializing JAX or Equinox; import subpackages explicitly (`meristax.vi
   `meristax.serialization.save_model` (`config.json`, `model.safetensors`, and `state.safetensors` for BatchNorm PMT).
   Loading reads through `inspect_checkpoint` and `load_weights` with optional `CheckpointLimits` and writes nothing.
   `[pmt_checkpoint.py:save_pmt_checkpoint]`, `[../serialization.py:save_model]`
-- `encoder_array_digest` transfers every array to the host with `jax.device_get`.
-  `[_encoder_identity.py:encoder_array_digest]`
+- `encoder_array_digest` reads values on the host. Large partitioned arrays stream by rows from locally addressable
+  shards, so the process needs access to the full array. `[../_safetensors.py:_host_chunks]`
 - Importing `meristax.vision.models` or `meristax.vision.layers` mutates the global model and layer registries (see the
   child contracts).
 

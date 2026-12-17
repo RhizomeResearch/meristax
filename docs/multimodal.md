@@ -19,7 +19,7 @@ modalities you run:
 
 | Extra        | Installs                         | Needed for                                                |
 | ------------ | -------------------------------- | --------------------------------------------------------- |
-| `tokenizers` | `tokenizers>=0.22.2`             | Text-only EmbeddingGemma 2 (`EmbeddingGemma2Tokenizer`)   |
+| `tokenizers` | `tokenizers>=0.22.2,<1`          | Text-only EmbeddingGemma 2 (`EmbeddingGemma2Tokenizer`)   |
 | `multimodal` | `meristax[tokenizers]`, `pillow` | Images, video frames, and full multimodal `prepare_input` |
 
 ```bash

@@ -91,9 +91,12 @@ class MaskedKeyAttention(Attention):
         *,
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
+        valid_mask: jax.Array | None = None,
     ) -> jax.Array:
         qkv = _without_key_bias(self.qkv, self.dim)
-        y = _apply_module_last_dim(qkv, x, key=key, inference=inference)
+        y = _apply_module_last_dim(
+            qkv, x, key=key, inference=inference, valid_mask=valid_mask
+        )
         probe_qkv = qkv.layer if is_act_quant_wrapper(qkv) else qkv
         inner = probe_qkv.layer if is_resolution_wrapper(probe_qkv) else probe_qkv
         if not hasattr(inner, "base"):

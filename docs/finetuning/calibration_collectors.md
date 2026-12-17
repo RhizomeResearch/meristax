@@ -9,11 +9,11 @@ quantization, see [Calibration data](../calibration.md) instead.
 
 ## Collector kinds
 
-| Kind                    |    Centering | Default normalization | Statistic                                      | Consumer         |
-| ----------------------- | -----------: | --------------------: | ---------------------------------------------- | ---------------- |
-| `activation_covariance` | configurable |   `"sample_mean"` (N) | `covariance`, features by features             | `apply_eva_lora` |
-| `activation_svd`        | configurable |   `"sample_mean"` (N) | top-`rank` `right_singular_vectors` and values | `apply_eva_lora` |
-| `input_covariance`      |           no |        `"sum"` (none) | `input_covariance` = `X.T @ X`, input by input | `regmean_merge`  |
+| Kind                    |    Centering | Default normalization | Statistic                                            | Consumer         |
+| ----------------------- | -----------: | --------------------: | ---------------------------------------------------- | ---------------- |
+| `activation_covariance` | configurable |   `"sample_mean"` (N) | `covariance`, features by features                   | `apply_eva_lora` |
+| `activation_svd`        | configurable |   `"sample_mean"` (N) | top directions, singular values and `total_variance` | `apply_eva_lora` |
+| `input_covariance`      |           no |        `"sum"` (none) | `input_covariance` = `X.T @ X`, input by input       | `regmean_merge`  |
 
 Centered covariance uses the population denominator `N`, so a centered single sample gives the zero matrix.
 `activation_svd` takes the eigendecomposition of the covariance and refuses to finalize when `rank` exceeds the
@@ -89,21 +89,44 @@ logical schema, checkpoint hash, data fingerprint, kind, centering, dtype, rank,
 
 ## Initialize LoRA with EVA
 
-`apply_eva_lora` reads `activation_svd` or `activation_covariance` artifacts keyed by target module path, aligns each
-LoRA `A` factor with the leading activation directions, and distributes `rank_budget` across layers by explained
-variance:
+`apply_eva_lora` takes one calibration artifact per target module path. The collector example above retains four
+directions per layer. Giving the three layers a total budget of eight lets EVA choose where the extra capacity goes.
 
 ```python
 eva_model = mxft.apply_eva_lora(
     model,
-    mxft.EVAInitializerConfig(rank_budget=12),
+    mxft.EVAInitializerConfig(rank_budget=8, per_layer_min_rank=1, activation_centering=True),
     activation_artifacts=artifacts,
     key=jr.PRNGKey(2),
     target=mxft.TargetSpec(predicate=mxft.is_linear),
 )
+ranks = mxft.lora_rank_groups(eva_model)
+assert sum(ranks.values()) == 8
+assert all(1 <= rank <= 4 for rank in ranks.values())
 ```
 
-See [PEFT methods](peft_methods.md) for the other LoRA variants.
+EVA reserves the per-layer minimum, then takes the highest explained variance ratios across layers, subject to
+`per_layer_max_rank` and available directions. With `n` observations, at most `n` directions are available, or `n - 1`
+when centered, even when the covariance has more eigenvectors. An impossible minimum raises `ValueError`. Exact ties
+favor the lexicographically earlier module path. Layers allocated zero ranks stay unwrapped. A budget above the
+available capacity leaves the excess unused.
+
+For each layer, the score of direction `i` is `singular_values[i] ** 2 / total_variance`.
+[PEFT's incremental PCA](https://github.com/huggingface/peft/blob/main/src/peft/utils/incremental_pca.py) uses the same
+denominator for centered observations. With zero total variance all scores are zero.
+
+- A covariance artifact needs one eigendecomposition. The eigenvectors give the rows of `A`.
+- An SVD artifact already contains the directions. The collector stores `total_variance` as the trace of the full matrix
+  before truncation, using the same normalization as the squared singular values. An imported spectrum without this
+  field uses the sum of its supplied squared singular values. For a truncated spectrum that can change rank allocation.
+  Supply the original trace for comparable scores across layers.
+- Raw arrays of shape `(..., in_features)` need one dense SVD after flattening the leading axes.
+  `activation_centering=True` subtracts the feature means on raw inputs and requires `centered=True` on precomputed
+  statistics. The default consumes precomputed directions as supplied.
+
+Rank allocation reads each layer's scores on the host. Run it before compiling the training step. See
+[method defaults](method_defaults.md#low-rank-updates-and-initialization) for the differences from
+[incremental EVA](https://arxiv.org/html/2410.07170v5).
 
 ## Merge with RegMean
 
@@ -162,6 +185,11 @@ For an input width `d`, each logical ID keeps an int32 count, a length-`d` mean,
 the requested SVD rank; no samples are retained. With float32 accumulation that is `4 * (1 + d + d²)` bytes per ID
 (about 2.4 MB at `d = 768`, 67 MB at `d = 4096`), and SVD finalization does full-rank work before truncating. Pass
 `accumulation_dtype=jnp.float64` (with `JAX_ENABLE_X64=1`) for wider accumulation.
+
+Dense SVD and eigenvalue solvers require complete matrix axes. On an explicit mesh Meristax temporarily replicates a
+partitioned solver input on each device. Budget for the whole matrix at FP32 or wider, its decomposition and backend
+workspace on every device. For large sample counts, feed bounded batches to a collector and pass saved SVD directions to
+EVA. Set `per_layer_max_rank` to cap the candidate directions retained while allocating ranks.
 
 Tests at widths 2–4 compare streaming, chunked, combined, masked, eager, and jit updates against direct computation at
 `1e-6` absolute tolerance. Other collectors (Fisher, quantization residuals, sketched or sharded statistics) are not

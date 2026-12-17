@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import hashlib
 import json
 import subprocess
@@ -16,6 +17,7 @@ import jax.numpy as jnp
 import jax.random as jr
 import jax.tree_util as jtu
 import lignax
+import lignax.compute as lc
 import lignax.packing
 import numpy as np
 import pytest
@@ -31,7 +33,8 @@ from meristax._safetensors import (
     read_tensors,
     write_safetensors,
 )
-from meristax.core.layers._quantize import ActQuantized
+from meristax.core._quantize import has_compute_layers
+from meristax.core.layers import ActQuantized, ComputeLinear
 from meristax.core.tags import Path as TagPath
 from meristax.finetune.peft.lora import LoRAConfig, apply_lora
 from meristax.multimodal.models.embeddinggemma2.audio import (
@@ -43,6 +46,7 @@ from meristax.serialization import (
     CheckpointLimits,
     _aligned_cast,
     _PackedValuesProxy,
+    _quantization_fingerprint,
     _WidenedZeroPointProxy,
     from_pretrained,
     from_pretrained_with_state,
@@ -207,9 +211,11 @@ def test_host_codec_bit_identity_alignment_and_float_checkpoints_untouched(
         packed_ref = lignax.pack_tree(qa)
 
         proxy = _PackedValuesProxy(
-            array=qa.values, fmt=fmt, shape=tuple(packed_ref.values.shape)
+            array=qa.values,
+            fmt=fmt,
+            layout=spec.encoding.layout(shape, "float32", packed=True),
         )
-        host_packed = proxy.to_host_array()
+        (host_packed,) = proxy.to_host_chunks()
         assert host_packed.dtype == np.uint8
         assert host_packed.shape == tuple(packed_ref.values.shape)
         np.testing.assert_array_equal(host_packed, np.asarray(packed_ref.values))
@@ -225,7 +231,7 @@ def test_host_codec_bit_identity_alignment_and_float_checkpoints_untouched(
     z0_i4 = jnp.array(3, dtype=jnp.int4)
     assert _host_array(z0_i4).shape == ()
     zp_proxy = _WidenedZeroPointProxy(array=z0_i4, shape=(), dtype=np.dtype(np.int8))
-    zp_host = zp_proxy.to_host_array()
+    (zp_host,) = zp_proxy.to_host_chunks()
     assert zp_host.shape == () and zp_host.dtype == np.int8
     zp_back = _aligned_cast(zp_host, np.dtype(jnp.int4))
     assert zp_back.shape == () and zp_back.dtype == np.dtype(jnp.int4)
@@ -537,6 +543,7 @@ def test_quantized_checkpoint_resized_head_with_custom_and_shape_taggers(
     )
 
 
+@jax.default_matmul_precision("highest")
 def test_quantized_checkpoint_written_by_lignax_0_1_stays_byte_compatible(
     tmp_path: Path,
 ) -> None:
@@ -1074,11 +1081,8 @@ def test_quantized_checkpoint_rejects_corrupted_codes_and_padding_bits(
         load_weights(odd_lin, path=bad_pad_dir)
 
 
-def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_mismatch(
-    tmp_path: Path,
-) -> None:
-    from meristax.vision.models import VisionTransformer
-
+@pytest.fixture(scope="module")
+def activation_vit():
     vit_cfg = {
         "img_size": 32,
         "in_channels": 3,
@@ -1090,8 +1094,20 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
     }
     vit = VisionTransformer(**vit_cfg, key=jr.PRNGKey(30))
     img = jr.normal(jr.PRNGKey(31), (3, 32, 32))
+    return vit, vit_cfg, img
 
-    # 1. Activation-only zero-tensor DynamicQuantizer checkpoint (no "weights" section)
+
+def _calibrate_vit(vit, img, mode="static"):
+    plan = mxq.activation_plan(
+        vit, lignax.presets.a8_static_per_tensor, include_head=True
+    )
+    return mxq.calibrate_activations(
+        vit, plan, lambda m, x: m(x, inference=True), [(img,)], mode=mode
+    )[0]
+
+
+def test_dynamic_activation_checkpoint_has_no_scale_tensors(activation_vit, tmp_path):
+    vit, vit_cfg, img = activation_vit
     dyn_plan = mxq.activation_plan(
         vit, lignax.presets.a8_dynamic_per_token, asymmetry="auto"
     )
@@ -1106,30 +1122,27 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
         for entry in dyn_info.quantization["activations"]["entries"].values()
     )
 
-    # Stray tensor under zero-tensor DynamicQuantizer path rejected
-    first_dyn_path = next(iter(dyn_info.quantization["activations"]["entries"]))
-    stray_dir = save_model(tmp_path / "act_dyn_stray", vit_dyn, vit_cfg)
-    _rebind_checkpoint_files(
-        stray_dir,
-        tensor_mutator=lambda t: (
-            t | {f"{first_dyn_path}.scale": np.array(1.0, np.float32)}
-        ),
-    )
-    with pytest.raises(ValueError, match="stray tensor"):
-        inspect_checkpoint(stray_dir)
-
     loaded_dyn = from_pretrained(dyn_dir)
     assert jnp.allclose(
         loaded_dyn(img, inference=True), vit_dyn(img, inference=True), atol=1e-6
     )
 
-    # 2. Activation-only calibrated StaticQuantizer checkpoint (including head) + dtype=bfloat16 protection
-    stat_plan = mxq.activation_plan(
-        vit, lignax.presets.a8_static_per_tensor, include_head=True, asymmetry="auto"
+    first_dyn_path = next(iter(dyn_info.quantization["activations"]["entries"]))
+    _rebind_checkpoint_files(
+        dyn_dir,
+        tensor_mutator=lambda t: (
+            t | {f"{first_dyn_path}.scale": np.array(1.0, np.float32)}
+        ),
     )
-    vit_stat, _ = mxq.calibrate_activations(
-        vit, stat_plan, lambda m, x: m(x, inference=True), [(img,)], mode="static"
-    )
+    with pytest.raises(ValueError, match="stray tensor"):
+        inspect_checkpoint(dyn_dir)
+
+
+def test_static_activation_checkpoint_preserves_float32_scales(
+    activation_vit, tmp_path
+):
+    vit, vit_cfg, img = activation_vit
+    vit_stat = _calibrate_vit(vit, img)
     stat_dir = save_model(tmp_path / "act_stat", vit_stat, vit_cfg)
     loaded_stat_f32 = from_pretrained(stat_dir)
     assert jnp.allclose(
@@ -1137,7 +1150,6 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
     )
 
     loaded_stat_bf16 = from_pretrained(stat_dir, dtype=jnp.bfloat16)
-    # Float weights cast to bf16 while StaticQuantizer.scale stays float32!
     assert (
         loaded_stat_bf16.blocks[0].blocks[0].attn.qkv.layer.weight.dtype == jnp.bfloat16
     )
@@ -1146,16 +1158,13 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
         == jnp.float32
     )
 
-    # 3. Joint W+A checkpoint + ignore_mismatched_head=True on both from_pretrained and load_weights
+
+def test_joint_checkpoint_skips_only_a_resized_head(activation_vit, tmp_path):
+    vit, vit_cfg, img = activation_vit
     nf4 = lignax.presets.make_nf4(block_size=16)
     w_plan = mxq.weight_plan(vit, nf4, min_in_features=16, include_head=True)
     vit_w = lignax.convert(lignax.prepare(vit, w_plan))
-    wa_plan = mxq.activation_plan(
-        vit_w, lignax.presets.a8_static_per_tensor, include_head=True, asymmetry="auto"
-    )
-    vit_wa, _ = mxq.calibrate_activations(
-        vit_w, wa_plan, lambda m, x: m(x, inference=True), [(img,)], mode="static"
-    )
+    vit_wa = _calibrate_vit(vit_w, img)
     wa_dir = save_model(tmp_path / "joint_wa", vit_wa, vit_cfg)
     wa_info = inspect_checkpoint(wa_dir)
     assert wa_info.quantization is not None
@@ -1180,6 +1189,12 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
 
     # Resized head on pre-wrapped load_weights template: unwraps ActQuantized -> node.layer
     vit_10 = VisionTransformer(**(vit_cfg | {"num_classes": 10}), key=jr.PRNGKey(32))
+    vit_10_stat = _calibrate_vit(vit_10, img)
+    loaded_lw_10 = load_weights(vit_10_stat, path=wa_dir, ignore_mismatched_head=True)
+    assert isinstance(loaded_lw_10.head, eqx.nn.Linear)
+    assert jnp.array_equal(loaded_lw_10.head.weight, vit_10_stat.head.layer.weight)
+
+    # A mismatch in the backbone must still fail.
     vit_10_pre = mxq.prepare_activations(
         vit_10,
         mxq.activation_plan(
@@ -1189,43 +1204,28 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
             asymmetry="auto",
         ),
     )
-    # Matching backbone with static quantizers + mismatched pre-wrapped head
-    vit_10_stat, _ = mxq.calibrate_activations(
-        vit_10,
-        mxq.activation_plan(
-            vit_10,
-            lignax.presets.a8_static_per_tensor,
-            include_head=True,
-            asymmetry="auto",
-        ),
-        lambda m, x: m(x, inference=True),
-        [(img,)],
-        mode="static",
-    )
-    loaded_lw_10 = load_weights(vit_10_stat, path=wa_dir, ignore_mismatched_head=True)
-    assert isinstance(loaded_lw_10.head, eqx.nn.Linear)
-    assert jnp.array_equal(loaded_lw_10.head.weight, vit_10_stat.head.layer.weight)
-
-    # Pre-wrapped template mismatch (dynamic vs static) fails closed on load_weights
     with pytest.raises(ValueError, match="Pre-wrapped ActQuantized"):
         load_weights(vit_10_pre, path=wa_dir, ignore_mismatched_head=True)
 
-    # 4. Reject unconverted LearnedQuantizer and float-weight PEFT on activation-quantized save_model
-    vit_learned, _ = mxq.calibrate_activations(
-        vit, stat_plan, lambda m, x: m(x, inference=True), [(img,)], mode="learned"
-    )
+
+def test_activation_checkpoint_rejects_learned_scales_and_float_peft(
+    activation_vit, tmp_path
+):
+    vit, vit_cfg, img = activation_vit
+    vit_learned = _calibrate_vit(vit, img, mode="learned")
     with pytest.raises(ValueError, match="LearnedQuantizer"):
         save_model(tmp_path / "fail_learned", vit_learned, vit_cfg)
 
     vit_act_lora = apply_lora(
-        vit_stat,
+        _calibrate_vit(vit, img),
         LoRAConfig(rank=2, target=mxft.TargetSpec(tags_any=("attention.qkv",))),
         key=jr.PRNGKey(33),
     )
     with pytest.raises(ValueError, match="PEFT"):
         save_model(tmp_path / "fail_act_peft", vit_act_lora, vit_cfg)
 
-    # 5. Sub-byte asymmetric StaticQuantizer.zero_point widens on wire and bounds-checks on load
+
+def test_subbyte_activation_zero_point_is_bounds_checked_on_load(tmp_path: Path):
     a4_asym = lignax.QSpec(
         encoding=lignax.Encoding(
             format=lignax.IntFormat(bits=4, signed=False),
@@ -1238,25 +1238,37 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
         lin,
         mxq.activation_plan(lin, a4_asym, asymmetry="from_spec"),
         lambda m, x: m(x),
-        [jr.uniform(jr.PRNGKey(35), (16,))],
+        [jnp.linspace(-1, 1, 16)],
         mode="static",
     )
     a4_dir = save_model(tmp_path / "a4_stat", cal_a4, {})
     loaded_a4 = load_weights(lin, path=a4_dir)
+    assert 0 < int(loaded_a4.quantizer.zero_point) < 15
     assert loaded_a4.quantizer.zero_point.dtype == jnp.uint4
     assert jnp.array_equal(loaded_a4.quantizer.zero_point, cal_a4.quantizer.zero_point)
 
-    bad_a4_dir = save_model(tmp_path / "a4_bad_zp", cal_a4, {})
     _rebind_checkpoint_files(
-        bad_a4_dir,
+        a4_dir,
         tensor_mutator=lambda t: (
             t | {"quantizer.zero_point": np.array(99, dtype=np.uint8)}
         ),
     )
     with pytest.raises(ValueError, match="outside"):
-        load_weights(lin, path=bad_a4_dir)
+        load_weights(lin, path=a4_dir)
 
-    # 6. Bias-free ActQuantized head -> Identity stays unwrapped under ignore_mismatched_head=True
+
+def _calibrate_vectors(model):
+    return mxq.calibrate_activations(
+        model,
+        mxq.activation_plan(
+            model, lignax.presets.a8_static_per_tensor, include_head=True
+        ),
+        lambda m, x: jax.vmap(m)(x),
+        [jr.normal(jr.PRNGKey(42), (4, 16))],
+    )[0]
+
+
+def test_bias_free_quantized_head_can_be_replaced_by_identity(tmp_path: Path):
     class _NoBiasHeadNet(eqx.Module):
         fc: eqx.nn.Linear
         head: eqx.Module
@@ -1271,14 +1283,7 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
     nb_net = _NoBiasHeadNet(
         eqx.nn.Linear(16, 5, use_bias=False, key=jr.PRNGKey(40)), key=jr.PRNGKey(41)
     )
-    nb_cal, _ = mxq.calibrate_activations(
-        nb_net,
-        mxq.activation_plan(
-            nb_net, lignax.presets.a8_static_per_tensor, include_head=True
-        ),
-        lambda m, x: jax.vmap(m)(x),
-        [(jr.normal(jr.PRNGKey(42), (4, 16)),)],
-    )
+    nb_cal = _calibrate_vectors(nb_net)
     nb_dir = save_model(tmp_path / "nb_head", nb_cal, {})
     loaded_id = load_weights(
         _NoBiasHeadNet(eqx.nn.Identity(), key=jr.PRNGKey(43)),
@@ -1287,58 +1292,37 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
     )
     assert isinstance(loaded_id.head, eqx.nn.Identity)
 
-    # 7. strict=False skips extra activation manifest entries in checkpoint and keeps extra
-    # pre-wrapped template modules absent from checkpoint
-    class _BiggerActNet(eqx.Module):
+
+def test_non_strict_load_matches_common_activation_sites_in_both_directions(
+    tmp_path: Path,
+):
+    class _Net(eqx.Module):
         fc: eqx.nn.Linear
-        extra: eqx.nn.Linear
+        extra: eqx.nn.Linear | None
 
-        def __init__(self, *, key: jax.Array):
-            k1, k2 = jr.split(key)
-            self.fc = eqx.nn.Linear(16, 16, key=k1)
-            self.extra = eqx.nn.Linear(16, 16, key=k2)
+        def __call__(self, x):
+            y = self.fc(x)
+            return y if self.extra is None else self.extra(jax.nn.relu(y))
 
-        def __call__(self, x: jax.Array, *, inference: bool = True) -> jax.Array:
-            return self.extra(jax.nn.relu(self.fc(x)))
+    def linear(seed):
+        return eqx.nn.Linear(16, 16, key=jr.PRNGKey(seed))
 
-    class _SmallerActNet(eqx.Module):
-        fc: eqx.nn.Linear
+    big = _calibrate_vectors(_Net(linear(44), linear(45)))
+    big_dir = save_model(tmp_path / "big_act", big, {})
+    small = _Net(linear(46), None)
+    with pytest.raises(ValueError, match="does not exist in template"):
+        load_weights(small, path=big_dir)
+    loaded_small = load_weights(small, path=big_dir, strict=False)
+    assert eqx.tree_equal(loaded_small.fc, big.fc)
 
-        def __init__(self, *, key: jax.Array):
-            self.fc = eqx.nn.Linear(16, 16, key=key)
-
-        def __call__(self, x: jax.Array, *, inference: bool = True) -> jax.Array:
-            return self.fc(x)
-
-    big_net = _BiggerActNet(key=jr.PRNGKey(44))
-    big_cal, _ = mxq.calibrate_activations(
-        big_net,
-        mxq.activation_plan(
-            big_net, lignax.presets.a8_static_per_tensor, include_head=True
-        ),
-        lambda m, x: jax.vmap(m)(x),
-        [(jr.normal(jr.PRNGKey(45), (4, 16)),)],
-    )
-    big_dir = save_model(tmp_path / "big_act", big_cal, {})
-    loaded_small = load_weights(
-        _SmallerActNet(key=jr.PRNGKey(46)), path=big_dir, strict=False
-    )
-    assert hasattr(loaded_small.fc, "_is_act_quant_wrapper")
-
-    small_net = _SmallerActNet(key=jr.PRNGKey(47))
-    small_cal, _ = mxq.calibrate_activations(
-        small_net,
-        mxq.activation_plan(
-            small_net, lignax.presets.a8_static_per_tensor, include_head=True
-        ),
-        lambda m, x: jax.vmap(m)(x),
-        [(jr.normal(jr.PRNGKey(48), (4, 16)),)],
-    )
+    small_cal = _calibrate_vectors(small)
     small_dir = save_model(tmp_path / "small_act", small_cal, {})
-    loaded_big = load_weights(big_cal, path=small_dir, strict=False)
-    assert hasattr(loaded_big.extra, "_is_act_quant_wrapper")
+    loaded_big = load_weights(big, path=small_dir, strict=False)
+    assert eqx.tree_equal(loaded_big.fc, small_cal.fc)
+    assert eqx.tree_equal(loaded_big.extra, big.extra)
 
-    # 8. Composite non-"head"-named readout with real parameter_tags(path, leaf) inspecting ndim == 2
+
+def test_weight_tags_select_the_readout_inside_a_composite_head(tmp_path: Path):
     from meristax.finetune.heads import MLPHead
 
     tagger_calls: list[tuple[str | int, ...]] = []
@@ -1366,14 +1350,7 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
             return frozenset()
 
     cm5 = _CompositeTaggedHeadNet(5, key=jr.PRNGKey(49))
-    cm5_cal, _ = mxq.calibrate_activations(
-        cm5,
-        mxq.activation_plan(
-            cm5, lignax.presets.a8_static_per_tensor, include_head=True
-        ),
-        lambda m, x: jax.vmap(m)(x),
-        [(jr.normal(jr.PRNGKey(50), (4, 16)),)],
-    )
+    cm5_cal = _calibrate_vectors(cm5)
     cm5_dir = save_model(tmp_path / "comp_head", cm5_cal, {})
     tagger_calls.clear()
     cm10_loaded = load_weights(
@@ -1386,11 +1363,7 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
     assert cm10_loaded.out_block.layers[1].weight.shape == (10, 16)
     assert hasattr(cm10_loaded.fc, "_is_act_quant_wrapper")
 
-    # 8b. Same-shape pre-wrapped head with a different activation quantizer keeps template's
-    # quantizer under ignore_mismatched_head=True (both Dynamic vs Static and Static vs Static
-    # with matching scale shape but different QSpec), and fails closed without the flag.
-    from meristax.core.layers._quantize import ActQuantized
-
+    # A different quantizer on a same-shape tagged head keeps the template state.
     cm5_dyn_head = eqx.tree_at(
         lambda m: m.out_block.layers[1],
         cm5_cal,
@@ -1437,12 +1410,12 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
         cm5_narrow_loaded.out_block.layers[1].quantizer.scale, sentinel_scale
     )
 
-    # 8c. Float checkpoint into template with pre-wrapped resized head and weight-only custom tagger
     cm5_float_dir = save_model(tmp_path / "comp_head_float", cm5, {})
+    cm10 = _CompositeTaggedHeadNet(10, key=jr.PRNGKey(54))
     cm10_pre = mxq.prepare_activations(
-        _CompositeTaggedHeadNet(10, key=jr.PRNGKey(54)),
+        cm10,
         mxq.activation_plan(
-            _CompositeTaggedHeadNet(10, key=jr.PRNGKey(54)),
+            cm10,
             lignax.presets.a8_dynamic_per_token,
             include_head=True,
         ),
@@ -1459,7 +1432,8 @@ def test_activation_only_and_joint_wa_checkpoints_roundtrip_dtype_and_head_misma
     assert isinstance(cm10_from_float.out_block.layers[1], eqx.nn.Linear)
     assert cm10_from_float.out_block.layers[1].weight.shape == (10, 16)
 
-    # 9. Per-channel static Channel((-2, -1)) activation checkpoint round-trip on Conv2d
+
+def test_static_per_channel_conv_activations_roundtrip(tmp_path: Path):
     conv2d = eqx.nn.Conv2d(8, 8, kernel_size=3, padding=1, key=jr.PRNGKey(52))
     conv_ch_spec = lignax.QSpec(
         encoding=lignax.Encoding(
@@ -1591,14 +1565,8 @@ def test_conv_output_quantizer_checkpoints_roundtrip_and_unknown_slots_are_rejec
         save_model(tmp_path / "stray_slot", _Stray(conv, out_q), {})
 
 
-def test_compute_checkpoint_load_matrix_limits_and_cards(tmp_path: Path) -> None:
-    import dataclasses
-
-    import lignax.compute as lc
-
-    from meristax.core._quantize import has_compute_layers
-    from meristax.core.layers import ComputeLinear
-
+@pytest.fixture(scope="module")
+def compute_vit():
     vit_cfg = {
         "img_size": 32,
         "patch_size": 16,
@@ -1609,9 +1577,6 @@ def test_compute_checkpoint_load_matrix_limits_and_cards(tmp_path: Path) -> None
         "num_classes": 4,
     }
     vit = VisionTransformer(**vit_cfg, key=jr.PRNGKey(60))
-    img = jr.normal(jr.PRNGKey(61), (3, 32, 32), dtype=jnp.float32)
-
-    # 1) Float-weight compute checkpoint (2 policies: fp8_rowwise + nvfp4)
     p_attn = mxq.compute_plan(
         vit,
         lc.presets.fp8_rowwise,
@@ -1628,9 +1593,16 @@ def test_compute_checkpoint_load_matrix_limits_and_cards(tmp_path: Path) -> None
     )
     merged_plan = mxq.ComputePlan.merge(p_attn, p_mlp)
     vit_comp = mxq.prepare_compute(vit, merged_plan, backend="emulated")
+    return vit, vit_cfg, p_attn, merged_plan, vit_comp
+
+
+def test_compute_checkpoint_restores_policies_but_omits_runtime_keys(
+    compute_vit, tmp_path
+):
+    vit, vit_cfg, _, merged_plan, vit_comp = compute_vit
+    img = jr.normal(jr.PRNGKey(61), (3, 32, 32), dtype=jnp.float32)
     vit_comp_bound = mxq.bind_compute_keys(vit_comp, jr.PRNGKey(62))
 
-    # Bound quant_key is stripped automatically; repeated saves are byte-identical
     dir_a = save_model(tmp_path / "vit_comp_a", vit_comp, vit_cfg)
     dir_b = save_model(tmp_path / "vit_comp_b", vit_comp_bound, vit_cfg)
     assert (dir_a / "config.json").read_bytes() == (dir_b / "config.json").read_bytes()
@@ -1644,7 +1616,6 @@ def test_compute_checkpoint_load_matrix_limits_and_cards(tmp_path: Path) -> None
     with pytest.raises(TypeError, match="compute must be a bool"):
         from_pretrained(dir_a, compute="true")  # type: ignore[arg-type]
 
-    # inspect_checkpoint counts & zero-lignax verification
     info = inspect_checkpoint(dir_a)
     assert info.compute_layer_count == len(merged_plan.sites)
     assert info.compute_policy_count == 2
@@ -1677,7 +1648,16 @@ def test_compute_checkpoint_load_matrix_limits_and_cards(tmp_path: Path) -> None
         atol=1e-5,
     )
 
-    # Policy mismatch rejected under compute=True, ignored under compute=False
+    # dtype=float64 rejected before reading shards; dtype=bfloat16 succeeds
+    with pytest.raises(ValueError, match="Unsupported dtype"):
+        from_pretrained(dir_a, dtype=jnp.float64)
+    loaded_bf16 = from_pretrained(dir_a, dtype=jnp.bfloat16)
+    assert loaded_bf16.blocks[0].blocks[0].attn.qkv.weight.dtype == jnp.bfloat16
+
+
+def test_compute_checkpoint_checks_policy_and_matching_sites(compute_vit, tmp_path):
+    vit, vit_cfg, p_attn, _, vit_comp = compute_vit
+    dir_a = save_model(tmp_path / "vit_comp", vit_comp, vit_cfg)
     wrong_policy_tmpl = mxq.prepare_compute(
         vit,
         mxq.compute_plan(
@@ -1714,156 +1694,10 @@ def test_compute_checkpoint_load_matrix_limits_and_cards(tmp_path: Path) -> None
     assert isinstance(loaded_from_plain.blocks[0].blocks[0].attn.qkv, ComputeLinear)
     assert loaded_from_plain.blocks[0].blocks[0].attn.qkv.backend == "emulated"
 
-    # dtype=float64 rejected before reading shards; dtype=bfloat16 succeeds
-    with pytest.raises(ValueError, match="Unsupported dtype"):
-        from_pretrained(dir_a, dtype=jnp.float64)
-    loaded_bf16 = from_pretrained(dir_a, dtype=jnp.bfloat16)
-    assert loaded_bf16.blocks[0].blocks[0].attn.qkv.weight.dtype == jnp.bfloat16
 
-    # ignore_mismatched_head preserves resized head when checkpoint has compute head
-    mlp = _CustomTaggedMLP(in_dim=32, hidden_dim=32, out_dim=16, key=jr.PRNGKey(63))
-    mlp_plan = mxq.compute_plan(
-        mlp,
-        lc.presets.fp8_rowwise,
-        min_in_features=16,
-        min_out_features=16,
-        include_head=True,
-    )
-    mlp_comp = mxq.prepare_compute(mlp, mlp_plan, backend="emulated")
-    mlp_dir = save_model(tmp_path / "mlp_comp", mlp_comp, {})
-    mlp_small_head = _CustomTaggedMLP(
-        in_dim=32, hidden_dim=32, out_dim=8, key=jr.PRNGKey(64)
-    )
-    loaded_resized = load_weights(
-        mlp_small_head, path=mlp_dir, ignore_mismatched_head=True
-    )
-    assert isinstance(loaded_resized.fc1, ComputeLinear)
-    assert isinstance(loaded_resized.cls_proj, eqx.nn.Linear)
-    assert loaded_resized.cls_proj.weight.shape == (8, 32)
-
-    # 2) QArray compute checkpoint + post-Pass B QArray compatibility validation
-    mlp_q = _TinyMLP(in_dim=32, hidden_dim=32, out_dim=16, key=jr.PRNGKey(65))
-    q_w1 = lignax.quantize(
-        mlp_q.fc1.weight.astype(jnp.bfloat16),
-        lignax.presets.nvfp4_2d,
-        compute_dtype=jnp.bfloat16,
-    )
-    mlp_q_d03 = eqx.tree_at(lambda m: m.fc1.weight, mlp_q, q_w1)
-    d03_dir = save_model(tmp_path / "mlp_d03", mlp_q_d03, {})
-    q_comp = ComputeLinear(
-        q_w1,
-        mlp_q.fc1.bias.astype(jnp.bfloat16),
-        policy=lc.presets.nvfp4,
-        backend="emulated",
-    )
-    mlp_q_comp = eqx.tree_at(lambda m: m.fc1, mlp_q, q_comp)
-    q_comp_dir = save_model(tmp_path / "mlp_q_comp", mlp_q_comp, {})
-
-    # Unwrapped float + compute=True reconstructs ComputeLinear(weight=QArray)
-    reloaded_q_comp = load_weights(mlp_q, path=q_comp_dir, compute=True)
-    assert isinstance(reloaded_q_comp.fc1, ComputeLinear)
-    assert isinstance(reloaded_q_comp.fc1.weight, lignax.QArray)
-    reloaded_q_comp_f16 = load_weights(
-        mlp_q, path=q_comp_dir, compute=True, dtype=jnp.float16
-    )
-    assert reloaded_q_comp_f16.fc1.weight.compute_dtype == "float16"
-
-    # Unwrapped float + compute=False loads Design 03 eqx.nn.Linear(weight=QArray)
-    reloaded_q_plain = load_weights(mlp_q, path=q_comp_dir, compute=False)
-    assert isinstance(reloaded_q_plain.fc1, eqx.nn.Linear)
-    assert isinstance(reloaded_q_plain.fc1.weight, lignax.QArray)
-
-    # Pre-prepared ComputeLinear(nvfp4) + Design 03 QArray checkpoint validates QArray compatibility
-    tmpl_nvfp4 = mxq.prepare_compute(
-        mlp_q,
-        mxq.compute_plan(
-            mlp_q,
-            lc.presets.nvfp4,
-            target=mxft.TargetSpec(include=("fc1.weight",)),
-            min_in_features=16,
-            min_out_features=16,
-        ),
-        backend="native",
-    )
-    loaded_d03_compat = load_weights(tmpl_nvfp4, path=d03_dir)
-    assert isinstance(loaded_d03_compat.fc1, ComputeLinear)
-    assert isinstance(loaded_d03_compat.fc1.weight, lignax.QArray)
-
-    # Incompatible 1D nvfp4 Design 03 checkpoint fails post-Pass B check!
-    q_1d = lignax.quantize(
-        mlp_q.fc1.weight.astype(jnp.bfloat16),
-        lignax.presets.nvfp4,
-        compute_dtype=jnp.bfloat16,
-    )
-    d03_incompat_dir = save_model(
-        tmp_path / "mlp_d03_1d", eqx.tree_at(lambda m: m.fc1.weight, mlp_q, q_1d), {}
-    )
-    with pytest.raises(ValueError, match="incompatible QArray"):
-        load_weights(tmpl_nvfp4, path=d03_incompat_dir)
-
-    # 3) Save guards: PEFT wrapper and non-serializable custom OperandQuantizer
-    lora_comp = apply_lora(
-        mlp_comp,
-        LoRAConfig(rank=4, target=mxft.TargetSpec(include=("fc1.weight",))),
-        key=jr.PRNGKey(66),
-    )
-    with pytest.raises(ValueError, match="PEFT wrappers"):
-        save_model(tmp_path / "peft_comp", lora_comp, {})
-
-    @dataclasses.dataclass(frozen=True)
-    class _UnserializableQ:
-        encoding: lignax.Encoding = lc.presets.fp8_tensorwise.fprop.lhs.encoding
-        requires_key: bool = False
-        contracting_multiple: int = 1
-
-        def quantize_operand(self, x_canon, *, key, ctx):
-            del key
-            return lc.QSpecQuantizer(lignax.QSpec(self.encoding)).quantize_operand(
-                x_canon, key=None, ctx=ctx
-            )
-
-    custom_comp = ComputeLinear.from_linear(
-        mlp_q.fc1,
-        lc.Policy(
-            fprop=lc.GemmSpec(_UnserializableQ(), _UnserializableQ()),
-            grad_lhs=lc.HIGH_PRECISION,
-            grad_rhs=lc.HIGH_PRECISION,
-        ),
-    )
-    with pytest.raises(TypeError, match="strip_compute"):
-        save_model(tmp_path / "custom_comp", custom_comp, {})
-
-    # 4) Untrusted header/manifest checks & CheckpointLimits
-    with pytest.raises(ValueError, match="max_tensor_count"):
-        inspect_checkpoint(dir_a, limits=CheckpointLimits(max_tensor_count=1))
-
-    tampered_kind = tmp_path / "tampered_kind"
-    save_model(tampered_kind, mlp_comp, {})
-    _rebind_checkpoint_files(
-        tampered_kind,
-        config_mutator=lambda c: (
-            c["quantization"]["compute"]["entries"]["fc1"].__setitem__("kind", "conv3d")
-            or c
-        ),
-    )
-    with pytest.raises(ValueError, match="unsupported kind"):
-        inspect_checkpoint(tampered_kind)
-
-    tampered_unref = tmp_path / "tampered_unref"
-    save_model(tampered_unref, mlp_comp, {})
-    _rebind_checkpoint_files(
-        tampered_unref,
-        config_mutator=lambda c: (
-            c["quantization"]["compute"]["policies"].__setitem__(
-                "p99", c["quantization"]["compute"]["policies"]["p0"]
-            )
-            or c
-        ),
-    )
-    with pytest.raises(ValueError, match="unreferenced policy"):
-        inspect_checkpoint(tampered_unref)
-
-    # 5) Hub render_model_card (float-compute, QArray-compute, stateful, hybrid)
+def test_float_compute_checkpoint_is_usable_without_lignax(compute_vit, tmp_path):
+    _, vit_cfg, _, merged_plan, vit_comp = compute_vit
+    dir_a = save_model(tmp_path / "vit_comp", vit_comp, vit_cfg)
     float_comp_cfg = json.loads((dir_a / "config.json").read_bytes())
     card_float = _hub.render_model_card("org/vit-fp8-nvfp4", float_comp_cfg, None)
     assert "- quantized" not in card_float
@@ -1873,29 +1707,6 @@ def test_compute_checkpoint_load_matrix_limits_and_cards(tmp_path: Path) -> None
     assert "with_compute_backend" in card_float
     assert "strip_compute" in card_float
 
-    q_comp_cfg = json.loads((q_comp_dir / "config.json").read_bytes())
-    q_comp_cfg["modality"] = "vision"
-    card_q = _hub.render_model_card("org/mlp-nvfp4", q_comp_cfg, None)
-    assert "- quantized" in card_q
-    assert "model(x)" in card_q
-    assert "call_resolved" not in card_q
-
-    q_comp_stateful = dict(q_comp_cfg, has_state=True)
-    card_state = _hub.render_model_card("org/mlp-nvfp4-state", q_comp_stateful, None)
-    assert "from_pretrained_with_state" in card_state
-    assert "model(x, state)" in card_state
-
-    # Hybrid checkpoint (extra QArray outside compute entries) falls back to call_resolved
-    hybrid_cfg = json.loads((q_comp_dir / "config.json").read_bytes())
-    hybrid_cfg["modality"] = "vision"
-    hybrid_cfg["quantization"]["weights"]["entries"]["fc2.weight"] = hybrid_cfg[
-        "quantization"
-    ]["weights"]["entries"]["fc1.weight"]
-    card_hybrid = _hub.render_model_card("org/mlp-hybrid", hybrid_cfg, None)
-    assert "- quantized" in card_hybrid
-    assert "call_resolved" in card_hybrid
-
-    # 6) Clean-subprocess zero-lignax-import check for inspect_checkpoint, compute=False, render_model_card
     probe = f"""
 import json, sys
 from pathlib import Path
@@ -1919,3 +1730,420 @@ assert "lignax" not in sys.modules, sorted(k for k in sys.modules if "lignax" in
         check=False,
     )
     assert res.returncode == 0, res.stdout + res.stderr
+
+
+@pytest.fixture(scope="module")
+def compute_mlp():
+    mlp = _CustomTaggedMLP(in_dim=32, hidden_dim=32, out_dim=16, key=jr.PRNGKey(63))
+    mlp_plan = mxq.compute_plan(
+        mlp,
+        lc.presets.fp8_rowwise,
+        min_in_features=16,
+        min_out_features=16,
+        include_head=True,
+    )
+    return mxq.prepare_compute(mlp, mlp_plan, backend="emulated")
+
+
+def test_compute_checkpoint_preserves_resized_tagged_head(compute_mlp, tmp_path):
+    mlp_dir = save_model(tmp_path / "mlp_comp", compute_mlp, {})
+    mlp_small_head = _CustomTaggedMLP(
+        in_dim=32, hidden_dim=32, out_dim=8, key=jr.PRNGKey(64)
+    )
+    loaded_resized = load_weights(
+        mlp_small_head, path=mlp_dir, ignore_mismatched_head=True
+    )
+    assert isinstance(loaded_resized.fc1, ComputeLinear)
+    assert isinstance(loaded_resized.cls_proj, eqx.nn.Linear)
+    assert loaded_resized.cls_proj.weight.shape == (8, 32)
+
+
+def test_compute_checkpoint_reconstructs_and_checks_quantized_weights(tmp_path: Path):
+    mlp_q = _TinyMLP(in_dim=32, hidden_dim=32, out_dim=16, key=jr.PRNGKey(65))
+    q_w1 = lignax.quantize(
+        mlp_q.fc1.weight.astype(jnp.bfloat16),
+        lignax.presets.nvfp4_2d,
+        compute_dtype=jnp.bfloat16,
+    )
+    mlp_q_weight_only = eqx.tree_at(lambda m: m.fc1.weight, mlp_q, q_w1)
+    weight_only_dir = save_model(tmp_path / "mlp_weight_only", mlp_q_weight_only, {})
+    q_comp = ComputeLinear(
+        q_w1,
+        mlp_q.fc1.bias.astype(jnp.bfloat16),
+        policy=lc.presets.nvfp4,
+        backend="emulated",
+    )
+    mlp_q_comp = eqx.tree_at(lambda m: m.fc1, mlp_q, q_comp)
+    q_comp_dir = save_model(tmp_path / "mlp_q_comp", mlp_q_comp, {})
+
+    # Unwrapped float + compute=True reconstructs ComputeLinear(weight=QArray)
+    reloaded_q_comp = load_weights(mlp_q, path=q_comp_dir, compute=True)
+    assert isinstance(reloaded_q_comp.fc1, ComputeLinear)
+    assert isinstance(reloaded_q_comp.fc1.weight, lignax.QArray)
+    reloaded_q_comp_f16 = load_weights(
+        mlp_q, path=q_comp_dir, compute=True, dtype=jnp.float16
+    )
+    assert reloaded_q_comp_f16.fc1.weight.compute_dtype == "float16"
+
+    reloaded_q_plain = load_weights(mlp_q, path=q_comp_dir, compute=False)
+    assert isinstance(reloaded_q_plain.fc1, eqx.nn.Linear)
+    assert isinstance(reloaded_q_plain.fc1.weight, lignax.QArray)
+
+    tmpl_nvfp4 = mxq.prepare_compute(
+        mlp_q,
+        mxq.compute_plan(
+            mlp_q,
+            lc.presets.nvfp4,
+            target=mxft.TargetSpec(include=("fc1.weight",)),
+            min_in_features=16,
+            min_out_features=16,
+        ),
+        backend="native",
+    )
+    loaded_weight_only_compat = load_weights(tmpl_nvfp4, path=weight_only_dir)
+    assert isinstance(loaded_weight_only_compat.fc1, ComputeLinear)
+    assert isinstance(loaded_weight_only_compat.fc1.weight, lignax.QArray)
+
+    q_1d = lignax.quantize(
+        mlp_q.fc1.weight.astype(jnp.bfloat16),
+        lignax.presets.nvfp4,
+        compute_dtype=jnp.bfloat16,
+    )
+    weight_only_incompat_dir = save_model(
+        tmp_path / "mlp_weight_only_1d",
+        eqx.tree_at(lambda m: m.fc1.weight, mlp_q, q_1d),
+        {},
+    )
+    with pytest.raises(ValueError, match="incompatible QArray"):
+        load_weights(tmpl_nvfp4, path=weight_only_incompat_dir)
+
+    q_comp_cfg = json.loads((q_comp_dir / "config.json").read_bytes())
+    q_comp_cfg["modality"] = "vision"
+    card_q = _hub.render_model_card("org/mlp-nvfp4", q_comp_cfg, None)
+    assert "- quantized" in card_q
+    assert "model(x)" in card_q
+    assert "call_resolved" not in card_q
+
+    q_comp_stateful = dict(q_comp_cfg, has_state=True)
+    card_state = _hub.render_model_card("org/mlp-nvfp4-state", q_comp_stateful, None)
+    assert "from_pretrained_with_state" in card_state
+    assert "model(x, state)" in card_state
+
+    # A hybrid checkpoint has a quantized weight outside of a compute layer.
+    q_w2 = lignax.quantize(mlp_q.fc2.weight, lignax.presets.nvfp4)
+    hybrid = eqx.tree_at(lambda m: m.fc2.weight, mlp_q_comp, q_w2)
+    hybrid_dir = save_model(tmp_path / "hybrid", hybrid, {})
+    hybrid_cfg = json.loads((hybrid_dir / "config.json").read_bytes())
+    hybrid_cfg["modality"] = "vision"
+    card_hybrid = _hub.render_model_card("org/mlp-hybrid", hybrid_cfg, None)
+    assert "- quantized" in card_hybrid
+    assert "call_resolved" in card_hybrid
+
+
+def test_compute_checkpoint_rejects_peft_and_unregistered_operand_quantizers(
+    compute_mlp, tmp_path
+):
+    lora_comp = apply_lora(
+        compute_mlp,
+        LoRAConfig(rank=4, target=mxft.TargetSpec(include=("fc1.weight",))),
+        key=jr.PRNGKey(66),
+    )
+    with pytest.raises(ValueError, match="PEFT wrappers"):
+        save_model(tmp_path / "peft_comp", lora_comp, {})
+
+    @dataclasses.dataclass(frozen=True)
+    class _UnserializableQ:
+        encoding: lignax.Encoding = lc.presets.fp8_tensorwise.fprop.lhs.encoding
+        requires_key: bool = False
+        contracting_multiple: int = 1
+
+        def quantize_operand(self, x_canon, *, key, ctx):
+            return lc.presets.fp8_tensorwise.fprop.lhs.quantize_operand(
+                x_canon, key=key, ctx=ctx
+            )
+
+    custom_comp = ComputeLinear.from_linear(
+        compute_mlp.fc1.to_linear(),
+        lc.Policy(
+            fprop=lc.GemmSpec(_UnserializableQ(), _UnserializableQ()),
+            grad_lhs=lc.HIGH_PRECISION,
+            grad_rhs=lc.HIGH_PRECISION,
+        ),
+    )
+    with pytest.raises(TypeError, match="strip_compute"):
+        save_model(tmp_path / "custom_comp", custom_comp, {})
+
+
+def test_compute_checkpoint_limits_and_manifest_consistency(compute_mlp, tmp_path):
+    directory = save_model(tmp_path / "compute", compute_mlp, {})
+    with pytest.raises(ValueError, match="max_tensor_count"):
+        inspect_checkpoint(directory, limits=CheckpointLimits(max_tensor_count=1))
+
+    def invalid_kind(config):
+        config["quantization"]["compute"]["entries"]["fc1"]["kind"] = "conv3d"
+        return config
+
+    def unreferenced_policy(config):
+        policies = config["quantization"]["compute"]["policies"]
+        policies["p99"] = policies["p0"]
+        return config
+
+    for mutate, error in [
+        (invalid_kind, "unsupported kind"),
+        (unreferenced_policy, "unreferenced policy"),
+    ]:
+        tampered = save_model(tmp_path / mutate.__name__, compute_mlp, {})
+        _rebind_checkpoint_files(tampered, config_mutator=mutate)
+        with pytest.raises(ValueError, match=error):
+            inspect_checkpoint(tampered)
+
+
+class _TableModel(eqx.Module):
+    tokens: eqx.nn.Embedding
+    proj: eqx.nn.Linear
+
+    def __init__(self, *, key):
+        e, p = jr.split(key)
+        self.tokens = eqx.nn.Embedding(13, 65, key=e)
+        self.proj = eqx.nn.Linear(65, 8, key=p)
+
+    def __call__(self, ids):
+        from meristax.core.layers._apply import _layer_compute_dtype
+
+        x = jax.vmap(self.tokens)(ids)
+        assert _layer_compute_dtype(self.tokens) == x.dtype
+        assert self.tokens.num_embeddings == 13
+        assert self.tokens.embedding_size == x.shape[-1]
+        return jax.vmap(self.proj)(x)
+
+
+def test_lookup_only_plan_needs_no_calibration_examples():
+    model = _TableModel(key=jr.key(43))
+    plan = lignax.QuantPlan(
+        rules=(
+            lignax.Rule(pattern="tokens.weight", spec=lignax.presets.w4_per_channel),
+        )
+    )
+    config = mxq.WeightPTQConfig(plan, packed_embeddings="mse")
+    direct, report = mxq.quantize_weights(model, plan, config=config)
+    fitted, _ = mxq.quantize_ptq(model, weights=config)
+    entry = report.leaves["tokens.weight"]
+    assert entry.resident_packed and entry.method_effective == "mse"
+    assert entry.method_requested == "gptq"
+    _assert_qarrays_exact(fitted, direct)
+    with pytest.raises(ValueError, match="lookup-only"):
+        mxq.quantize_ptq(
+            model, weights=mxq.WeightPTQConfig(plan, packed_embeddings="rtn", magr=True)
+        )
+    with pytest.raises(ValueError, match=r"tokens\.weight.*NaN"):
+        mxq.quantize_ptq(model, weights=config, compute_dtype=jnp.float4_e2m1fn)
+
+
+@pytest.mark.parametrize("other", ["embedding", "linear"])
+def test_packed_lookup_rejects_shared_template_weights(tmp_path, monkeypatch, other):
+    class TablePair(eqx.Module):
+        tokens: eqx.nn.Embedding
+        layer: eqx.nn.Embedding | eqx.nn.Linear
+
+        def __init__(self, *, key, tied=False):
+            e, p = jr.split(key)
+            self.tokens = eqx.nn.Embedding(13, 65, key=e)
+            layer = (
+                eqx.nn.Embedding(13, 65, key=p)
+                if other == "embedding"
+                else eqx.nn.Linear(65, 13, key=p)
+            )
+            if tied:
+                layer = eqx.tree_at(lambda m: m.weight, layer, self.tokens.weight)
+            self.layer = layer
+
+    monkeypatch.setitem(_MODEL_REGISTRY, "_test_table_pair", {"language": TablePair})
+    model = TablePair(key=jr.key(1))
+    spec = _channel_qspec(lignax.IntFormat(bits=4, signed=True))
+    packed = lignax.quantize(model.tokens.weight, spec).pack()
+    net = eqx.tree_at(lambda m: m.tokens.weight, model, packed)
+    path = save_model(tmp_path / "table", net, {})
+    _assert_qarrays_exact(from_pretrained(path), net)
+    tied = TablePair(key=jr.key(1), tied=True)
+    error = r"shared packed embedding.*tokens\.weight.*layer\.weight"
+    with pytest.raises(ValueError, match=error):
+        inspect_checkpoint(path, model=tied)
+    with pytest.raises(ValueError, match=error):
+        load_weights(tied, path=path)
+    with pytest.raises(ValueError, match=error):
+        from_pretrained(path, tied=True)
+
+
+def test_packed_lookup_requires_nan_capable_compute_dtype(tmp_path, monkeypatch):
+    model = _TableModel(key=jr.key(1))
+    spec = _channel_qspec(lignax.IntFormat(bits=4, signed=True))
+    packed = lignax.quantize(model.tokens.weight, spec).pack()
+    net = eqx.tree_at(lambda m: m.tokens.weight, model, packed)
+    invalid = lignax.with_compute_dtype(net, jnp.float4_e2m1fn)
+    error = r"tokens\.weight.*NaN"
+    with pytest.raises(ValueError, match=error):
+        mxq.call_resolved(invalid, lambda _: None)
+    with pytest.raises(ValueError, match=error):
+        save_model(tmp_path / "invalid", invalid, {})
+
+    path = save_model(tmp_path / "valid", net, {})
+    floating = save_model(tmp_path / "floating", model, {})
+    kept = load_weights(net, path=floating, strict=False)
+    _assert_qarrays_exact(kept.tokens, net.tokens)
+    monkeypatch.setattr(
+        "meristax.serialization.read_tensors",
+        lambda *args, **kwargs: pytest.fail("read tensors before dtype validation"),
+    )
+    with pytest.raises(ValueError, match=error):
+        load_weights(model, path=path, dtype=jnp.float4_e2m1fn)
+    with pytest.raises(ValueError, match=error):
+        load_weights(net, path=floating, dtype=jnp.float4_e2m1fn, strict=False)
+    with pytest.raises(ValueError, match="real floating dtype"):
+        load_weights(model, path=path, dtype=jnp.float8_e8m0fnu)
+
+    def invalid_dtype(config):
+        quant = config["quantization"]
+        quant["weights"]["entries"]["tokens.weight"]["compute_dtype"] = "float4_e2m1fn"
+        quant["fingerprint"] = _quantization_fingerprint(
+            lignax.PlanManifest.from_dict(quant["weights"]),
+            None,
+            resident_packed=tuple(quant["resident_packed"]),
+        )
+        return config
+
+    _rebind_checkpoint_files(path, config_mutator=invalid_dtype)
+    with pytest.raises(ValueError, match=error):
+        inspect_checkpoint(path)
+
+
+def test_packed_lookup_survives_reload_resolution_and_adapter_lineage(
+    tmp_path, monkeypatch
+):
+    from meristax.core._quantize import logical_param_count
+    from meristax.core.parameters import trainable_mask
+    from meristax.finetune.peft._compat import hash_inexact_pytree
+
+    m = _TableModel(key=jr.key(43))
+    spec = lignax.presets.w4_per_channel
+    plan = lignax.QuantPlan(
+        rules=tuple(
+            lignax.Rule(pattern=path, spec=spec)
+            for path in ("tokens.weight", "proj.weight")
+        )
+    )
+    ids = jnp.array([2, 0, 9, 2, 12])
+
+    def forward(net, x):
+        return net(x)
+
+    with pytest.raises(ValueError, match="unsupported_layer"):
+        mxq.quantize_ptq(m, forward, [ids], weights=plan)
+    opts = mxq.WeightPTQConfig(plan, packed_embeddings="rtn")
+    pre = mxq.explain_ptq(m, weights=opts)
+    assert pre.embedding_methods == {"tokens.weight": ("gptq", "rtn")}
+    net, report = mxq.quantize_ptq(
+        m, forward, [ids], weights=opts, measure_stage_drift=True
+    )
+    entry = report.weight_ptq.leaves["tokens.weight"]
+    assert entry.resident_packed and entry.fallback_reason == "embedding_lookup"
+    assert (entry.method_requested, entry.method_effective) == ("gptq", "rtn")
+    assert net.tokens.weight.packed and not net.proj.weight.packed
+    assert net.tokens.weight.values.shape == (13, 33)
+    unpacked = lignax.unpack_tree(net)
+    assert logical_param_count(m) == logical_param_count(net)
+    assert not trainable_mask(net).tokens.weight.scale
+    path = save_model(tmp_path / "table", net, {})
+    assert inspect_checkpoint(path).quantization["resident_packed"] == ["tokens.weight"]
+    original = lignax.packing.unpack_values_host
+
+    def guard(packed_values, *args, **kwargs):
+        assert packed_values.shape != (13, 33)
+        return original(packed_values, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lignax.packing, "unpack_values_host", guard)
+        loaded = load_weights(m, path=path)
+    assert loaded.tokens.weight.packed and not loaded.proj.weight.packed
+    _assert_qarrays_exact(loaded, net)
+
+    def digest(model):
+        return hash_inexact_pytree(
+            model,
+            include_head=True,
+            include_values=True,
+            logical_ids_only=False,
+            prefix="",
+        )
+
+    reference = digest(unpacked)
+    # Force several chunks, with row padding and a short last chunk.
+    monkeypatch.setattr("meristax._safetensors._HOST_CHUNK_BYTES", 201)
+    copy = save_model(tmp_path / "copy", loaded, {})
+    assert (path / "model.safetensors").read_bytes() == (
+        copy / "model.safetensors"
+    ).read_bytes()
+
+    assert digest(unpacked) == digest(loaded) == reference
+    expected = mxq.call_resolved(unpacked, lambda f: f(ids))
+    for checkpoint in (False, True):
+        actual = eqx.filter_jit(
+            lambda n, x, checkpoint=checkpoint: mxq.call_resolved(
+                n, lambda f: mxq.call_resolved(f, lambda g: g(x)), checkpoint=checkpoint
+            )
+        )(loaded, ids)
+        np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+    adapters = apply_lora(
+        loaded,
+        LoRAConfig(rank=2, target=mxft.TargetSpec(include=("proj",))),
+        key=jr.key(20),
+    )
+    mxft.save_delta(
+        adapters,
+        tmp_path / "delta",
+        base_model=loaded,
+        spec=mxft.TrainableSpec(mode="peft", method_name="lora", train_head=False),
+    )
+    mxft.load_delta(unpacked, tmp_path / "delta")
+    changed = eqx.tree_at(
+        lambda m: m.tokens.weight.scale, loaded, loaded.tokens.weight.scale * 2
+    )
+    assert digest(changed) != digest(loaded)
+    with pytest.raises(ValueError):
+        mxft.load_delta(changed, tmp_path / "delta")
+    with pytest.raises(ValueError, match="shared packed embedding"):
+        shared = jax.tree.map(lambda x: x, (loaded.tokens, loaded.tokens))
+        mxq.call_resolved(shared, lambda _: None)
+    for index, paths in enumerate(
+        ([], ["tokens.weight"] * 2, ["missing.weight"], ["proj.weight"])
+    ):
+        corrupt = save_model(tmp_path / f"residency-{index}", loaded, {})
+        _rebind_checkpoint_files(
+            corrupt,
+            config_mutator=lambda c, paths=paths: (
+                c | {"quantization": c["quantization"] | {"resident_packed": paths}}
+            ),
+        )
+        with pytest.raises(ValueError, match="resident_packed|fingerprint"):
+            inspect_checkpoint(corrupt)
+
+
+def test_row_packed_convolution_roundtrip_restores_shape(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    monkeypatch.setattr("meristax._safetensors._HOST_CHUNK_BYTES", 175)
+
+    conv = eqx.nn.Conv2d(64, 32, 1, key=jr.key(42))
+    spec = lignax.presets.w4_per_channel
+    level = replace(spec.encoding.scales[0], granularity=lignax.Channel((-3, -2, -1)))
+    spec = replace(spec, encoding=replace(spec.encoding, row_ndim=3, scales=(level,)))
+    net, _ = mxq.quantize_ptq(
+        conv, weights=mxq.WeightPTQConfig(spec, method="rtn", allow_conv=True)
+    )
+    path = save_model(tmp_path / "conv", net, {})
+    loaded = load_weights(conv, path=path)
+    assert loaded.weight.values.shape == (32, 64, 1, 1)
+    np.testing.assert_array_equal(net.weight.values, loaded.weight.values)
+    header = read_safetensors_header(
+        path / "model.safetensors", CheckpointLimits(), label="conv"
+    )
+    assert header.tensors["weight.values"].shape == (32, 32)

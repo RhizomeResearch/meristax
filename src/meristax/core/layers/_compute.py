@@ -38,6 +38,18 @@ _VALID_BACKENDS: frozenset[str] = frozenset({"native", "emulated"})
 _VALID_VMAP_AXES: frozenset[str] = frozenset({"coalesce", "independent"})
 
 
+def _linear_conversion_error(layer: eqx.nn.Linear) -> str | None:
+    """Only vector projections that round-trip through plain Linear can be replaced."""
+    if "scalar" in (layer.in_features, layer.out_features):
+        return "ComputeLinear does not support scalar inputs or outputs."
+    if type(layer) is not eqx.nn.Linear and (
+        type(layer).__call__ is not eqx.nn.Linear.__call__
+        or dataclasses.fields(layer) != dataclasses.fields(eqx.nn.Linear)
+    ):
+        return "ComputeLinear cannot preserve a custom Linear call or fields."
+    return None
+
+
 def _validate_out_feature_axis(out_feature_axis: Any) -> OutFeatureAxis:
     if out_feature_axis is None:
         return None
@@ -292,11 +304,13 @@ class ComputeLinear(eqx.Module):
         out_feature_axis: OutFeatureAxis = None,
         vmap_axes: VmapAxesMode = "coalesce",
     ) -> ComputeLinear:
-        """Convert an ``eqx.nn.Linear`` into a ``ComputeLinear`` zero-copy."""
+        """Convert a standard vector-to-vector ``eqx.nn.Linear`` into a ``ComputeLinear`` zero-copy."""
         if not isinstance(layer, eqx.nn.Linear):
             raise TypeError(
                 f"ComputeLinear.from_linear requires an eqx.nn.Linear, got {type(layer).__name__}."
             )
+        if error := _linear_conversion_error(layer):
+            raise ValueError(error)
         return cls(
             layer.weight,
             layer.bias,

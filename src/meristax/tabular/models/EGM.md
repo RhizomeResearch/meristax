@@ -50,6 +50,8 @@ followed by test rows) and returns predictions for the test rows.
 
 ## Invariants
 
+- Both sides of the `n_train` split contain real rows. Imputation and the train/test boundary do not specify padding.
+  Activation calibration therefore observes every row passed to each projection.
 - Inputs are one unbatched dataset: `x` is `(rows, columns)`, `y` holds labels or targets for at least the first
   `n_train` rows, and the first `n_train` rows are the in-context training set; use `jax.vmap` over datasets
   [tabpfn.py:TabPFN, tabpfn.py:TabPFN.features].

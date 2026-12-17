@@ -5,9 +5,11 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
+import lignax
 import numpy as np
 import pytest
 
+import meristax.quantize as mxq
 from meristax import serialization
 from meristax.catalog import model_info
 from meristax.core.layers import Attention, BlockChunk, Mlp, SwiGluFused
@@ -55,6 +57,43 @@ def test_forward_shape_finite_and_monotonic(model):
     assert output.shape == (2, 2, 4, 5)
     assert bool(jnp.all(jnp.isfinite(output)))
     assert bool(jnp.all(jnp.diff(output, axis=-1) >= 0))
+
+
+def test_calibration_excludes_padding_but_keeps_missing_and_withheld_patches():
+    model = _tiny(num_layers=2, group_every_n=2)
+    # Each variate starts with a partly padded patch. The remaining patches
+    # are [padding, missing] and [observed, withheld], respectively.
+    values = jnp.arange(22, dtype=jnp.float32).reshape(2, 11)
+    values = values.at[0, :7].set(1e4).at[1, :3].set(-1e4)
+    mask = jnp.zeros_like(values, dtype=jnp.int8)
+    mask = mask.at[0, 3:7].set(1).at[0, 7:].set(2).at[1, 7:].set(4)
+    groups = jnp.zeros_like(values, dtype=jnp.int32)
+    plan = mxq.activation_plan(
+        model,
+        lignax.presets.a8_static_per_tensor,
+        include_qkv_inputs=True,
+        include_head=True,
+    )
+    _, report = mxq.calibrate_activations(
+        model,
+        plan,
+        lambda net, *args: net(*args, inference=True),
+        [(values, mask, groups, jnp.zeros_like(groups))],
+    )
+    sites = {s.path: s for s in report.sites}
+    assert all(s.valid_mask_active for s in sites.values())
+    inputs = sites["patch_encoder.projection.residual_layer.quantizer"]
+    assert (inputs.min_val, inputs.max_val) == (0.0, 21.0)
+    assert inputs.sample_count == inputs.excluded_elements == 3 * 12
+    for path in ("blocks.0.blocks.0.ffn.w12.quantizer", "decoder.mlp.fc1.quantizer"):
+        assert sites[path].sample_count == sites[path].excluded_elements == 3 * 16
+    # Per head, time attention allows 1 + (1 + 2) causal pairs and
+    # group attention allows 1² + 2² pairs across variates.
+    for index, pairs in enumerate((4, 5)):
+        prefix = f"blocks.0.blocks.{index}.attn.attention.act_quant."
+        assert sites[prefix + "probs"].sample_count == 2 * pairs
+        for operand in "qkv":
+            assert sites[prefix + operand].sample_count == 3 * 16
 
 
 def test_fp16_quantiles_add_base_before_rounding_the_cumulative_increments(model):

@@ -14,15 +14,15 @@ import lignax
 from jax.typing import DTypeLike
 from jaxtyping import PRNGKeyArray
 
-from meristax.core._quantize import require_no_compute_layers
 from meristax.core.tags import Tagger
 
 from ._paths import detach_act_quant, reattach_act_quant, with_leaves
-from ._placement import Placement, align_to_matrix, place_tree
-from ._plan import dequantize, round_to_nearest
+from ._placement import Placement, align_to_matrix, place_tree, solver_mesh
+from ._plan import require_finite_rounding, round_to_nearest, weight_error
 from ._qlora_stream import (
     SVDMethod,
     attach_adapters,
+    check_adapter_range,
     select_qlora_layers,
     split_singular_values,
     truncated_svd,
@@ -34,8 +34,7 @@ if TYPE_CHECKING:
 
 @eqx.filter_jit
 def _fit_adapter(
-    weight: jax.Array,
-    base_weight: jax.Array,
+    error: jax.Array,
     *,
     rank: int,
     scaling: float,
@@ -44,22 +43,32 @@ def _fit_adapter(
     svd: SVDMethod,
     key: PRNGKeyArray | None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Fit ``A`` and ``B`` to the error of *base_weight*, the quantized *weight*.
-
-    Also returns *weight* without the adapter, which is what the next round quantizes.
-    """
+    """Fit ``A`` and ``B`` to the error of the deployed base, and report their peak."""
     from meristax.finetune.peft.lora import _mask_projection_segments
 
-    error = weight - base_weight
     error = error.T if fan_in_fan_out else error
     error = _mask_projection_segments(error, projection_segments)
     u, singular_values, vh = truncated_svd(error, rank, svd=svd, key=key)
     lora_A, lora_B = split_singular_values(u, singular_values, vh, scaling)
     lora_B = _mask_projection_segments(lora_B, projection_segments)
-    delta = (lora_B @ lora_A) * scaling
-    return lora_A, lora_B, weight - (delta.T if fan_in_fan_out else delta)
+    peak = jnp.maximum(jnp.max(jnp.abs(lora_A)), jnp.max(jnp.abs(lora_B)))
+    return lora_A, lora_B, peak
 
 
+@eqx.filter_jit
+def _without_adapter(
+    weight: jax.Array,
+    lora_A: jax.Array,
+    lora_B: jax.Array,
+    scaling: float,
+    fan_in_fan_out: bool,
+) -> jax.Array:
+    """Form the dense residual only when there is another quantization step."""
+    delta = jnp.matmul(lora_B, lora_A, precision="highest") * scaling
+    return weight - (delta.T if fan_in_fan_out else delta)
+
+
+@solver_mesh
 def apply_loftq[M: eqx.Module](
     model: M,
     plan: lignax.QuantPlan,
@@ -89,7 +98,6 @@ def apply_loftq[M: eqx.Module](
             when ``svd == "lowrank"`` or ``target \\ plan`` is non-empty.
         TypeError: On non-linear modules matched by ``lora_config.target``.
     """
-    require_no_compute_layers(model, "apply_loftq")
     if type(num_iters) is not int or num_iters < 1:
         raise ValueError(f"num_iters must be an int >= 1, got {num_iters!r}.")
     layers = select_qlora_layers(
@@ -126,15 +134,14 @@ def apply_loftq[M: eqx.Module](
         if target.key is not None:
             keys = jr.split(align_to_matrix(target.key, weight), num_iters)
         unadapted = weight
-        for iter_key in keys:
+        for step, iter_key in enumerate(keys, 1):
             # Codes are written and read outside of the program with the SVD: XLA cannot
             # compile the two together on CUDA for some shapes of 2-bit codes.
             quantized = round_to_nearest(
                 unadapted, layers.specs[path], compute_dtype=dtype
             )
-            lora_A, lora_B, unadapted = _fit_adapter(
-                weight,
-                dequantize(quantized, jnp.float32),
+            lora_A, lora_B, peak = _fit_adapter(
+                weight_error(weight, quantized),
                 rank=lora_config.rank,
                 scaling=layers.scaling,
                 fan_in_fan_out=lora_config.fan_in_fan_out,
@@ -142,6 +149,11 @@ def apply_loftq[M: eqx.Module](
                 svd=svd,
                 key=iter_key,
             )
+            if step < num_iters:
+                unadapted = _without_adapter(
+                    weight, lora_A, lora_B, layers.scaling, lora_config.fan_in_fan_out
+                )
+        check_adapter_range(path, float(peak), dtype)
         weights[path], *factors = jax.block_until_ready(
             layers.place(
                 (quantized, lora_A.astype(dtype), lora_B.astype(dtype)), path, device
@@ -152,6 +164,7 @@ def apply_loftq[M: eqx.Module](
         if path not in weights:
             weight, dtype = layers.load(path, device)
             quantized = round_to_nearest(weight, spec, compute_dtype=dtype)
+            require_finite_rounding(path, weight, quantized)
             weights[path] = jax.block_until_ready(layers.place(quantized, path, device))
 
     adapted = attach_adapters(

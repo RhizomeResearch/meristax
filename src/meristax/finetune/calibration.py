@@ -10,9 +10,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.sharding import NamedSharding, PartitionSpec
 
 from .config import CalibrationArtifact
-from .peft._compat import validate_logical_parameter_schema
 
 CalibrationCollectorKind = Literal[
     "activation_covariance", "activation_svd", "input_covariance"
@@ -56,6 +56,9 @@ def initialize_calibration_collector(
     logical IDs for RegMean input statistics. Each observation is one row after
     flattening all leading dimensions of an update value.
     """
+
+    # Importing PEFT here keeps the solver helpers available when its modules load.
+    from .peft._compat import validate_logical_parameter_schema
 
     if kind not in {
         "activation_covariance",
@@ -258,11 +261,14 @@ def finalize_calibration_collector(
                     f"{state.rank} requires at least {state.rank} effective samples; "
                     f"got {effective_samples}."
                 )
+            covariance = _solver_matrix(covariance)
             eigenvalues, eigenvectors = jnp.linalg.eigh(covariance)
-            order = jnp.argsort(eigenvalues)[::-1][: state.rank]
             statistics.update(
-                right_singular_vectors=eigenvectors[:, order].T,
-                singular_values=jnp.sqrt(jnp.maximum(eigenvalues[order], 0)),
+                right_singular_vectors=eigenvectors[:, -state.rank :].T[::-1],
+                singular_values=jnp.sqrt(
+                    jnp.maximum(eigenvalues[-state.rank :][::-1], 0)
+                ),
+                total_variance=jnp.trace(covariance),
             )
         elif state.kind == "activation_covariance":
             statistics["covariance"] = covariance
@@ -474,6 +480,62 @@ def _validate_compatible_states(
         )
 
 
+def _solver_matrix(matrix: jax.Array) -> jax.Array:
+    """Replicate explicitly partitioned matrix axes for dense SVD and eigh."""
+
+    sharding = jax.typeof(matrix).sharding
+    if sharding.mesh.explicit_axes and any(sharding.spec):
+        matrix = jax.reshard(matrix, NamedSharding(sharding.mesh, PartitionSpec()))
+    return matrix.astype(jnp.result_type(matrix, jnp.float32))
+
+
+def _svd_variance_ratios(
+    logical_id: str,
+    vectors: jax.Array,
+    singular_values: object,
+    total_variance: object | None = None,
+) -> np.ndarray:
+    """Score one layer on the host for EVA's global, deterministic rank allocation."""
+
+    values = np.asarray(singular_values, dtype=np.float64)
+    if (
+        vectors.ndim != 2
+        or not 0 < vectors.shape[0] <= vectors.shape[1]
+        or values.shape != (vectors.shape[0],)
+    ):
+        raise ValueError(
+            f"Calibration artifact {logical_id!r} has incompatible SVD shapes."
+        )
+    if (
+        not np.all(np.isfinite(values))
+        or np.any(values < 0)
+        or np.any(np.diff(values) > 0)
+    ):
+        raise ValueError(
+            f"Calibration artifact {logical_id!r} needs finite, nonnegative singular values in descending order."
+        )
+    # Scale before squaring to avoid overflow from a change of activation units.
+    if total_variance is None:
+        if values[0] == 0:
+            return values
+        energy = np.square(values / values[0])
+        return energy / energy.sum()
+
+    total = np.asarray(total_variance, dtype=np.float64)
+    if total.ndim == 0 and np.isfinite(total) and total >= 0:
+        if total == 0 and values[0] == 0:
+            return values
+        if total > 0:
+            ratios = np.square(values / np.sqrt(total))
+            # The trace and the eigensolver round independently in FP32.
+            if ratios.sum() <= 1 + 1e-4:
+                return ratios
+    raise ValueError(
+        f"Calibration artifact {logical_id!r} requires finite scalar total_variance "
+        "covering the retained singular values."
+    )
+
+
 def _validate_statistics(logical_id: str, artifact: CalibrationArtifact) -> None:
     statistics = artifact.statistics
     if not isinstance(statistics, Mapping):
@@ -498,16 +560,12 @@ def _validate_statistics(logical_id: str, artifact: CalibrationArtifact) -> None
             f"Calibration artifact {logical_id!r} has invalid kind or statistic payload."
         )
     if artifact.kind == "activation_svd":
-        vectors = jnp.asarray(statistics["right_singular_vectors"])
-        singular_values = jnp.asarray(statistics.get("singular_values"))
-        if (
-            vectors.ndim != 2
-            or singular_values.ndim != 1
-            or vectors.shape[0] != singular_values.shape[0]
-        ):
-            raise ValueError(
-                f"Calibration artifact {logical_id!r} has incompatible SVD shapes."
-            )
+        _svd_variance_ratios(
+            logical_id,
+            jnp.asarray(statistics["right_singular_vectors"]),
+            statistics.get("singular_values"),
+            statistics.get("total_variance"),
+        )
         return
     matrix = jnp.asarray(statistics[expected_key])
     if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:

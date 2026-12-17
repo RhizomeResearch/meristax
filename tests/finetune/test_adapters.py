@@ -319,6 +319,27 @@ def test_adapter_fusion_attaches_attention_to_named_banks(adapter_bank):
     assert fused(jnp.ones((2, 3))).shape == (2,)
 
 
+def test_adapter_fusion_learns_from_uniform_attention():
+    fusion = mxft.AdapterFusion(2, 2, key=jr.key(3))
+    x = jnp.array([1.0, 0.0])
+    outputs = (x, -x)
+
+    def score(module):
+        return module(x, outputs)[0]
+
+    # At equal probabilities with opposite values, the initial query
+    # derivative is the difference of the keys divided by twice sqrt(dim).
+    initial, grads = eqx.filter_value_and_grad(score)(fusion)
+    expected = jnp.outer(fusion.key.weight[:, 0], x) / jnp.sqrt(x.size)
+    assert initial == 0
+    assert jnp.any(grads.query.weight)
+    assert jnp.allclose(grads.query.weight, expected, atol=1e-6)
+
+    updated = eqx.apply_updates(fusion, grads)
+    assert updated.attention_weights(x, outputs)[0] > 0.5
+    assert jnp.any(eqx.filter_grad(score)(updated).key.weight)
+
+
 @pytest.mark.parametrize("dtype", (jnp.float32, jnp.bfloat16))
 def test_adapter_fusion_attention_uses_adapter_keys(dtype):
     fusion = mxft.AdapterFusion(2, 2, key=jr.PRNGKey(0))

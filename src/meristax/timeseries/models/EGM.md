@@ -29,6 +29,10 @@ exposed both as a raw backbone over flattened variates and through a `predict` r
 
 ## Invariants
 
+- `T0._encode` returns the normalized tokens and a boolean calibration mask shaped `(variates, patches, 1)`. The first
+  group ID must be nonnegative and at least one cell must be non-padding. Missing and withheld values count as real
+  tokens. This mask applies to observations through the encoder, blocks and decoder and leaves the original attention
+  and prediction semantics intact [t0.py:T0.\_encode, t0.py:T0.\_\_call\_\_].
 - Constructor checks raise `ValueError` unless `embed_dim % num_heads == 0`, `embed_dim / num_heads` is even (XPos),
   `group_every_n` divides `num_layers` when positive, `patch_size >= 1`, and `quantile_levels` is non-empty with every
   value in `(0, 1)`; levels are stored sorted [t0.py:T0.\_\_init\_\_].

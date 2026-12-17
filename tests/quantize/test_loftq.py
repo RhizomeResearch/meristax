@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 from pathlib import Path
 
 import equinox as eqx
@@ -71,6 +72,7 @@ class _PartialModel(eqx.Module):
         self.head = _lin(64, 4, ks[3])
 
 
+@jax.default_matmul_precision("highest")
 def test_loftq_full_svd_matches_huggingface_peft_reference():
     ref = json.loads(_FIXTURE_PATH.read_text(encoding="utf-8"))
     meta = ref["metadata"]
@@ -124,6 +126,28 @@ def test_loftq_full_svd_matches_huggingface_peft_reference():
             assert jnp.allclose(recon_scaled, ref_recon, atol=1e-4)
 
 
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
+def test_loftq_fits_the_deployed_base_before_narrowing_the_factors(dtype):
+    linear = eqx.nn.Linear(32, 24, use_bias=False, key=jr.key(9))
+    plan = mxq.weight_plan(linear, lignax.presets.w8_per_channel, min_in_features=1)
+    config = LoRAConfig(rank=4, alpha=4, target=TargetSpec(include=("weight",)))
+    result = mxq.apply_loftq(linear, plan, config, svd="full", compute_dtype=dtype)
+
+    # FP32 reconstruction can round to a different half than the FP64 product.
+    weight = np.asarray(linear.weight, dtype=np.float32)
+    scale = np.max(np.abs(weight), axis=1, keepdims=True) / 127
+    base = (np.rint(weight / scale) * scale).astype(dtype)
+    np.testing.assert_array_equal(result.base.weight.dequantize(), base)
+    u, s, vh = np.linalg.svd(weight.astype(np.float64) - base, full_matrices=False)
+    expected = (u[:, :4] * s[:4]) @ vh[:4]
+    actual = np.asarray(result.lora_B, np.float64) @ np.asarray(
+        result.lora_A, np.float64
+    )
+    assert np.linalg.norm(actual - expected) < np.linalg.norm(expected) * float(
+        jnp.finfo(dtype).eps
+    )
+
+
 def test_loftq_with_2_bit_codes_leaves_only_the_smallest_singular_values():
     """CUDA cannot compile a program that reads codes of this shape and runs an SVD."""
     w8 = lignax.presets.w8_per_channel
@@ -144,6 +168,7 @@ def test_loftq_with_2_bit_codes_leaves_only_the_smallest_singular_values():
     assert np.linalg.norm(residual) == pytest.approx(np.linalg.norm(dropped), rel=1e-5)
 
 
+@jax.default_matmul_precision("highest")
 def test_loftq_lowrank_svd_mse_projection_segments_and_fan_in_fan_out():
     k = jr.PRNGKey(10)
     nf4 = lignax.presets.make_nf4(block_size=64)
@@ -280,6 +305,17 @@ def test_loftq_lowrank_svd_mse_projection_segments_and_fan_in_fan_out():
     assert isinstance(wrapped_bias.base.bias, lignax.QArray)
 
 
+def test_loftq_checks_rounded_weights_outside_the_adapter_targets():
+    model = _PartialModel(key=jr.key(9))
+    model = eqx.tree_at(
+        lambda m: m.proj.weight, model, replace_fn=lambda w: w.at[0, 0].set(jnp.inf)
+    )
+    plan = mxq.weight_plan(model, lignax.presets.mxfp4, min_in_features=64)
+    config = LoRAConfig(rank=4, target=TargetSpec(include=("qkv.weight",)))
+    with pytest.raises(ValueError, match=r"proj\.weight"):
+        mxq.apply_loftq(model, plan, config, svd="full")
+
+
 def test_loftq_four_partitions_compute_dtype_and_device_placement():
     k = jr.PRNGKey(20)
     nf4 = lignax.presets.make_nf4(block_size=64)
@@ -371,6 +407,14 @@ def test_loftq_upfront_validation_guards():
     plan = mxq.weight_plan(lin, nf4, min_in_features=16)
     valid_cfg = LoRAConfig(rank=4, alpha=8.0, target=TargetSpec(include=("weight",)))
 
+    with pytest.raises(ValueError, match="float16 cannot represent"):
+        mxq.apply_loftq(
+            lin,
+            plan,
+            dataclasses.replace(valid_cfg, alpha=1e-16),
+            svd="full",
+            compute_dtype=jnp.float16,
+        )
     # num_iters < 1
     with pytest.raises(ValueError, match="num_iters"):
         mxq.apply_loftq(lin, plan, valid_cfg, num_iters=0, svd="full")
@@ -388,13 +432,11 @@ def test_loftq_upfront_validation_guards():
             LoRAConfig(rank=0, target=TargetSpec(include=("weight",))),
             svd="full",
         )
-    with pytest.raises(ValueError, match="alpha"):
-        mxq.apply_loftq(
-            lin,
-            plan,
-            LoRAConfig(rank=4, alpha=0.0, target=TargetSpec(include=("weight",))),
-            svd="full",
-        )
+    for alpha in (0.0, math.nan, math.inf):
+        with pytest.raises(ValueError, match="alpha"):
+            mxq.apply_loftq(
+                lin, plan, dataclasses.replace(valid_cfg, alpha=alpha), svd="full"
+            )
     with pytest.raises(ValueError, match="kaiming_A_zero_B"):
         mxq.apply_loftq(
             lin,

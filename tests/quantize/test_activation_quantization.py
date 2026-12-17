@@ -194,80 +194,43 @@ def test_containers_validation_static_delegation_and_batched_dispatch():
     assert jnp.allclose(out_flat, out_ref, atol=1e-6)
 
 
-def test_inactive_attention_act_quant_produces_identical_stablehlo_and_cudnn_guards():
+@pytest.mark.parametrize("leading", [(), (2,)], ids=["rank_three", "batched"])
+def test_inactive_attention_has_the_same_lowering_as_plain_sdpa(leading):
     from meristax.core.layers.attention import _unfused_dot_product_attention
 
-    key = jr.PRNGKey(10)
-    x = jr.normal(jr.PRNGKey(11), (8, 16))
-    ctx = jr.normal(jr.PRNGKey(12), (6, 16))
-    q_sdpa = jr.normal(jr.PRNGKey(20), (4, 8, 4))
-    k_sdpa = jr.normal(jr.PRNGKey(21), (4, 6, 4))
-    v_sdpa = jr.normal(jr.PRNGKey(22), (4, 6, 4))
+    q = jax.ShapeDtypeStruct((*leading, 4, 8, 4), jnp.float32)
+    kv = jax.ShapeDtypeStruct((*leading, 4, 6, 4), jnp.float32)
 
-    def _strip_fn_name(hlo: str) -> str:
+    def lowered(fn):
+        hlo = jax.jit(fn).lower(q, kv, kv).as_text("stablehlo")
         return "\n".join(
             line for line in hlo.splitlines() if not line.startswith("module @")
         )
 
-    # 1. _unfused_dot_product_attention(..., act_quant=None) emits string-identical
-    # StableHLO to the inline pre-refactor SDPA expression (both ellipsis and rank-3 modes).
-    def baseline_sdpa_ellipsis(q, k, v):
+    def baseline(q, k, v):
         attn = jnp.einsum(
             "...hqd,...hkd->...hqk", q, k, preferred_element_type=jnp.float32
         ) / jnp.sqrt(4)
-        attn = jax.nn.softmax(attn, axis=-1, where=None).astype(q.dtype)
-        return jnp.einsum("...hqk,...hkd->...hqd", attn, v)
+        return jnp.einsum("...hqk,...hkd->...hqd", jax.nn.softmax(attn, axis=-1), v)
 
-    def baseline_sdpa_rank3(q, k, v):
-        attn = jnp.einsum(
-            "hqd,hkd->hqk", q, k, preferred_element_type=jnp.float32
-        ) / jnp.sqrt(4)
-        attn = jax.nn.softmax(attn, axis=-1, where=None).astype(q.dtype)
-        return jnp.einsum("hqk,hkd->hqd", attn, v)
-
-    hlo_ref_e = _strip_fn_name(
-        jax.jit(baseline_sdpa_ellipsis)
-        .lower(q_sdpa, k_sdpa, v_sdpa)
-        .as_text("stablehlo")
-    )
-    hlo_act_e = _strip_fn_name(
-        jax.jit(
-            lambda q, k, v: _unfused_dot_product_attention(
-                q,
-                k,
-                v,
-                head_dim=4,
-                out_dtype=q.dtype,
-                use_ellipsis=True,
-                act_quant=None,
-            )
+    def inactive(q, k, v):
+        return _unfused_dot_product_attention(
+            q,
+            k,
+            v,
+            head_dim=4,
+            out_dtype=q.dtype,
+            use_ellipsis=bool(leading),
+            act_quant=None,
         )
-        .lower(q_sdpa, k_sdpa, v_sdpa)
-        .as_text("stablehlo")
-    )
-    assert hlo_act_e == hlo_ref_e
 
-    hlo_ref_r3 = _strip_fn_name(
-        jax.jit(baseline_sdpa_rank3).lower(q_sdpa, k_sdpa, v_sdpa).as_text("stablehlo")
-    )
-    hlo_act_r3 = _strip_fn_name(
-        jax.jit(
-            lambda q, k, v: _unfused_dot_product_attention(
-                q,
-                k,
-                v,
-                head_dim=4,
-                out_dtype=q.dtype,
-                use_ellipsis=False,
-                act_quant=None,
-            )
-        )
-        .lower(q_sdpa, k_sdpa, v_sdpa)
-        .as_text("stablehlo")
-    )
-    assert hlo_act_r3 == hlo_ref_r3
+    assert lowered(inactive) == lowered(baseline)
 
-    # 2. Attention, CrossAttention, PrefixAttention emit zero quant ops when act_quant=None
+
+def test_inactive_attention_skips_quantization_and_active_attention_rejects_cudnn():
+    key = jr.PRNGKey(10)
+    x = jr.normal(jr.PRNGKey(11), (8, 16))
+    ctx = jr.normal(jr.PRNGKey(12), (6, 16))
     attn = Attention(dim=16, num_heads=4, key=key)
     cross = CrossAttention(dim=16, num_heads=4, key=key)
     pref_state = jnp.zeros((2, 4, 3, 4), dtype=jnp.float32)
@@ -287,8 +250,7 @@ def test_inactive_attention_act_quant_produces_identical_stablehlo_and_cudnn_gua
         assert "stablehlo.dot" in hlo
         assert "stablehlo.round_nearest" not in hlo
 
-    # 3. chunked_attention with pad_q > 0 must NOT emit tail-mask ops when act_quant is None,
-    # whereas active probs quantization emits the tail-row validity comparison.
+    # Only active probability quantization needs a tail-row validity mask.
     q = jr.normal(jr.PRNGKey(13), (4, 7, 4))
     k = jr.normal(jr.PRNGKey(14), (2, 7, 4))
     v = jr.normal(jr.PRNGKey(15), (2, 7, 4))
@@ -318,7 +280,6 @@ def test_inactive_attention_act_quant_produces_identical_stablehlo_and_cudnn_gua
     assert "stablehlo.select" in hlo_chunk_active
     assert "stablehlo.round_nearest_even" in hlo_chunk_active
 
-    # 5. TextAttention & VisionAttention default act_quant is None
     t_attn = TextAttention(
         dim=16,
         num_heads=4,
@@ -376,6 +337,7 @@ def test_inactive_attention_act_quant_produces_identical_stablehlo_and_cudnn_gua
         pref_cudnn(x, inference=True)
 
 
+@jax.default_matmul_precision("highest")
 def test_chunked_and_sliding_attention_gqa_mqa_validation_and_lsq_gradient_parity():
     key = jr.PRNGKey(20)
     # 5D GQA & MQA (kv_heads=1, q_heads=4) with head-indexed mask and pad_q > 0
@@ -594,6 +556,7 @@ def test_one_sided_activation_and_children_truth_table():
         eqx.nn.Lambda(jax.nn.gelu),
         functools.partial(jax.nn.gelu, approximate=True),
         functools.partial(jax.nn.elu, alpha=1.0),
+        functools.partial(functools.partial(jax.nn.elu, alpha=2.0), alpha=0.5),
         functools.partial(jax.nn.celu, alpha=0.5),
     ):
         assert is_one_sided_activation(fn), f"Expected one-sided: {fn!r}"
@@ -603,6 +566,7 @@ def test_one_sided_activation_and_children_truth_table():
         jnp.tanh,
         jax.nn.tanh,
         functools.partial(jax.nn.elu, alpha=1.5),
+        functools.partial(functools.partial(jax.nn.elu, alpha=0.5), alpha=2.0),
         functools.partial(jax.nn.celu, alpha=2.0),
         lambda x: x,
     ):
@@ -1134,9 +1098,10 @@ def test_sam3_packed_memory_attention_applies_the_attention_quantizers():
     assert jnp.allclose(out, expected, atol=1e-6)
 
 
-def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
+@pytest.fixture(scope="module")
+def vit():
     k = jr.PRNGKey(40)
-    vit = VisionTransformer(
+    return VisionTransformer(
         img_size=32,
         in_channels=3,
         dim=32,
@@ -1147,7 +1112,8 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
         key=k,
     )
 
-    # 1. asymmetry="auto" flips probs & Mlp.fc2 to unsigned uint8 MinMax, keeps qkv/proj/fc1 signed symmetric.
+
+def test_auto_asymmetry_follows_attention_and_activation_inputs(vit):
     plan_auto = mxq.activation_plan(
         vit, lignax.presets.a8_dynamic_per_token, asymmetry="auto"
     )
@@ -1171,14 +1137,21 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
     assert fc1_site.spec.encoding.scales[0].symmetric is True
     assert isinstance(fc1_site.spec.range, lignax.AbsMax)
 
-    # Head and patch embedding excluded by default, reported by explain_activations.
     report = mxq.explain_activations(vit, plan_auto)
     assert report.matched == plan_auto.sites
     skipped_dict = dict(report.skipped)
     assert any("head" in p for p in skipped_dict)
     assert any("patch_embed" in p for p in skipped_dict)
+    t_plan = mxq.activation_plan(
+        vit,
+        lignax.presets.a8_dynamic_per_token,
+        target=TargetSpec(tags_any=("attention.qkv",)),
+    )
+    assert all("attn" in s.path for s in t_plan.sites)
+    assert any(s.kind == "probs" for s in t_plan.sites)
 
-    # 2. asymmetry="from_spec" keeps spec verbatim; "symmetric_only" forces signed AbsMax / Learned(init="absmax").
+
+def test_activation_symmetry_overrides_preserve_or_rewrite_the_range(vit):
     asym_dyn = lignax.QSpec(
         encoding=lignax.Encoding(
             format=lignax.IntFormat(bits=8, signed=False),
@@ -1200,7 +1173,6 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
         for s in plan_sym.sites
     )
 
-    # Learned init flips absmax <-> minmax deterministically; FloatFormat stays unchanged; CustomRangeEstimator fails.
     plan_learned = mxq.activation_plan(
         vit, lignax.presets.a8_learned_per_tensor, asymmetry="auto"
     )
@@ -1209,7 +1181,11 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
         isinstance(l_fc2.spec.range, lignax.Learned)
         and l_fc2.spec.range.init == "minmax"
     )
+    with pytest.raises(ValueError, match="calibrate_activations"):
+        mxq.prepare_activations(vit, plan_learned)
 
+
+def test_auto_asymmetry_preserves_floating_and_microscaled_grids(vit):
     fp8_spec = lignax.QSpec(
         encoding=lignax.Encoding(
             format=lignax.formats.get("fp8_e4m3fn"),
@@ -1220,6 +1196,18 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
     plan_fp8 = mxq.activation_plan(vit, fp8_spec, asymmetry="auto")
     assert all(s.asymmetry_reason == "non_integer_format" for s in plan_fp8.sites)
 
+    mxint_spec = lignax.QSpec(
+        encoding=dataclasses.replace(
+            lignax.presets.mxfp8.encoding, format=lignax.IntFormat(bits=8)
+        ),
+        range=lignax.AbsMax(e8m0_rounding="ceil"),
+    )
+    plan = mxq.activation_plan(vit, mxint_spec)
+    assert all(s.spec == mxint_spec for s in plan.sites)
+    assert any(s.asymmetry_reason == "symmetric_scale" for s in plan.sites)
+
+
+def test_auto_asymmetry_refuses_to_guess_a_custom_estimator(vit):
     @dataclasses.dataclass(frozen=True)
     class _DummyCustomRange:
         def estimate(self, x_f32, encoding, eps):
@@ -1232,10 +1220,9 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
     with pytest.raises(ValueError, match="custom range estimator"):
         mxq.activation_plan(vit, custom_spec, asymmetry="auto")
 
-    # 3. prepare_activations installs DynamicQuantizer & rejects static/learned plans; strip_activations round-trips.
-    with pytest.raises(ValueError, match="calibrate_activations"):
-        mxq.prepare_activations(vit, plan_learned)
 
+def test_preparing_then_stripping_dynamic_activations_restores_the_model(vit):
+    plan_auto = mxq.activation_plan(vit, lignax.presets.a8_dynamic_per_token)
     w_act = mxq.prepare_activations(vit, plan_auto)
     img = jr.normal(jr.PRNGKey(41), (3, 32, 32))
     out_dyn = w_act(img, inference=True)
@@ -1246,7 +1233,9 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
         stripped(img, inference=True), vit(img, inference=True), atol=1e-6
     )
 
-    # 4. Conv granularity adaptation, grouped and transposed conv, WeightNormLinear/non-consolidated attn.
+
+@pytest.fixture(scope="module")
+def mixed():
     class _MixedMod(eqx.Module):
         conv2d: eqx.nn.Conv2d
         dwconv: eqx.nn.Conv2d
@@ -1257,7 +1246,7 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
         cnext: ConvNeXtBlock
         audio_ffn: AudioFeedForward
 
-    mixed = _MixedMod(
+    return _MixedMod(
         conv2d=eqx.nn.Conv2d(8, 8, 3, padding=1, key=jr.PRNGKey(50)),
         dwconv=eqx.nn.Conv2d(8, 8, 3, padding=1, groups=8, key=jr.PRNGKey(51)),
         deconv=eqx.nn.ConvTranspose2d(8, 8, 2, key=jr.PRNGKey(52)),
@@ -1269,19 +1258,15 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
         cnext=ConvNeXtBlock(8, use_grn=False, key=jr.PRNGKey(55)),
         audio_ffn=AudioFeedForward(8, ffn_mult=2, key=jr.PRNGKey(56)),
     )
-    mixed_plan = mxq.activation_plan(
-        mixed, lignax.presets.a8_dynamic_per_token, asymmetry="auto"
-    )
+
+
+def test_mixed_plan_adapts_conv_axes_and_explains_unsupported_sites(mixed):
+    mixed_plan = mxq.activation_plan(mixed, lignax.presets.a8_dynamic_per_token)
     m_by_path = {s.path: s for s in mixed_plan.sites}
-    # Dynamic per_token (-1,) adapts to (-3,) on Conv2d (C, H, W)
-    assert m_by_path["conv2d.quantizer"].spec.encoding.scales[
-        0
-    ].granularity == lignax.Channel((-3,))
-    # A depthwise conv input is a site like any other conv input
-    assert m_by_path["dwconv.quantizer"].spec.encoding.scales[
-        0
-    ].granularity == lignax.Channel((-3,))
-    # ConvNeXt V1 pwconv2 and AudioFeedForward fc2.linear are one-sided unsigned!
+    for path in ("conv2d.quantizer", "dwconv.quantizer", "deconv.quantizer"):
+        assert m_by_path[path].spec.encoding.scales[0].granularity == lignax.Channel(
+            (-3,)
+        )
     assert (
         m_by_path["cnext.pwconv2.quantizer"].asymmetry_reason == "one_sided_activation"
     )
@@ -1297,11 +1282,22 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
     m_report = mxq.explain_activations(mixed, mixed_plan)
     m_skipped = dict(m_report.skipped)
     assert "dwconv.quantizer" not in m_skipped
-    assert "deconv.quantizer" in m_by_path and "deconv.quantizer" not in m_skipped
-
-    # Convolution result sites are opt-in and exist exactly where the conv input is selected.
+    assert "deconv.quantizer" not in m_skipped
+    assert m_skipped["wn.quantizer"] == "unsupported_module"
+    assert m_skipped["lin_attn.act_quant.probs"] == "unsupported_attention"
     assert all(site.kind != "output" for site in mixed_plan.sites)
     assert m_skipped["conv2d.output_quantizer"] == "conv_outputs_excluded"
+    # An input-only wrapper reports its missing result site as excluded, not as wrapped.
+    in_only_report = mxq.explain_activations(
+        mxq.prepare_activations(mixed, mixed_plan), mixed_plan
+    )
+    assert (
+        dict(in_only_report.skipped)["conv2d.output_quantizer"]
+        == "conv_outputs_excluded"
+    )
+
+
+def test_convolution_outputs_share_input_selection_and_roundtrip(mixed):
     out_plan = mxq.activation_plan(
         mixed, lignax.presets.a8_dynamic_per_token, include_conv_outputs=True
     )
@@ -1339,38 +1335,30 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
     assert isinstance(out_prepared.conv2d.quantizer, lignax.DynamicQuantizer)
     assert isinstance(out_prepared.conv2d.output_quantizer, lignax.DynamicQuantizer)
     feat = jr.normal(jr.PRNGKey(57), (8, 5, 5))
-    site_q = lignax.DynamicQuantizer(spec=out_site.spec)
-    assert jnp.allclose(
-        out_prepared.conv2d(feat), site_q(mixed.conv2d(site_q(feat))), atol=1e-6
-    )
-    deconv_q = lignax.DynamicQuantizer(spec=o_by_path["deconv.quantizer"].spec)
-    assert o_by_path["deconv.output_quantizer"].spec == deconv_q.spec
-    assert jnp.allclose(
-        out_prepared.deconv(feat), deconv_q(mixed.deconv(deconv_q(feat))), atol=1e-6
-    )
+    for name in ("conv2d", "deconv"):
+        q = lignax.DynamicQuantizer(spec=o_by_path[f"{name}.quantizer"].spec)
+        assert o_by_path[f"{name}.output_quantizer"].spec == q.spec
+        expected = q(getattr(mixed, name)(q(feat)))
+        assert jnp.allclose(getattr(out_prepared, name)(feat), expected, atol=1e-6)
     out_report = mxq.explain_activations(out_prepared, out_plan)
     assert {s.path for s in out_report.matched} == set(o_by_path)
-    # An input-only wrapper reports its missing result site as excluded, not as wrapped.
-    in_only_report = mxq.explain_activations(
-        mxq.prepare_activations(mixed, mixed_plan), mixed_plan
-    )
-    assert (
-        dict(in_only_report.skipped)["conv2d.output_quantizer"]
-        == "conv_outputs_excluded"
-    )
     out_stripped = mxq.strip_activations(out_prepared)
     assert isinstance(out_stripped.conv2d, eqx.nn.Conv2d)
     assert jnp.array_equal(out_stripped.conv2d(feat), mixed.conv2d(feat))
+
+    with pytest.raises(ValueError, match="Duplicate activation site"):
+        mxq.prepare_activations(
+            mixed, dataclasses.replace(out_plan, sites=(out_site, out_site))
+        )
 
     misplaced = dataclasses.replace(out_site, path="conv2d.quantizer")
     with pytest.raises(ValueError, match=r"expected trailing '\.output_quantizer'"):
         mxq.prepare_activations(
             mixed, mxq.ActivationPlan(sites=(misplaced,), asymmetry="auto")
         )
-    assert m_skipped["wn.quantizer"] == "unsupported_module"
-    assert m_skipped["lin_attn.act_quant.probs"] == "unsupported_attention"
 
-    # A block that only holds an attention layer has no product of its own to report.
+
+def test_only_the_inner_attention_reports_an_unsupported_product(mixed):
     class _AttentionStack(eqx.Module):
         inner: LinearAttention
 
@@ -1384,62 +1372,31 @@ def test_activation_plan_asymmetry_conv_adaptation_explain_prepare_and_strip():
         if reason == "unsupported_attention"
     ] == ["inner.act_quant.probs"]
 
-    # Conv skips Block granularity and static spatial-pixel Channel((-conv_ndim,))
-    block_spec = lignax.QSpec(
+
+@pytest.mark.parametrize(
+    ("granularity", "estimator", "supported"),
+    [
+        (lignax.Block(-1, 4), lignax.absmax, False),
+        (lignax.Channel((-3,)), lignax.fixed, False),
+        (lignax.Channel((-2, -1)), lignax.fixed, True),
+    ],
+)
+def test_conv_plan_requires_compatible_granularity(
+    mixed, granularity, estimator, supported
+):
+    spec = lignax.QSpec(
         encoding=lignax.Encoding(
-            format=lignax.IntFormat(bits=8, signed=True),
-            scales=(lignax.ScaleLevel(lignax.Block(-1, 4), "float32", True),),
+            format=lignax.IntFormat(bits=8),
+            scales=(lignax.ScaleLevel(granularity, "float32", True),),
         ),
-        range=lignax.absmax,
+        range=estimator,
     )
-    with pytest.raises(ValueError, match="incompatible_conv_granularity"):
-        mxq.activation_plan(mixed.conv2d, block_spec)
-
-    static_spatial_pixel_spec = lignax.QSpec(
-        encoding=lignax.Encoding(
-            format=lignax.IntFormat(bits=8, signed=True),
-            scales=(lignax.ScaleLevel(lignax.Channel((-3,)), "float32", True),),
-        ),
-        range=lignax.fixed,
-    )
-    with pytest.raises(ValueError, match="incompatible_conv_granularity"):
-        mxq.activation_plan(mixed.conv2d, static_spatial_pixel_spec)
-
-    # Static per-channel Channel((-2, -1)) is accepted on Conv2d (C, H, W)
-    static_per_ch_spec = lignax.QSpec(
-        encoding=lignax.Encoding(
-            format=lignax.IntFormat(bits=8, signed=True),
-            scales=(lignax.ScaleLevel(lignax.Channel((-2, -1)), "float32", True),),
-        ),
-        range=lignax.fixed,
-    )
-    conv_ch_plan = mxq.activation_plan(
-        mixed.conv2d, static_per_ch_spec, asymmetry="from_spec"
-    )
-    assert conv_ch_plan.sites[0].spec == static_per_ch_spec
-
-    # Nested partial alpha precedence in is_one_sided_activation (outermost wins)
-    assert (
-        is_one_sided_activation(
-            functools.partial(functools.partial(jax.nn.elu, alpha=2.0), alpha=0.5)
-        )
-        is True
-    )
-    assert (
-        is_one_sided_activation(
-            functools.partial(functools.partial(jax.nn.elu, alpha=0.5), alpha=2.0)
-        )
-        is False
-    )
-
-    # TargetSpec filtering on activation_plan
-    t_plan = mxq.activation_plan(
-        vit,
-        lignax.presets.a8_dynamic_per_token,
-        target=TargetSpec(tags_any=("attention.qkv",)),
-    )
-    assert all("attn" in s.path for s in t_plan.sites)
-    assert any(s.kind == "probs" for s in t_plan.sites)
+    if supported:
+        plan = mxq.activation_plan(mixed.conv2d, spec, asymmetry="from_spec")
+        assert plan.sites[0].spec == spec
+    else:
+        with pytest.raises(ValueError, match="incompatible_conv_granularity"):
+            mxq.activation_plan(mixed.conv2d, spec)
 
 
 def test_activation_planners_reject_compute_layers():

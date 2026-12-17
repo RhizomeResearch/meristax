@@ -77,6 +77,16 @@ devenv shell -- uv run pytest -q                                                
   `.devenv/state/venv/bin/python` with `LD_LIBRARY_PATH` from `.devenv/shell-env.sh` (`.venv` is not the devenv
   environment). After editing `pyproject.toml`, relock with `.devenv/profile/bin/uv lock` so lockfile revision and
   platform markers match CI (`.gitlab-ci.yml`).
+- **Unpublished sibling wheels:** The isolated distribution test starts outside the source checkout. Set `UV_FIND_LINKS`
+  to an absolute directory of candidate wheels for local qualification
+  ([docs/testing.md](docs/testing.md#isolated-sibling-builds)). The editable dependency in `uv.lock` is unavailable
+  there.
+- **CUDA calibration and replay:** When selecting backends explicitly, set `JAX_PLATFORMS=cuda,cpu`. Collectors using
+  `jax.debug.callback` still need a CPU backend on a GPU host. XLA can elide an FP16 or BF16 round trip under fusion.
+  When the deployed rounding matters, use `core._quantize.preserve_narrow_cast` before widening and compare checkpointed
+  values and gradients with the decoded tensor. For independent GPU fits, follow the
+  [encoder replay settings](docs/performance.md#quantized-encoder-comparison). A fixed seed and highest precision alone
+  do not stabilize XLA autotuning across processes.
 - **Parallel tests (`pytest-xdist`):** `addopts` runs `-n auto --dist worksteal` (one worker per physical core, ~4 GB
   RAM each); cap with `-n <N>` or `PYTEST_XDIST_AUTO_NUM_WORKERS`, and debug in-process with `-n 0` (`--pdb` disables
   xdist itself; `-p no:xdist` errors on the `-n` in `addopts`). Keep tests order- and worker-independent: write under
@@ -88,9 +98,13 @@ devenv shell -- uv run pytest -q                                                
 - **`jax` and `jax2onnx` coupling:** Do not work around `jax2onnx` bugs in Meristax; fix them upstream. Upgrade `jax` in
   `uv.lock` only alongside a compatible `jax2onnx` release and verify `tests/interop/test_onnx_export.py` and
   `tests/interop/test_onnx_quantized.py`. Keep `meristax.onnx` lazy (no eager `jax2onnx`/`onnx`/`onnx_ir`/`onnxruntime`
-  or `lignax` imports on `import meristax.onnx` or pure-float export/verify); `meristax[onnx]` omits CPU `onnxruntime`
-  to avoid conflicting with `onnxruntime-gpu`. Call `jax.effects_barrier()` before reading host state filled by
-  unordered `jax.debug.callback(..., ordered=False)` loops.
+  or `lignax` imports on `import meristax.onnx`, and no `lignax` import for pure-float export or verification). The
+  tested `jax2onnx` wheels install CPU `onnxruntime` transitively. Use a separate environment for `onnxruntime-gpu`. For
+  ONNX Runtime CUDA parity with JAX CPU, pass `{"use_tf32": 0}` to the CUDA provider. Disabling graph optimization
+  leaves TF32 enabled. Check [provider dispatch](docs/export.md) separately at serving precision. Call
+  `jax.effects_barrier()` before reading host state filled by unordered `jax.debug.callback(..., ordered=False)` loops.
+  Test a sibling exporter with its declared dependencies in a separate environment. A `PYTHONPATH` override of
+  `jax2onnx` 0.20 over `onnx-ir` 1.1 loses Loop metadata. The draft requires `onnx-ir>=1.2.0`.
 - **GPU runs & numerical tolerances:** `uv.lock` installs CPU `jaxlib`; overlay CUDA wheels without mutating the lock
   via
   `devenv shell -- bash -c 'export LD_LIBRARY_PATH=/run/opengl-driver/lib:$LD_LIBRARY_PATH; uv run --with "jax[cuda12]==0.11.2" pytest ...'`,

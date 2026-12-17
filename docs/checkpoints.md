@@ -281,10 +281,16 @@ source you trust, or a pinned `revision=`, when it comes from elsewhere.
 
 ## Quantized and Compute Checkpoints
 
-Models holding unpacked `lignax.QArray` weights, standalone activation quantizers (`StaticQuantizer` and zero-leaf
-`DynamicQuantizer` inside `ActQuantized` or `AttentionActQuant`), and/or low-precision hardware compute layers
-(`ComputeLinear`) save through the same `save_model` / `load_weights` / `from_pretrained` API under
-`format_version = 1`. `config.json` gains a `"quantization"` object with symmetric optional `"weights"`
+An optional sorted `quantization.resident_packed` list names the token tables to retain as packed bytes after loading.
+The checkpoint fingerprint includes this list. Omitting it preserves the original unpacked behavior. A convolution can
+use a row layout such as `Encoding(..., row_ndim=3)` for OIHW storage while still loading as an unpacked kernel. Limits
+always cover logical unpacked size. Storage layout, code values, scales, zero points and computation dtype are checked
+independently.
+
+Models holding unpacked `lignax.QArray` weights, eligible packed token tables, standalone activation quantizers
+(`StaticQuantizer` and zero-leaf `DynamicQuantizer` inside `ActQuantized` or `AttentionActQuant`), and/or low-precision
+hardware compute layers (`ComputeLinear`) save through the same `save_model` / `load_weights` / `from_pretrained` API
+under `format_version = 1`. `config.json` gains a `"quantization"` object with symmetric optional `"weights"`
 (`PlanManifest`), `"activations"`, and deduplicated `"compute"` sections plus a fingerprint (omitted on float
 checkpoints, which stay byte-identical; weight-only checkpoints keep byte-identical fingerprints). Sub-byte
 (`bits <= 4`) `QArray.values` pack into `uint8` lanes and sub-byte `zero_point` tensors (on both `QArray` and
@@ -305,9 +311,10 @@ checkpoints, which stay byte-identical; weight-only checkpoints keep byte-identi
 - **Inspection without importing `lignax`:** `inspect_checkpoint` populates `compute_layer_count` and
   `compute_policy_count` directly from `config.json` without importing `lignax` (unless a pre-prepared `ComputeLinear`
   `model=` template is passed to verify per-path `Policy` equality).
-- `inspect_checkpoint`, `load_weights`, and `from_pretrained` validate all manifests, packed wire headers, trailing
-  padding bits, code bounds, and unpacked `CheckpointLimits` before reading tensor payloads, and reconstruct
-  `ActQuantized`, `AttentionActQuant`, and `ComputeLinear` containers automatically on load.
+- `inspect_checkpoint` reads metadata without inspecting code values. The loaders check the manifests, tensor headers
+  and logical unpacked size against `CheckpointLimits` before allocating the weights, then validate padding bits and
+  code bounds as they read the payloads. They reconstruct `ActQuantized`, `AttentionActQuant` and `ComputeLinear`
+  containers automatically.
 - Passing `dtype=` updates `QArray.compute_dtype` and casts unquantized float leaves while keeping quantized weight
   payloads/scales and `StaticQuantizer` scales/zero-points in their exact stored dtypes (`float32` / integer). When a
   loaded model contains active `ComputeLinear` layers, `dtype=` must be one of
@@ -315,12 +322,13 @@ checkpoints, which stay byte-identical; weight-only checkpoints keep byte-identi
 - Passing `ignore_mismatched_head=True` unwraps or skips mismatched quantized or compute head projections and keeps a
   fresh float head while loading the backbone.
 - `save_model` refuses `FakeQuantized` wrappers and unconverted `LearnedQuantizer` nodes (call `lignax.convert(model)`
-  first), `_FixedCodes` training weights (call `meristax.quantize.freeze_codes(model)` first), pre-packed
-  `QArray(packed=True)`, non-serializable custom `OperandQuantizer`s (call `meristax.quantize.strip_compute(model)`
-  first to save a plain float checkpoint), and any quantized or compute model still holding PEFT wrappers (merge/strip
-  or save adapter deltas with `meristax.finetune.save_delta`). Built-in `Provisional` presets (`mxfp4`,
-  `nvfp4_four_over_six`, `nvfp4_quartet_ii`) are serializable for experimental runs, though their defaults and schemas
-  track `lignax 0.x` evolution (see [stability policy](stability.md#explicitly-experimental-surface)).
+  first), `_FixedCodes` training weights (call `meristax.quantize.freeze_codes(model)` first), pre-packed arrays outside
+  supported embedding lookups, non-serializable custom `OperandQuantizer`s (call
+  `meristax.quantize.strip_compute(model)` first to save a plain float checkpoint), and any quantized or compute model
+  still holding PEFT wrappers (merge/strip or save adapter deltas with `meristax.finetune.save_delta`). Built-in
+  `Provisional` presets (`mxfp4`, `nvfp4_four_over_six`, `nvfp4_quartet_ii`) are serializable for experimental runs,
+  though their defaults and schemas track `lignax 0.x` evolution (see
+  [stability policy](stability.md#explicitly-experimental-surface)).
 
 `mxq.quantize_ptq` returns a report of how it quantized each weight and activation. Store it as `provenance`, and read
 it back without loading any weights:
@@ -356,6 +364,52 @@ assert jnp.array_equal(predict(reloaded, images), predict(quantized, images))
 
 See the [quantization guide](quantization.md#save-load-and-export) for published models, activation quantizers and
 adapters, and [Calibration data](calibration.md) for real images.
+
+### Measuring packed token tables
+
+For an untied `eqx.nn.Embedding`, select its weight explicitly in a `lignax.QuantPlan` and use
+`mxq.WeightPTQConfig(plan, method="rtn", packed_embeddings="rtn")`. Run inference through `mxq.call_resolved`. The table
+stays packed until the requested rows have been gathered. Omitting `packed_embeddings` loads native codes from the same
+packed tensor format.
+
+[The checkpoint benchmark](../benchmarks/packed_lookup.py) converts one synthetic BF16 table with 262,144 rows and 512
+columns to signed INT4 with a separate FP32 scale for each row. Each column below uses three fresh Linux processes. One
+converts and saves the table, one loads it into an abstract template and looks up 256 IDs, and one reloads it and hashes
+its values for adapter compatibility. The benchmark checks the rows against the generating formula, including repeated
+IDs, and checks equality of tensor payloads and adapter hashes. Checkpoint metadata differs because it includes the
+residency policy.
+
+| Measurement on one RTX 4080 with JAX 0.11.2 |           Packed |      Native INT4 |
+| ------------------------------------------- | ---------------: | ---------------: |
+| Checkpoint bytes including metadata         |       68,158,601 |       68,158,565 |
+| Host array payload after loading            |           65 MiB |          129 MiB |
+| Conversion / save                           |      218 / 73 ms |     185 / 178 ms |
+| Peak GPU bytes through conversion           |          547 MiB |          547 MiB |
+| Load including transfer                     |           102 ms |           132 ms |
+| Peak host RSS growth during load            |          131 MiB |          323 MiB |
+| Peak traced allocations during load         |        65.34 MiB |       193.28 MiB |
+| Live GPU bytes after load                   |           66 MiB |           66 MiB |
+| Lookup compilation / first call             | 41.1 ms / 471 µs | 29.1 ms / 443 µs |
+| Warm lookup median                          |          16.8 µs |          18.9 µs |
+| Adapter value hash                          |           1.05 s |           0.27 s |
+| Peak traced allocations while hashing       |         1.29 MiB |       256.03 MiB |
+| Peak GPU bytes through hashing              |           67 MiB |          130 MiB |
+
+XLA already stored native INT4 in nibbles on this GPU. Both compiled lookups used 65 MiB of arguments excluding IDs and
+reported zero temporary bytes. Only the native program contained a full floating-table shape in its compiler text. A
+shape alone does not establish an allocation. Here packing saved host memory during load and hashing, with a slower
+streaming hash. Compiling the final packing operations together reduced the conversion peak from 1,346 MiB with eager
+packing to 547 MiB with the same tensor payload.
+
+These are individual synchronized runs, except for the median over 50 warm calls. The OS file cache may be warm. RSS
+includes mapped files and JAX. Traced peaks cover allocations visible to `tracemalloc`, which also adds timing overhead
+to load and hashing. GPU values are JAX allocator statistics with preallocation disabled. The writer holds the original
+BF16 table during conversion. Rerun on the intended backend with an existing disk-backed scratch directory. The script
+removes its temporary checkpoints on exit.
+
+```sh
+XLA_PYTHON_CLIENT_PREALLOCATE=false python benchmarks/packed_lookup.py --directory ../artifact-staging
+```
 
 ## Earlier Archive Formats
 

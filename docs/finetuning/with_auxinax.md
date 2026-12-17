@@ -24,12 +24,10 @@ Meristax directly. The two packages were tested together for mixed-precision upd
 sharded batches, and checkpoint replay. [AdamW measurements](adamw_performance.md),
 [reproducible benchmark](../../benchmarks/adamw_training.py)
 
-Auxinax cannot restore optimizer-state checkpoints written by releases before 2.0: finish those runs with the release
-that wrote them or start the optimizer state afresh. Auxinax 3.0 changed the updates of several methods, so only some
-2.x optimizer states resume
-([resuming a 2.x run](https://github.com/RhizomeResearch/auxinax/blob/main/docs/finetuning/compatibility.md#resuming-a-2x-run)).
-Model weights and deltas saved by Meristax are unaffected. See the
-[Auxinax repository](https://github.com/RhizomeResearch/auxinax) for its changelog and migration guide.
+For a run made with a pre-3.0 development checkout, load the model or adapter weights using the code that wrote them.
+Use a fresh Auxinax 3.0 optimizer, masters or split residuals, counters and random streams. Keep the original
+environment if you need to continue the old trajectory. See
+[checkpoint compatibility](https://github.com/RhizomeResearch/auxinax/blob/main/docs/finetuning/compatibility.md).
 
 Two names exist in both libraries with different meanings:
 
@@ -646,8 +644,9 @@ or logical-ID table. Optional arguments add `base_model_value_hash` and `applied
 `axft.load_state_checkpoint(..., trusted=True)` write and read a local pickle file (trusted files only), and
 `save_array_state_checkpoint` / `load_array_state_checkpoint` use a non-executable sharded array format. Save the model
 itself with Meristax (`mxft.save_delta`, or `meristax.serialization.save_model` for a full model). The checkpoint
-formats are tagged `auxinax.finetune.optimizer_state` and `auxinax.finetune.array_state`; checkpoints written by
-releases before Auxinax 2.0 raise `OptimizerStateRestoreError` instead of loading.
+formats are tagged `auxinax.finetune.optimizer_state` and `auxinax.finetune.array_state`. Restore checks the format,
+schema and compatibility metadata. Unsupported formats or schemas raise `OptimizerStateRestoreError`. When importing
+only weights from an earlier run, initialize fresh optimizer state.
 
 ## Validate plans and fingerprints
 
@@ -730,13 +729,13 @@ zero-decay FP32 AdamW even inside structured matrix optimizers (`muon_adam_from_
   learning rates independently under per-example `jax.vmap`.
 - **Scale tuning.** `mxft.quant_scales_trainable_spec()` isolates learned weight and activation scales and zero points.
   Fake quantization recomputes integer codes. For [fixed-code tuning](../quantization.md#fixed-code-scale-tuning), first
-  call `mxq.prepare_fixed_codes` on a converted integer model.
+  call `mxq.prepare_fixed_codes` on converted, unpacked integer weights with a single level of FP32 scales.
 - **Feasibility projection and stochastic QAT:** pass
-  `project_params_fn=lambda p: lignax.clip_latent(p, frozen=qat_plan.frozen)` to `axft.compile_optimizer` to clip latent
-  QAT weights and clamp standalone `LearnedQuantizer` parameters across partitioned `(trainable, frozen)` trees after
-  each applied update, and pass `pass_quantization_key=True` to `axft.make_finetune_update_step` (or
-  `make_finetune_sam_step`) to forward Auxinax's dedicated `"quantization"` RNG stream to
-  `loss_fn(..., quantization_key=...)` for `mxq.call_resolved(..., key=quantization_key, checkpoint=True)`.
+  `project_params_fn=lignax.clip_latent, project_params_takes_frozen=True` to `axft.compile_optimizer`. The step uses
+  its `frozen` argument to clip latent QAT weights and clamp standalone `LearnedQuantizer` parameters after each applied
+  update. Pass `pass_quantization_key=True` to `axft.make_finetune_update_step` (or `make_finetune_sam_step`) to forward
+  Auxinax's dedicated `"quantization"` RNG stream to `loss_fn(..., quantization_key=...)` for
+  `mxq.call_resolved(..., key=quantization_key, checkpoint=True)`.
 - **QLoRA / QDoRA with LoRA+:** pass `lora_b_lr_ratio=16.0` on a `QArray` + LoRA plan and wrap the forward pass in
   `mxq.call_resolved(..., checkpoint=True)`.
 
@@ -790,7 +789,8 @@ qat_optim = axft.compile_optimizer(
             name="act_vmap_lr",
         ),
     ),
-    project_params_fn=lambda p: lignax.clip_latent(p, frozen=qat_plan.frozen),
+    project_params_fn=lignax.clip_latent,
+    project_params_takes_frozen=True,
 )
 
 

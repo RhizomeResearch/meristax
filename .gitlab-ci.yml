@@ -92,7 +92,7 @@ test:minimum-dependencies:
     - uv pip install --python .venv-minimum/bin/python --resolution lowest-direct -e .
     - uv pip install --python .venv-minimum/bin/python "pytest>=9.0.2" "pytest-xdist>=3.8.0" "safetensors>=0.8.0"
   script:
-    - .venv-minimum/bin/python -c 'import importlib.metadata as m; assert m.version("jax") == "0.11.1"; assert m.version("jaxlib") == "0.11.1"; assert m.version("equinox") == "0.13.3"; assert m.version("huggingface-hub") == "1.8.0"; assert m.version("lignax") == "0.2.0"'
+    - .venv-minimum/bin/python -c 'import importlib.metadata as m; assert m.version("jax") == "0.11.2"; assert m.version("jaxlib") == "0.11.2"; assert m.version("equinox") == "0.13.3"; assert m.version("huggingface-hub") == "1.8.0"; assert m.version("lignax") == "0.3.0"'
     - .venv-minimum/bin/python -m pytest -q -p no:cacheprovider --ignore=tests/interop/test_onnx_export.py --ignore=tests/interop/test_onnx_quantized.py
 
 test:reference-parity:

@@ -1,5 +1,6 @@
 # Adapted from tfc-t0 and modified for JAX/Equinox; see NOTICE.
 
+from typing import ClassVar
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -40,6 +41,7 @@ def _time_rotary_factors(seq_len: int, dim: int) -> RotaryFactors:
 class AxisAttention(eqx.Module):
     """T0 axis routing and XPos around Meristax's shared attention parameters."""
 
+    _accepts_valid_mask: ClassVar[bool] = True
     attention: Attention
     attention_type: str = eqx.field(static=True)
 
@@ -56,9 +58,11 @@ class AxisAttention(eqx.Module):
         )
         self.attention_type = attention_type
 
-    def __call__(self, x, mask, *, key, inference=None):
+    def __call__(self, x, mask, *, key, inference=None, valid_mask=None):
         if self.attention_type == "group":
             x = jnp.swapaxes(x, 0, 1)
+            if valid_mask is not None:
+                valid_mask = jnp.swapaxes(valid_mask, 0, 1)
         rotary = (
             _time_rotary_factors(x.shape[-2], self.attention.head_dim)
             if self.attention_type == "time"
@@ -67,6 +71,7 @@ class AxisAttention(eqx.Module):
         x = self.attention(
             x,
             mask=mask,
+            valid_mask=valid_mask,
             rotary=rotary,
             key=key,
             inference=inference,

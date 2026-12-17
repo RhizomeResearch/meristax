@@ -9,6 +9,7 @@ module is called exactly as before, so models without such layers trace the
 same program.
 """
 
+import dataclasses
 from typing import Any
 
 import equinox as eqx
@@ -47,6 +48,24 @@ def _unwrap_layer(module: Any) -> Any:
     return current
 
 
+def _static_layer_attr(wrapper: Any, name: str, *, path: str | None = None) -> Any:
+    """Expose static projection metadata through a wrapper, keeping weights opaque."""
+    if name.startswith("__") and name.endswith("__"):
+        raise AttributeError(name)
+    inner = _unwrap_layer(object.__getattribute__(wrapper, "layer"))
+    if dataclasses.is_dataclass(inner):
+        for field in dataclasses.fields(inner):
+            if field.name == name:
+                if field.metadata.get("static", False):
+                    return getattr(inner, name)
+                location = "" if path is None else f" {path!r}"
+                raise AttributeError(
+                    f"The model reads {name!r} of the quantized layer{location} "
+                    "directly. Call the layer, or keep its weight in float."
+                )
+    raise AttributeError(f"{type(wrapper).__name__!r} object has no attribute {name!r}")
+
+
 def _layer_compute_dtype(module: Any) -> jnp.dtype:
     """Return the logical compute dtype of a linear/conv module or wrapper."""
     from .._quantize import logical_weight_dtype
@@ -74,6 +93,7 @@ def _apply_linear(
     key: Any = None,
     inference: bool | None = None,
     site: int | None = 0,
+    valid_mask: jax.Array | bool | None = None,
 ) -> jax.Array:
     """Apply a vector module to every vector along the last axis of *x*.
 
@@ -81,21 +101,50 @@ def _apply_linear(
     that method (see :func:`meristax.core._prng.site_key`).
     """
 
+    return _apply_vectors(
+        module,
+        x,
+        key=key,
+        inference=inference,
+        site=site,
+        valid_mask=valid_mask,
+        flatten_leading=False,
+    )
+
+
+def _apply_vectors(
+    module: eqx.Module,
+    x: jax.Array,
+    *,
+    key: Any,
+    inference: bool | None,
+    site: int | None,
+    valid_mask: jax.Array | bool | None,
+    flatten_leading: bool,
+) -> jax.Array:
+    """Preserve each caller's batching convention through nested wrappers."""
     if wants_batched_dispatch(module):
+        kwargs = {}
+        if valid_mask is not None and getattr(module, "_accepts_valid_mask", False):
+            kwargs["valid_mask"] = valid_mask
         return module._call_batched(  # type: ignore[attr-defined]
             x,
             key=key,
             inference=inference,
             site=site,
-            flatten_leading=False,
+            flatten_leading=flatten_leading,
+            **kwargs,
         )
-
-    if not _needs_key(module):
-        apply = module
-        for _ in range(x.ndim - 1):
-            apply = jax.vmap(apply)
-        return apply(x)
-    return _apply_keyed(module, x, key=key, inference=inference, site=site)
+    if _needs_key(module):
+        return _apply_keyed(module, x, key=key, inference=inference, site=site)
+    if flatten_leading:
+        flat = x.reshape(-1, x.shape[-1])
+        output = jax.vmap(module)(flat)
+        return output.reshape(*x.shape[:-1], output.shape[-1])
+    apply = module
+    for _ in range(x.ndim - 1):
+        apply = jax.vmap(apply)
+    return apply(x)
 
 
 def _apply_module_last_dim(
@@ -105,6 +154,7 @@ def _apply_module_last_dim(
     key: Any = None,
     inference: bool | None = None,
     site: int | None = 0,
+    valid_mask: jax.Array | bool | None = None,
 ) -> jax.Array:
     """Apply a vector module independently over every leading dimension.
 
@@ -112,21 +162,15 @@ def _apply_module_last_dim(
     lowers to a different program for inputs that are not matrices.
     """
 
-    if wants_batched_dispatch(module):
-        return module._call_batched(  # type: ignore[attr-defined]
-            x,
-            key=key,
-            inference=inference,
-            site=site,
-            flatten_leading=True,
-        )
-
-    if not _needs_key(module):
-        leading_shape = x.shape[:-1]
-        flat = x.reshape(-1, x.shape[-1])
-        output = jax.vmap(module)(flat)
-        return output.reshape(*leading_shape, output.shape[-1])
-    return _apply_keyed(module, x, key=key, inference=inference, site=site)
+    return _apply_vectors(
+        module,
+        x,
+        key=key,
+        inference=inference,
+        site=site,
+        valid_mask=valid_mask,
+        flatten_leading=True,
+    )
 
 
 def _apply_layers(

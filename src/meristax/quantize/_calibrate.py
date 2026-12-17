@@ -32,7 +32,7 @@ from ._act_plan import (
     sites_in_block,
 )
 from ._bias import align_biases as _align_biases
-from ._block_stream import BlockStreamUnavailable, observe_jitted, open_block_stream
+from ._block_stream import BlockStreamUnavailable, observe_jitted, open_block_streams
 from ._collector_rt import (
     MAX_ZERO_ROW_FRACTION,
     Accumulator,
@@ -85,6 +85,7 @@ class SiteCalibrationStats:
     clipping_fraction: float | None = None
     valid_mask_active: bool = False
     zero_row_fraction: float | None = None
+    excluded_elements: int = 0
 
 
 @dataclass(frozen=True)
@@ -126,6 +127,7 @@ class _RangeStats:
     min_val: Any
     max_val: Any
     sample_count: Any
+    excluded_elements: Any
     nonfinite_count: Any
     row_count: Any
     zero_row_count: Any
@@ -166,12 +168,20 @@ class _RangeReducer:
                 valid_mask=valid,
                 max_channels=self.max_histogram_channels,
             )
-        per_scale = (
-            jnp.min(x, axis=axes, keepdims=keepdims, where=finite, initial=jnp.inf),
-            jnp.max(x, axis=axes, keepdims=keepdims, where=finite, initial=-jnp.inf),
-            count_true(finite, axes, keepdims=keepdims),
-            histogram,
-        )
+        if histogram is None:
+            min_val = jnp.min(
+                x, axis=axes, keepdims=keepdims, where=finite, initial=jnp.inf
+            )
+            max_val = jnp.max(
+                x, axis=axes, keepdims=keepdims, where=finite, initial=-jnp.inf
+            )
+            sample_count = count_true(finite, axes, keepdims=keepdims)
+        else:
+            min_val, max_val = histogram.min_val, histogram.max_val
+            sample_count = jnp.stack(
+                (histogram.sample_count_lo, histogram.sample_count_hi), axis=-1
+            )
+        per_scale = (min_val, max_val, sample_count, histogram)
         if keepdims:
             # Scales have the axes of one example, without the batch axis.
             per_scale = jax.tree.map(
@@ -185,6 +195,7 @@ class _RangeReducer:
             min_val=min_val,
             max_val=max_val,
             sample_count=sample_count,
+            excluded_elements=count_true(~valid),
             nonfinite_count=count_true(valid & ~finite),
             row_count=count_true(rows),
             zero_row_count=count_true(rows & ~nonzero_rows),
@@ -206,6 +217,7 @@ class _RangeReducer:
             min_val=xp.minimum(a.min_val, b.min_val),
             max_val=xp.maximum(a.max_val, b.max_val),
             sample_count=add_u64(a.sample_count, b.sample_count),
+            excluded_elements=add_u64(a.excluded_elements, b.excluded_elements),
             nonfinite_count=add_u64(a.nonfinite_count, b.nonfinite_count),
             row_count=add_u64(a.row_count, b.row_count),
             zero_row_count=add_u64(a.zero_row_count, b.zero_row_count),
@@ -405,7 +417,9 @@ def _observe_block_stacks(
         if not sites:
             continue
         try:
-            with open_block_stream(model, fn, batches, trunk, device=device) as stream:
+            with open_block_streams((model,), fn, batches, trunk, device=device) as (
+                stream,
+            ):
                 for k, block_accumulators in enumerate(blocks):
                     block = _install_probes(
                         stream.load(k), block_accumulators, use_callbacks=False
@@ -484,6 +498,7 @@ def _site_result(
         clip_max=clip_max,
         clipping_fraction=clipping_fraction,
         valid_mask_active=masked,
+        excluded_elements=int(u64_to_int(stats.excluded_elements)),
         zero_row_fraction=zero_row_fraction,
     )
 
@@ -653,6 +668,10 @@ def calibrate_activations[M: eqx.Module](
                 scale=None,
                 zero_point=None,
                 eps_clamped=False,
+                valid_mask_active=stats is not None and bool(stats.masked),
+                excluded_elements=0
+                if stats is None
+                else int(u64_to_int(stats.excluded_elements)),
             )
         else:
             quantizer, entry = _site_result(

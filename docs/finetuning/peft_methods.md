@@ -9,8 +9,9 @@ targets.
 
 ## Comparison
 
-"Mergeable" means `merge_peft` folds the method into the base weights, so the deployed model has the original
-architecture and no inference overhead. `method_name` is the value to pass to `TrainableSpec(mode="peft", ...)`.
+"Mergeable" means `merge_peft` can fold the method into a compatible dense base, restoring the original architecture.
+For frozen `QArray` weights, [keep the adapters separate](lora.md#qlora-qdora-and-loftq). `method_name` is the value to
+pass to `TrainableSpec(mode="peft", ...)`.
 
 | Method              | Trains                                                    | Mergeable | Entry point (`method_name`)                                           | Paper                                                                                                    |
 | ------------------- | --------------------------------------------------------- | --------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -21,8 +22,8 @@ architecture and no inference overhead. `method_name` is the value to pass to `T
 | DoRA                | LoRA direction plus a per-row magnitude vector            | yes       | `apply_dora`, `DoRAConfig` (`dora`)                                   | [Liu et al. 2024](https://arxiv.org/abs/2402.09353)                                                      |
 | LoRA-FA             | `B` only; `A` frozen                                      | yes       | `apply_lora_fa`, `LoRAFAConfig` (`lora_fa`)                           | [Zhang et al. 2023](https://arxiv.org/abs/2308.03303)                                                    |
 | VeRA                | two scale vectors over shared frozen random bases         | yes       | `apply_vera`, `VeRAConfig` (`vera`)                                   | [Kopiczko et al. 2024](https://arxiv.org/abs/2310.11454)                                                 |
-| FourierFT           | a few spectral coefficients of the weight delta           | yes       | `apply_fourierft`, `FourierFTConfig` (`fourierft`)                    | [Gao et al. 2024](https://arxiv.org/abs/2405.03003)                                                      |
-| RandLoRA            | scales over frozen random low-rank bases (full-rank sum)  | yes       | `apply_randlora`, `RandLoRAConfig` (`randlora`)                       | [Albert et al. 2025](https://arxiv.org/abs/2502.00987)                                                   |
+| FourierFT           | sparse 1-D spectral coefficients of the weight delta      | yes       | `apply_fourierft`, `FourierFTConfig` (`fourierft`)                    | [Gao et al. 2024](https://arxiv.org/abs/2405.03003)                                                      |
+| RandLoRA            | one scalar per frozen random matrix product               | yes       | `apply_randlora`, `RandLoRAConfig` (`randlora`)                       | [Albert et al. 2025](https://arxiv.org/abs/2502.00987)                                                   |
 | AdaLoRA             | SVD triplets `P diag(s) Q` with a rank budget             | yes       | `apply_adalora`, `AdaLoRAConfig` (`adalora`)                          | [Zhang et al. 2023](https://arxiv.org/abs/2303.10512)                                                    |
 | OFT / BOFT          | an orthogonal (block or butterfly) rotation of the weight | yes       | `apply_orthogonal_adapters`, `OrthogonalAdapterConfig` (`orthogonal`) | [Qiu et al. 2023](https://arxiv.org/abs/2306.07280), [Liu et al. 2024](https://arxiv.org/abs/2311.06243) |
 | IA3                 | one scaling vector per selected output                    | yes       | `apply_ia3`, `IA3Config` (`ia3`)                                      | [Liu et al. 2022](https://arxiv.org/abs/2205.05638)                                                      |
@@ -34,7 +35,8 @@ architecture and no inference overhead. `method_name` is the value to pass to `T
 | Prompt tuning / VPT | prompt tokens prepended to the sequence                   | no        | `apply_prompts`, `PromptConfig` and subclasses (`prompt`)             | [Jia et al. 2022](https://arxiv.org/abs/2203.12119)                                                      |
 | Prefix tuning       | key/value prefixes in each attention                      | no        | `apply_prefixes`, `PrefixConfig` (`prefix`)                           | [Li and Liang 2021](https://arxiv.org/abs/2101.00190)                                                    |
 
-Defaults and fidelity notes for every method are listed in [method defaults](method_defaults.md).
+See [method defaults](method_defaults.md) for paper comparisons and [target selection](lora.md#choosing-target-modules)
+for which methods support individual Q, K and V segments inside one fused projection.
 
 ## Setup
 
@@ -79,17 +81,20 @@ def summarize(adapted, method_name):
 print(mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="full")).report.total_params)
 ```
 
-Every `apply_*` function takes a `TargetSpec` through its config's `target` field. The LoRA family, DoRA, and VeRA
-default to the attention projections (`attention.qkv`, `attention.proj`); a target that selects no layer raises
-`ValueError` unless it sets `allow_empty=True`. Applying a method returns a new model; the input is not modified.
+The LoRA family, DoRA and VeRA default to the attention projections (`attention.qkv` and `attention.proj`). Use
+`config.target` to choose other modules, or pass `target=` directly to `apply_eva_lora`. A target that selects no layer
+raises `ValueError` unless `allow_empty=True`. Applying a method returns a new model.
+
+When a custom selector matches both a parent and a child linear module, choose one level for each injection. A single
+wrapper would hide the inner match during extraction. To adapt only Q and V of a fused projection, see
+[choosing target modules](lora.md#choosing-target-modules).
 
 ## LoRA variants
 
 ### rsLoRA
 
-`RsLoRAConfig` is a `LoRAConfig` with `scaling="alpha_over_sqrt_r"` and `rank=32`: the update is scaled by
-`alpha / sqrt(rank)` instead of `alpha / rank`, which keeps its magnitude stable at high ranks. The same scaling is
-available on any LoRA config with `LoRAConfig(scaling="alpha_over_sqrt_r")`.
+`RsLoRAConfig` defaults to rank 32 and scales the update by `alpha / sqrt(rank)`. This scaling is designed to keep
+updates stable at high ranks. Use `scaling="alpha_over_sqrt_r"` to select it in `LoRAConfig`.
 
 ```python
 rslora = mxft.apply_lora(model, mxft.RsLoRAConfig(rank=16, alpha=16.0), key=key)
@@ -100,13 +105,31 @@ assert jnp.allclose(rslora(image, inference=True), base_logits, atol=1e-5)
 
 ### PiSSA
 
-`PiSSAConfig` (rank 16 by default) initializes `A` and `B` from the top singular vectors of each target weight, so the
-adapter starts on the weight's principal subspace. With `residual_handling="freeze_residual"` (the default), the frozen
-base is offset so the wrapped model starts equal to the pretrained one; `"none"` skips that offset. PiSSA always runs a
-full SVD of each target weight.
+`PiSSAConfig` uses the leading singular components of each selected dense weight. With a fused QKV target, only the
+selected rows enter the SVD. The effective rank is the smallest of `rank`, the input width and the selected output
+width. Both LoRA scaling modes use that effective rank.
+
+With `residual_handling="freeze_residual"` (the default), Meristax subtracts the initial active update from the base
+weight. This preserves the pretrained function at evaluation up to rounding, including when a rank mask disables some
+directions. `"none"` keeps the original base and adds the principal component update on top. PiSSA needs a positive,
+finite adapter scale.
+
+The dense economy SVD and factor construction run in at least FP32, even with BF16 or FP16 weights. Both factors are
+then stored in the weight dtype. `svd` and `niter` record the requested settings in metadata. No randomized iterations
+run. On an explicit mesh the solve temporarily replicates the matrix on each device. Budget for the full input, singular
+vectors and solver workspace per device. The factors recover the dense weight's feature partitions, and the residual
+offset `base_weight_delta` has the same shape as the weight.
+
+If the backend raises `NotImplementedError` or `LinAlgError` during the SVD, the default fallback emits a
+`RuntimeWarning`, uses the layer's random key for ordinary LoRA and records `method="pissa_fallback"`. Use
+`fallback_init="none"` to propagate those exceptions in a reference comparison. Meristax rejects nonfinite base weights,
+factors after casting and frozen residuals even when fallback is enabled. Check the source checkpoint first. If the
+factors overflow, check the scale or use a wider weight dtype. For a quantized base, see
+[LoftQ and CLoQ](lora.md#qlora-qdora-and-loftq).
 
 ```python
-pissa = mxft.apply_lora(model, mxft.PiSSAConfig(rank=4), key=key)
+pissa = mxft.apply_lora(model, mxft.PiSSAConfig(rank=4, fallback_init="none"), key=key)
+assert all(dict(layer.metadata)["method"] == "pissa" for _, layer in mxft.iter_lora_modules(pissa))
 print("PiSSA", summarize(pissa, "lora"))  # identity holds up to float32 rounding
 ```
 
@@ -115,7 +138,9 @@ print("PiSSA", summarize(pissa, "lora"))  # identity holds up to float32 roundin
 DoRA splits each weight into a direction, updated by LoRA factors, and a per-output-row magnitude vector initialized to
 the row norms of the base weight. It trains slightly more than LoRA at the same rank, and composes natively with
 `ComputeLinear` bases (running the token projection natively through bias-free `ComputeLinear` while evaluating FP32
-direction norms inside a per-layer rematerialization boundary on frozen `QArray` weights).
+direction norms inside a per-layer rematerialization boundary on frozen `QArray` weights). The default
+`norm_gradient="full"` differentiates the row norm. Choose `norm_gradient="detached"` to hold it constant in
+backpropagation as in [DoRA §4.3](https://arxiv.org/html/2402.09353v3).
 
 ```python
 dora = mxft.apply_dora(model, mxft.DoRAConfig(rank=4), key=key)
@@ -124,9 +149,17 @@ print("DoRA", summarize(dora, "dora"))
 
 ### LoRA-FA
 
-LoRA-FA freezes `A` (orthonormal rows by default) and trains only `B`, with the corrected `B` gradient of the paper's v3
-by default (`gradient_mode="corrected_v3"`), so `A` needs neither gradients nor optimizer state. With the default
-`A_init`, the rank cannot exceed the layer's input width.
+LoRA-FA freezes `A` and trains `B`. The default `A_init="orthonormal_rows"` needs a rank no larger than the input width.
+`A_init="gaussian"` draws entries with standard deviation `1 / sqrt(in_features)`.
+
+By default the custom backward rule corrects only the gradient of `B` with the
+[LoRA-FA v3 transform](https://arxiv.org/html/2308.03303v3). It uses the regularized pseudoinverse of `A @ A.T` with
+`gram_ridge=1e-6` and divides by the square of the adapter scale.
+
+Apply this correction once. In Auxinax, `adapter_method_from_plan(plan, "lora_fa")` from `auxinax.integrations.meristax`
+detects whether Meristax has already applied it. When binding pairs manually, use `gradient_input="corrected"` with the
+defaults. With `custom_vjp=False` or `gradient_mode="frozen_A"`, Meristax returns a raw gradient. Use
+`gradient_input="raw"` to let Auxinax correct it, or use an ordinary optimizer to keep it raw.
 
 ```python
 lora_fa = mxft.apply_lora_fa(model, mxft.LoRAFAConfig(rank=4), key=key)
@@ -137,7 +170,8 @@ print("LoRA-FA", summarize(lora_fa, "lora_fa"))
 
 VeRA shares one pair of frozen random matrices across layers of the same shape (`shared=True`) and trains only two
 vectors per layer: an input scale and an output scale initialized to zero. The default rank is 256; the trainable count
-depends on the rank only through the input-scale vector.
+depends on the rank only through the input-scale vector. When the scales are FP32 and the base uses FP16 or BF16,
+`merge_vera` adds the FP32 delta before rounding the combined weight to the base dtype.
 
 ```python
 vera = mxft.apply_vera(model, mxft.VeRAConfig(rank=16), key=key)
@@ -146,10 +180,14 @@ print("VeRA", summarize(vera, "vera"))
 
 ### FourierFT
 
-FourierFT trains `num_coefficients` spectral coefficients per layer and reconstructs the weight delta with an inverse
-FFT. Like LoRA, `FourierFTConfig` targets `attention.qkv` and `attention.proj` by default. Set `seed` to fix the random
-frequency selection; `frequency_selection="low_frequency"` or `"explicit"` (with `frequency_indices`) choose them
-otherwise.
+The Meristax variant applies a one-dimensional inverse FFT to a flattened spectrum, then reshapes the real update into
+the weight matrix. It learns real and imaginary coefficients. The default pairs conjugate frequencies and deduplicates
+equivalent selections, so fewer than `num_coefficients` frequencies may remain. The
+[reference implementation](https://github.com/huggingface/peft/blob/main/src/peft/tuners/fourierft/layer.py) uses a
+two-dimensional spectrum with real coefficients.
+
+Pass `key` to control random selection. Without a key, `seed` defaults to zero. The other selection modes are
+`"low_frequency"` and `"explicit"` with `frequency_indices`.
 
 ```python
 fourierft = mxft.apply_fourierft(
@@ -161,8 +199,10 @@ print("FourierFT", summarize(fourierft, "fourierft"))
 
 ### RandLoRA
 
-RandLoRA sums `basis_count` frozen random low-rank bases, each with trainable scales, so the update can reach full rank
-while the trained parameters stay few. With `seed` set, layers of the same shape share their bases.
+This variant learns one scalar per frozen random product `B_i @ A_i`. Each scalar starts at zero. The update has rank at
+most `basis_count * rank`, so the example below can reach at most rank eight. The
+[publication's full-rank construction](https://arxiv.org/abs/2502.00987) uses diagonal scaling factors and enough bases
+to span the smaller dimension. An explicit `seed` repeats the same random draws in layers of matching shape and dtype.
 
 ```python
 randlora = mxft.apply_randlora(
@@ -199,11 +239,19 @@ orthogonality = mxft.adalora_orthogonality_loss(adalora)  # add to the loss
 
 ### EVA initialization
 
-EVA initializes each `A` from the right singular vectors of the layer's input activations on calibration data, and
-spreads a total `rank_budget` across layers by explained variance. `apply_eva_lora` takes, per target module path,
-either an array of input activations `(samples, in_features)` or a finalized `CalibrationArtifact` from the
-[calibration collectors](calibration_collectors.md). The random activations below stand in for inputs recorded at each
-`attn.qkv` layer:
+EVA initializes `A` from the right singular vectors of each layer's inputs. Supply either finite activations
+`(samples, in_features)` or a finalized `CalibrationArtifact` from the
+[calibration collectors](calibration_collectors.md) for every target. Nonfinite observations, covariance entries or
+directions can invalidate the allocation. Meristax rejects them. Use `activation_centering=True` to subtract feature
+means from raw inputs. Precomputed directions must already be centered when this option is enabled.
+
+`rank_budget` is an upper bound across layers. After reserving `per_layer_min_rank`, EVA ranks the remaining directions
+by squared singular value divided by each layer's total variance. For truncated statistics, supply `total_variance` to
+preserve the full denominator. Without it, only the retained spectrum contributes. A layer assigned rank zero keeps its
+original projection. The default `lora_alpha=16` is fixed, so the scale is `16 / rank` in each adapted layer.
+
+The random activations below stand in for inputs recorded at each `attn.qkv` layer. See
+[collector costs](calibration_collectors.md#cost) for solver memory requirements.
 
 ```python
 target = mxft.TargetSpec(tags_any=("attention.qkv",))
@@ -218,7 +266,7 @@ eva = mxft.apply_eva_lora(
     key=key,
     target=target,
 )
-print("EVA ranks", mxft.lora_rank_groups(eva))  # the budget split by explained variance
+print("EVA ranks", mxft.lora_rank_groups(eva))
 print("EVA", summarize(eva, "lora"))
 ```
 
@@ -354,14 +402,15 @@ except ValueError as error:
 The per-method functions (`merge_lora`, `merge_dora`, `merge_ia3`, `merge_vera`, `merge_scale_shift`,
 `merge_orthogonal_adapters`, ...) fold one method at a time. `merge_lora` and `merge_orthogonal_adapters` keep the
 wrappers, marked as merged, so `unmerge_lora` and `unmerge_orthogonal_adapters` can undo them; pass `unwrap=True` for
-bare layers. A per-method merge over another method's wrapper raises `ValueError`; use `merge_peft` for stacks.
+bare layers. `merge_lora` handles stacked LoRA-family wrappers from the inside out. Use `merge_peft` for stacks across
+families. For a portable LoRA delta, each LoRA wrapper needs a direct linear base. `extract_lora_delta` rejects a
+wrapper whose immediate base is another PEFT wrapper.
 
 ## Dropout, keys, and `disable_dropout`
 
-`LoRAConfig(dropout=...)` and `DoRAConfig(dropout=...)` drop the inputs of the low-rank branch in training. Since
-Meristax 3.0, such a wrapper defaults to `inference=None` (training) and raises `ValueError` when it is called outside
-`inference=True` without a key; up to 2.8.1 it defaulted to `inference=True` and silently skipped its dropout. Built-in
-models forward their key and mode to the wrappers, so a ViT needs only its usual arguments:
+LoRA, LoRA-FA and DoRA support `dropout` on the low-rank branch input. These wrappers default to `inference=None`
+(training). With positive dropout, a call outside `inference=True` requires a key. Built-in models forward their key and
+mode to the wrappers. A ViT uses its usual arguments.
 
 ```python
 dropout_model = mxft.apply_lora(model, mxft.LoRAConfig(rank=4, dropout=0.1), key=key)

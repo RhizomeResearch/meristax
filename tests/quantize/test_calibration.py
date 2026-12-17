@@ -17,7 +17,7 @@ import pytest
 
 import meristax.quantize as mxq
 import meristax.quantize._calibrate as calibrate
-from meristax.core.layers import AttentionActQuant
+from meristax.core.layers import ActQuantized, AttentionActQuant
 from meristax.core.layers.attention import Attention, chunked_attention
 from meristax.multimodal.models.embeddinggemma2.text import (
     _block_local_sliding_attention,
@@ -84,6 +84,7 @@ def test_minmax_report_is_finite_json_with_stable_keys():
                 "clip_max": 1.0,
                 "clipping_fraction": 0.0,
                 "valid_mask_active": False,
+                "excluded_elements": 0,
                 "zero_row_fraction": pytest.approx(1 / 3),
             }
         ],
@@ -339,7 +340,7 @@ _KEY_VALID = jnp.array([True, True, True, False, False])
             5 * 3,
         ),
         (
-            # Queries 0 to 4 reach keys {0,1}, {0,1,2}, {1,2}, {2} and {}.
+            # Self-attention keeps only queries 0, 1, 2 reaching {0,1}, {0,1,2}, {1,2}.
             lambda probe: _block_local_sliding_attention(
                 _Q,
                 _K,
@@ -350,7 +351,7 @@ _KEY_VALID = jnp.array([True, True, True, False, False])
                 inference=True,
                 act_quant=probe,
             ),
-            8,
+            7,
         ),
     ],
     ids=["one_chunk", "padded_chunks", "sliding_window"],
@@ -540,6 +541,7 @@ def _transformed_between_blocks(model, x):
     ids=["stack", "not_a_stack", "product_operands"],
 )
 @pytest.mark.parametrize("method", ["minmax", "mse"])
+@jax.default_matmul_precision("highest")
 def test_calibration_on_a_device_matches_the_whole_model(
     build, forward, outside, method, monkeypatch
 ):
@@ -686,6 +688,42 @@ def test_align_biases_rounds_biases_to_the_accumulator_grid():
         )
 
 
+def test_bias_alignment_requires_a_representable_integer_grid():
+    bias = jnp.array([0.125, 0.375, 0.625, -0.375])
+    linear = _linear(8, 4)
+    integer = lignax.IntFormat(bits=8)
+
+    def aligned(weight_format=integer, input_format=integer, scale=0.5):
+        def encoding(fmt):
+            return lignax.Encoding(fmt, (lignax.ScaleLevel(lignax.Tensor()),))
+
+        enc = encoding(weight_format)
+        shape = linear.weight.shape
+        weight = lignax.QArray.from_parts(
+            jnp.zeros(shape, dtype=weight_format.native_dtype),
+            jnp.full(enc.layout(shape, "float32").scale.shape, scale),
+            enc,
+        )
+        layer = eqx.tree_at(lambda m: (m.weight, m.bias), linear, (weight, bias))
+        quantizer = lignax.StaticQuantizer(
+            spec=lignax.QSpec(encoding(input_format), lignax.fixed),
+            scale=jnp.asarray(scale),
+            zero_point=None,
+            global_scale=None,
+        )
+        return mxq.align_biases(ActQuantized(layer, quantizer)).layer.bias
+
+    np.testing.assert_array_equal(aligned(), [0.0, 0.5, 0.5, -0.5])
+    np.testing.assert_array_equal(
+        aligned(weight_format=lignax.formats.get("nf4")), bias
+    )
+    np.testing.assert_array_equal(
+        aligned(input_format=lignax.formats.get("fp8_e4m3fn")), bias
+    )
+    for scale in (1e20, 1e-8, 1e-25):
+        np.testing.assert_array_equal(aligned(scale=scale), bias)
+
+
 def test_align_biases_keeps_layers_without_a_fixed_accumulator_grid():
     model = _BiasedStack(jr.PRNGKey(72))
     w8 = lignax.convert(
@@ -727,3 +765,50 @@ def test_align_biases_keeps_layers_without_a_fixed_accumulator_grid():
         ):
             assert np.array_equal(bias, expected)
     assert eqx.tree_equal(mxq.align_biases(model), model)
+
+
+def test_causal_padding_filters_observers_without_changing_visibility():
+    from meristax.language.models import CausalTextTransformer
+
+    model = CausalTextTransformer(8, 2, 1, 2, 16, 5, out_dim=6, key=jr.key(1))
+    ids = jnp.array([[0, 3, 5, 6, 8], [0, 2, 0, 0, 0], [1, 1, 1, 1, 1]])
+    padding = jnp.arange(5) >= jnp.array([3, 2, 0])[:, None]
+
+    def forward(net, tokens, pad):
+        return jax.vmap(net)(tokens, pad)
+
+    np.testing.assert_array_equal(
+        forward(model, ids, padding), forward(model, ids, jnp.zeros_like(padding))
+    )
+    batches = [(ids[:1], padding[:1]), (ids[1:], padding[1:])]
+    plan = mxq.activation_plan(model, _STATIC, include_qkv_inputs=True)
+    _, report = mxq.calibrate_activations(
+        model, plan, forward, batches, method="percentile"
+    )
+    sites = {s.path.split(".")[-1]: s for s in report.sites}
+    # Each head contributes a triangle per example, including the real token with ID zero.
+    assert sites["probs"].sample_count == (6 + 3) * 2
+    assert sites["probs"].excluded_elements == 3 * 2 * 25 - 18
+    for name in ("q", "k", "v"):
+        assert sites[name].sample_count == 5 * 8
+    for site in report.sites:
+        if site.path.endswith("quantizer"):
+            assert site.excluded_elements == 2 * site.sample_count
+
+    stats = mxq.collect_input_stats(model, forward, batches)
+    assert len(stats.sites) >= 4
+    for entry in stats.report.sites.values():
+        assert entry.sample_count == 5 and entry.excluded_rows == 10
+    empty = [(ids, jnp.ones_like(padding))]
+    with pytest.raises(ValueError, match="observ|sample"):
+        mxq.calibrate_activations(model, plan, forward, empty)
+    _, skipped = mxq.calibrate_activations(
+        model, plan, forward, empty, allow_unobserved=True
+    )
+    probs = next(site for site in skipped.sites if site.path.endswith(".probs"))
+    assert not probs.observed and probs.valid_mask_active
+    assert probs.sample_count == 0 and probs.excluded_elements == 3 * 2 * 25
+    missing = mxq.collect_input_stats(model, forward, empty, allow_unobserved=True)
+    assert not missing.sites
+    for entry in missing.report.sites.values():
+        assert entry.valid_mask_active and entry.excluded_rows == ids.size

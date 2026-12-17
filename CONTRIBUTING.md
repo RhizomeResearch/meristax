@@ -5,9 +5,11 @@ setting up a development checkout.
 
 ## Set up the repository
 
-Clone the repository and install the locked development environment:
+The locked environment uses the editable Lignax checkout at `../lignax`. Place matching revisions next to one another.
+For a fresh workspace, run the following commands.
 
 ```bash
+git clone https://github.com/RhizomeResearch/lignax.git
 git clone https://github.com/RhizomeResearch/meristax.git
 cd meristax
 uv sync --locked --group dev
@@ -24,6 +26,10 @@ If you use [`devenv`](devenv.nix), `devenv shell` can provide Python 3.12 and `u
 is an optional shell environment; `uv` and `uv.lock` remain the canonical dependency resolver and lockfile.
 
 ## Verify a change
+
+Before running distribution tests against an unpublished Lignax,
+[build its wheel](docs/testing.md#isolated-sibling-builds) and set `UV_FIND_LINKS` to the wheel directory. These tests
+install the package in an isolated environment.
 
 Format changed Python and Markdown files while iterating:
 

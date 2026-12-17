@@ -15,12 +15,13 @@ from jaxtyping import Array, Bool, Float, PRNGKeyArray
 from meristax.core._prng import split_optional_key
 from meristax.core.layers._apply import (
     _apply_linear,
-    _apply_module_last_dim,
+    _apply_vectors,
     _call_vector_module,
     _layer_compute_dtype,
     _needs_key,
 )
 from meristax.core.layers._quantize import (
+    ActQuantized,
     AttentionActQuant,
     _quantize_attention_operands,
     _quantize_attention_probs,
@@ -76,6 +77,8 @@ class ClippableLinear(eqx.Module):
     def _needs_key(self) -> bool:
         return _needs_key(self.linear)
 
+    _accepts_valid_mask: ClassVar[bool] = True
+
     def _call_batched(
         self,
         x: jax.Array,
@@ -84,18 +87,22 @@ class ClippableLinear(eqx.Module):
         inference: bool | None = None,
         site: int = 0,
         flatten_leading: bool = False,
+        valid_mask: jax.Array | None = None,
     ) -> jax.Array:
         x = jnp.clip(
             x,
             jax.lax.stop_gradient(self.input_min).astype(x.dtype),
             jax.lax.stop_gradient(self.input_max).astype(x.dtype),
         )
-        if flatten_leading:
-            x = _apply_module_last_dim(
-                self.linear, x, key=key, inference=inference, site=site
-            )
-        else:
-            x = _apply_linear(self.linear, x, key=key, inference=inference, site=site)
+        x = _apply_vectors(
+            self.linear,
+            x,
+            key=key,
+            inference=inference,
+            site=site,
+            flatten_leading=flatten_leading,
+            valid_mask=valid_mask,
+        )
         return jnp.clip(
             x,
             jax.lax.stop_gradient(self.output_min).astype(x.dtype),
@@ -155,7 +162,14 @@ class AudioSubsampleConvLayer(eqx.Module):
         mask: Bool[Array, " T"],
     ) -> Float[Array, "C_out T_out F_out"]:
         x = jnp.where(mask[None, :, None], x, jnp.zeros_like(x))
-        h = self.conv(x)
+        if isinstance(self.conv, ActQuantized):
+            h = self.conv(
+                x,
+                valid_mask=mask[None, :, None],
+                output_valid_mask=mask[None, ::2, None],
+            )
+        else:
+            h = self.conv(x)
         h_tfc = jnp.transpose(h, (1, 2, 0))
         h_tfc = jax.nn.relu(layer_norm(self.norm, h_tfc))
         return jnp.transpose(h_tfc, (2, 0, 1))
@@ -214,7 +228,12 @@ class AudioSubsampleConvStem(eqx.Module):
         t_out = x.shape[1]
         flat = jnp.transpose(x, (1, 2, 0)).reshape(t_out, -1)
         projected = _apply_linear(
-            self.input_proj, flat, key=key, inference=inference, site=0
+            self.input_proj,
+            flat,
+            key=key,
+            inference=inference,
+            site=0,
+            valid_mask=_subsample_mask(mask)[:, None],
         )
         return projected, _subsample_mask(mask)
 
@@ -288,13 +307,18 @@ class AudioFeedForward(eqx.Module):
         self,
         x: Float[Array, "T D"],
         *,
+        valid_mask: jax.Array | None = None,
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
     ) -> Float[Array, "T D"]:
         h = rms_norm(self.pre_norm, _clip_for_norm(x, self.gradient_clipping))
-        h = _apply_linear(self.fc1, h, key=key, inference=inference, site=0)
+        h = _apply_linear(
+            self.fc1, h, key=key, inference=inference, valid_mask=valid_mask, site=0
+        )
         h = jax.nn.silu(h)
-        h = _apply_linear(self.fc2, h, key=key, inference=inference, site=1)
+        h = _apply_linear(
+            self.fc2, h, key=key, inference=inference, valid_mask=valid_mask, site=1
+        )
         h = rms_norm(self.post_norm, _clip_for_norm(h, self.gradient_clipping))
         return x + h * jnp.asarray(self.residual_weight, dtype=h.dtype)
 
@@ -369,6 +393,7 @@ class AudioAttention(eqx.Module):
         pos_emb: Float[Array, "P D"],
         blocked_allowed: Bool[Array, "N C K"],
         *,
+        valid_mask: jax.Array | None = None,
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
     ) -> Float[Array, "T D"]:
@@ -380,15 +405,15 @@ class AudioAttention(eqx.Module):
         padded_len = num_blocks * chunk
         pad_right = padded_len - seq_len
 
-        q = _apply_linear(self.q, x, key=key, inference=inference, site=0).astype(
-            jnp.float32
-        )
-        k = _apply_linear(self.k, x, key=key, inference=inference, site=1).astype(
-            jnp.float32
-        )
-        v = _apply_linear(self.v, x, key=key, inference=inference, site=2).astype(
-            jnp.float32
-        )
+        q = _apply_linear(
+            self.q, x, key=key, inference=inference, valid_mask=valid_mask, site=0
+        ).astype(jnp.float32)
+        k = _apply_linear(
+            self.k, x, key=key, inference=inference, valid_mask=valid_mask, site=1
+        ).astype(jnp.float32)
+        v = _apply_linear(
+            self.v, x, key=key, inference=inference, valid_mask=valid_mask, site=2
+        ).astype(jnp.float32)
         q = q.reshape(seq_len, h, d)
         k = k.reshape(seq_len, h, d)
         v = v.reshape(seq_len, h, d)
@@ -442,8 +467,18 @@ class AudioAttention(eqx.Module):
             .reshape(-1, h, d)
         )
 
+        queries = None
+        keys = None
+        if self.act_quant is not None and valid_mask is not None:
+            queries = jnp.pad(valid_mask[:, 0], (0, pad_right)).reshape(
+                1, num_blocks, chunk, 1
+            )
+            keys = jnp.pad(
+                valid_mask[:, 0],
+                (self.max_past_horizon, self.max_future_horizon + pad_right),
+            )[ctx_idx][None, :, :, None]
         q_blocks, k_ctx, v_ctx = _quantize_attention_operands(
-            self.act_quant, q_blocks, k_ctx, v_ctx
+            self.act_quant, q_blocks, k_ctx, v_ctx, query_valid=queries, key_valid=keys
         )
         matrix_ac = jnp.einsum("hncd,hnkd->hnck", q_blocks, k_ctx)
         matrix_bd = jnp.einsum("hncd,phd->hncp", q_blocks, rel_k)
@@ -455,13 +490,22 @@ class AudioAttention(eqx.Module):
 
         allowed = blocked_allowed[None, :, :, :]
         weights = jax.nn.softmax(logits, axis=-1, where=allowed)
-        weights = _quantize_attention_probs(self.act_quant, weights, valid_mask=allowed)
+        weights = _quantize_attention_probs(
+            self.act_quant,
+            weights,
+            valid_mask=allowed if queries is None else allowed & queries,
+        )
         out = jnp.einsum("hnck,hnkd->hncd", weights, v_ctx)
         out = jnp.transpose(out, (1, 2, 0, 3)).reshape(padded_len, h * d)
         if pad_right > 0:
             out = out[:seq_len]
         return _apply_linear(
-            self.proj, out.astype(x.dtype), key=key, inference=inference, site=4
+            self.proj,
+            out.astype(x.dtype),
+            key=key,
+            inference=inference,
+            valid_mask=valid_mask,
+            site=4,
         )
 
 
@@ -511,17 +555,40 @@ class AudioLightConv1d(eqx.Module):
         self,
         x: Float[Array, "T D"],
         *,
+        valid_mask: jax.Array | None = None,
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
     ) -> Float[Array, "T D"]:
         h = rms_norm(self.pre_norm, x)
-        h = _apply_linear(self.linear_start, h, key=key, inference=inference, site=0)
+        h = _apply_linear(
+            self.linear_start,
+            h,
+            key=key,
+            inference=inference,
+            valid_mask=valid_mask,
+            site=0,
+        )
         a, b = jnp.split(h, 2, axis=-1)
         h = a * jax.nn.sigmoid(b)
-        h = jnp.swapaxes(self.depthwise_conv(jnp.swapaxes(h, 0, 1)), 0, 1)
+        channels = jnp.swapaxes(h, 0, 1)
+        if isinstance(self.depthwise_conv, ActQuantized) and valid_mask is not None:
+            rows = valid_mask.T
+            channels = self.depthwise_conv(
+                channels, valid_mask=rows, output_valid_mask=rows
+            )
+        else:
+            channels = self.depthwise_conv(channels)
+        h = jnp.swapaxes(channels, 0, 1)
         h = rms_norm(self.conv_norm, _clip_for_norm(h, self.gradient_clipping))
         h = jax.nn.silu(h)
-        h = _apply_linear(self.linear_end, h, key=key, inference=inference, site=1)
+        h = _apply_linear(
+            self.linear_end,
+            h,
+            key=key,
+            inference=inference,
+            valid_mask=valid_mask,
+            site=1,
+        )
         return x + h
 
 
@@ -603,19 +670,27 @@ class AudioBlock(eqx.Module):
         pos_emb: Float[Array, "P D"],
         blocked_allowed: Bool[Array, "N C K"],
         *,
+        valid_mask: jax.Array | None = None,
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
     ) -> Float[Array, "T D"]:
         k_f1, k_attn, k_lconv, k_f2 = split_optional_key(key, 4, inference=inference)
-        x = self.ffn1(x, key=k_f1, inference=inference)
+        x = self.ffn1(x, key=k_f1, inference=inference, valid_mask=valid_mask)
 
         h = rms_norm(self.pre_attn_norm, _clip_for_norm(x, self.gradient_clipping))
-        h = self.attn(h, pos_emb, blocked_allowed, key=k_attn, inference=inference)
+        h = self.attn(
+            h,
+            pos_emb,
+            blocked_allowed,
+            key=k_attn,
+            inference=inference,
+            valid_mask=valid_mask,
+        )
         h = rms_norm(self.post_attn_norm, _clip_for_norm(h, self.gradient_clipping))
         x = x + h
 
-        x = self.lconv(x, key=k_lconv, inference=inference)
-        x = self.ffn2(x, key=k_f2, inference=inference)
+        x = self.lconv(x, key=k_lconv, inference=inference, valid_mask=valid_mask)
+        x = self.ffn2(x, key=k_f2, inference=inference, valid_mask=valid_mask)
         return rms_norm(self.out_norm, _clip_for_norm(x, self.gradient_clipping))
 
 
@@ -843,16 +918,33 @@ class EmbeddingGemma2AudioTower(eqx.Module):
             if checkpoint:
                 hidden = jax.checkpoint(
                     lambda h, b=block, bk=block_key: b(
-                        h, pos_emb, blocked_allowed, key=bk, inference=inference
+                        h,
+                        pos_emb,
+                        blocked_allowed,
+                        valid_mask=out_mask[:, None],
+                        key=bk,
+                        inference=inference,
                     )
                 )(hidden)
             else:
                 hidden = block(
-                    hidden, pos_emb, blocked_allowed, key=block_key, inference=inference
+                    hidden,
+                    pos_emb,
+                    blocked_allowed,
+                    valid_mask=out_mask[:, None],
+                    key=block_key,
+                    inference=inference,
                 )
 
         hidden = _apply_linear(
-            self.output_proj, hidden, key=k_out, inference=inference, site=0
+            self.output_proj,
+            hidden,
+            key=k_out,
+            inference=inference,
+            site=0,
+            valid_mask=out_mask[:, None],
         )
-        projected = self.projector(hidden, key=k_proj, inference=inference)
+        projected = self.projector(
+            hidden, key=k_proj, inference=inference, valid_mask=out_mask[:, None]
+        )
         return jnp.where(out_mask[:, None], projected, jnp.zeros_like(projected))

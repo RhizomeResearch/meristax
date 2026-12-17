@@ -1131,7 +1131,7 @@ requires-dist = [
     { name = "pillow", marker = "extra == 'multimodal'", specifier = ">=11.1.0" },
     { name = "scikit-learn", marker = "extra == 'extras'", specifier = ">=1.6.1" },
     { name = "timm", marker = "extra == 'torch'", specifier = ">=1.0.15" },
-    { name = "tokenizers", marker = "extra == 'tokenizers'", specifier = ">=0.22.2" },
+    { name = "tokenizers", marker = "extra == 'tokenizers'", specifier = ">=0.22.2,<1" },
     { name = "torch", marker = "extra == 'torch'", specifier = ">=2.6.0" },
 ]
 provides-extras = ["tokenizers", "multimodal", "torch", "extras", "onnx"]

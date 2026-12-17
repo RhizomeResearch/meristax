@@ -15,7 +15,8 @@ from meristax.finetune.peft import adapters, lora
 from meristax.vision.layers.posemb import DinoRoPE
 
 
-def test_compatibility_hashes_are_stable():
+def test_compatibility_hashes_are_stable(monkeypatch):
+    monkeypatch.setattr("meristax._safetensors._HOST_CHUNK_BYTES", 257)
     model = TinyVisionTransformer(depth=1, key=jr.PRNGKey(0))
 
     assert (

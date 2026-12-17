@@ -806,9 +806,7 @@ def test_merge_unmerge_pissa_packed_and_soup_guards():
         mx_merging.task_vector_bundle(q_tv, method="ties")
 
 
-def test_bundle_lineage_roundtrip_and_fingerprint_validation_across_all_codecs(
-    tmp_path: Path,
-):
+def _lineage_bases():
     k = jr.PRNGKey(41)
     float_model = _TinyTokenModel(dim=32, num_heads=4, depth=1, key=k)
     nf4_spec = lignax.presets.make_nf4(block_size=16)
@@ -822,7 +820,13 @@ def test_bundle_lineage_roundtrip_and_fingerprint_validation_across_all_codecs(
         range=lignax.MinMax(),
     )
     q_base = _quantize_linear_blocks(float_model, nf4_spec)
-    q_other = _quantize_linear_blocks(float_model, int4_asym_spec)
+    return float_model, q_base, _quantize_linear_blocks(float_model, int4_asym_spec)
+
+
+def test_bundle_lineage_roundtrip_and_fingerprint_validation_across_all_codecs(
+    tmp_path: Path,
+):
+    float_model, q_base, q_other = _lineage_bases()
     target = TargetSpec(tags_any=("attention.qkv", "attention.proj"))
 
     codec_cases = [
@@ -913,19 +917,7 @@ def test_bundle_lineage_roundtrip_and_fingerprint_validation_across_all_codecs(
 def test_quantized_hashing_unselected_change_detection_and_dtype_summary(
     tmp_path: Path,
 ):
-    k = jr.PRNGKey(41)
-    float_model = _TinyTokenModel(dim=32, num_heads=4, depth=1, key=k)
-    nf4_spec = lignax.presets.make_nf4(block_size=16)
-    int4_asym_spec = lignax.QSpec(
-        encoding=lignax.Encoding(
-            format=lignax.IntFormat(bits=4, signed=True),
-            scales=(
-                lignax.ScaleLevel(granularity=lignax.Block(-1, 16), symmetric=False),
-            ),
-        ),
-        range=lignax.MinMax(),
-    )
-    q_base = _quantize_linear_blocks(float_model, nf4_spec)
+    float_model, q_base, q_asym = _lineage_bases()
     q_base_bf16_cd = lignax.with_compute_dtype(q_base, jnp.bfloat16)
     target = TargetSpec(tags_any=("attention.qkv", "attention.proj"))
     spec_only = TrainableSpec(mode="peft", method_name="lora", train_head=False)
@@ -964,7 +956,6 @@ def test_quantized_hashing_unselected_change_detection_and_dtype_summary(
     )
 
     # _reject_unselected_changes catches QArray.values and integer QArray.zero_point mutations
-    q_asym = _quantize_linear_blocks(float_model, int4_asym_spec)
     q_asym_lora = apply_lora(
         q_asym, LoRAConfig(rank=4, target=target), key=jr.PRNGKey(20)
     )

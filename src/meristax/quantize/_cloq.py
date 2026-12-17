@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -9,7 +10,6 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import jax.scipy.linalg
 import jax.tree_util as jtu
 import lignax
 from jax.typing import DTypeLike
@@ -51,15 +51,17 @@ from ._placement import (
     place_like,
     place_tree,
     require_own_copies,
+    solver_mesh,
     stage,
 )
-from ._plan import dequantize, round_to_nearest
+from ._plan import dequantize, require_finite_rounding, round_to_nearest, weight_error
 from ._ptq import factor_hessian, input_moments, solve_gptq
 from ._qlora_stream import (
     AdapterTarget,
     QLoRALayers,
     SVDMethod,
     attach_adapters,
+    check_adapter_range,
     select_qlora_layers,
     split_singular_values,
     truncated_svd,
@@ -89,7 +91,8 @@ class LeafCLoQEntry:
     square output error that the quantized weight causes on the calibration data, and
     ``whitened_error_norm`` what the adapter leaves of it. With projection segments, both
     only count the rows that the adapter may change. ``relative_base_residual`` is
-    ``‖W - Q‖ / ‖W‖``.
+    ``‖W - Q‖ / ‖W‖``, zero when both are zero. Errors use the stored base and
+    adapter factors with products accumulated in float32.
     """
 
     logical_path: str
@@ -123,6 +126,35 @@ class CLoQReport(Report):
         return "\n".join([*lines, *describe_deq_stats(self.deq_stats)])
 
 
+def _relative_error(weight: jax.Array, residual: jax.Array) -> jax.Array:
+    """Scale before squaring so both tiny and large weights retain their relative error."""
+    peak = jnp.max(jnp.abs(weight))
+    unit = jnp.where(peak > 0, peak, 1.0)
+    error = jnp.linalg.norm(residual / unit)
+    signal = jnp.linalg.norm(weight / unit)
+    return error / jnp.where((signal == 0) & (error == 0), 1.0, signal)
+
+
+def _output_errors(
+    residual: jax.Array, a: jax.Array, b: jax.Array, scaling: float, hessian: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Output RMS before and after the correction, using one dense product with H."""
+    peak = jnp.max(jnp.abs(residual))
+    unit = jnp.where(peak > 0, peak, 1.0)
+    error = (residual - (b @ a) * scaling) / unit
+    weighted_error = error @ hessian
+    after = jnp.sum(error * weighted_error)
+    # Expand ||E + B A||²_H via the small factors. This avoids a second dense
+    # product with H and preserves the direct norm of a nearly perfect fit.
+    a = a / jnp.sqrt(unit)
+    b = b * scaling / jnp.sqrt(unit)
+    gram = a @ hessian @ a.T
+    before = after + jnp.sum((2.0 * (weighted_error @ a.T) + b @ gram) * b)
+    return unit * jnp.sqrt(jnp.maximum(before, 0.0)), unit * jnp.sqrt(
+        jnp.maximum(after, 0.0)
+    )
+
+
 @eqx.filter_jit
 def _solve_adapter(
     weight: jax.Array,
@@ -149,41 +181,43 @@ def _solve_adapter(
     with jax.default_matmul_precision("highest"):
         weight = weight.astype(jnp.float32)
         residual = weight - base_weight.astype(jnp.float32)
-        relative_residual = jnp.linalg.norm(residual) / jnp.maximum(
-            jnp.linalg.norm(weight), 1e-8
-        )
+        relative_residual = _relative_error(weight, residual)
         if fan_in_fan_out:
             residual = residual.T
         residual = _mask_projection_segments(residual, projection_segments)
         # The factor gives inputs that are always zero a weight of one, but they cause no
         # error, and must not take up any of the rank.
         residual = jnp.where(factor.dead_mask, 0.0, residual)
-        whitened = jax.scipy.linalg.solve_triangular(
-            factor.u_inv, residual[:, factor.perm].T, lower=False, trans="T"
-        ).T
-        u, singular_values, vh = truncated_svd(whitened, rank, svd=svd, key=key)
+        assert factor.root is not None
+        u, singular_values, vh = truncated_svd(
+            residual[:, factor.perm], rank, svd=svd, key=key, root=factor.root
+        )
         whitened_A, lora_B = split_singular_values(u, singular_values, vh, scaling)
         lora_B = _mask_projection_segments(lora_B, projection_segments)
         lora_A = (whitened_A @ factor.u_inv)[:, factor.inv_perm]
         lora_A = jnp.where(factor.dead_mask, 0.0, lora_A)
         # The pivots of inputs that are always zero say nothing about the data.
         pivots = jnp.where(
-            factor.dead_mask[factor.perm], jnp.nan, 1 / jnp.diag(factor.u_inv)
+            factor.dead_mask[factor.perm], jnp.nan, jnp.diag(factor.root)
         )
 
-        def _output_error(adapter: jax.Array | float) -> jax.Array:
-            error = residual - adapter
-            return jnp.sqrt(jnp.maximum(jnp.sum((error @ hessian) * error), 0.0))
+        # Do not let XLA cancel a narrowing cast followed by a widening cast.
+        if base_weight.dtype != jnp.float32:
+            lora_A, lora_B = jax.lax.optimization_barrier(
+                (lora_A.astype(base_weight.dtype), lora_B.astype(base_weight.dtype))
+            )
+        a, b = lora_A.astype(jnp.float32), lora_B.astype(jnp.float32)
+        before, after = _output_errors(residual, a, b, scaling, hessian)
 
         diagnostics = {
             "damping_applied": factor.status.effective_damping,
             "cholesky_diag_min": jnp.nanmin(pivots),
             "cholesky_diag_max": jnp.nanmax(pivots),
-            "whitened_residual_norm": _output_error(0.0),
-            "whitened_error_norm": _output_error(scaling * (lora_B @ lora_A)),
+            "whitened_residual_norm": before,
+            "whitened_error_norm": after,
             "relative_base_residual": relative_residual,
-            "lora_A_max_abs": jnp.max(jnp.abs(lora_A)),
-            "lora_B_max_abs": jnp.max(jnp.abs(lora_B)),
+            "lora_A_max_abs": jnp.max(jnp.abs(a)),
+            "lora_B_max_abs": jnp.max(jnp.abs(b)),
         }
     return lora_A, lora_B, diagnostics
 
@@ -216,6 +250,7 @@ class _CLoQ:
             weights |= self.solve_group(paths, stats)
         return weights
 
+    @solver_mesh
     def solve_group(
         self, paths: Iterable[str], stats: InputStats
     ) -> dict[str, lignax.QArray]:
@@ -226,7 +261,12 @@ class _CLoQ:
         """
         paths = list(paths)
         hessian, _ = input_moments(stats)
-        factor = factor_hessian(hessian, percdamp=self.percdamp, actorder=True)
+        factor = factor_hessian(
+            hessian,
+            percdamp=self.percdamp,
+            actorder=True,
+            keep_root=any(path in self.targets for path in paths),
+        )
         if jnp.all(factor.dead_mask):
             raise ValueError(
                 f"Every calibration input of {', '.join(paths)} is zero, so the data does "
@@ -282,37 +322,35 @@ class _CLoQ:
             key=align_to_matrix(target.key, weight),
         )
         # Waiting for each layer bounds the transfers and SVD workspaces in flight to one.
-        diagnostics = jax.device_get(diagnostics)
+        values = {name: v.item() for name, v in jax.device_get(diagnostics).items()}
         entry = LeafCLoQEntry(
-            logical_path=path,
-            physical_path=self.physical_paths.get(path),
-            **{name: value.item() for name, value in diagnostics.items()},
+            logical_path=path, physical_path=self.physical_paths.get(path), **values
         )
         dtype = jnp.dtype(quantized.compute_dtype)
-        largest = max(entry.lora_A_max_abs, entry.lora_B_max_abs)
-        if not largest <= float(jnp.finfo(dtype).max):
+        for peak in (entry.lora_A_max_abs, entry.lora_B_max_abs):
+            check_adapter_range(path, peak, dtype)
+        if not all(map(math.isfinite, values.values())):
             raise ValueError(
-                f"The adapter of {path!r} has values up to {largest:.3g}, which {dtype} "
-                "cannot represent. Quantize with compute_dtype='float32' or a larger "
-                "percdamp."
+                f"Nonfinite CLoQ error for {path!r}. Check the float weight, quantized base and inputs."
             )
         self.entries[path] = entry
-        self.adapters[path] = self.layers.place(
-            (lora_A.astype(dtype), lora_B.astype(dtype)), path, self.device
-        )
+        self.adapters[path] = self.layers.place((lora_A, lora_B), path, self.device)
 
 
+@solver_mesh
 def _round_weights[M](model: M, layers: QLoRALayers, device: Placement | None) -> M:
     """Round each planned weight to nearest on *device*, one at a time."""
     weights = {}
     for path, spec in layers.specs.items():
         weight, dtype = layers.load(path, device)
         quantized = round_to_nearest(weight, spec, compute_dtype=dtype)
+        require_finite_rounding(path, weight, quantized)
         original = node_at(model, path)
         weights[path] = jax.block_until_ready(place_like(quantized, original))
     return with_leaves(model, weights)
 
 
+@solver_mesh
 def _rounding_residual(
     layers: QLoRALayers, path: str, device: Placement | None
 ) -> float:
@@ -320,8 +358,8 @@ def _rounding_residual(
     weight, dtype = layers.load(path, device)
     rounded = round_to_nearest(weight, layers.specs[path], compute_dtype=dtype)
     weight = weight.astype(jnp.float32)
-    residual = weight - dequantize(rounded).astype(jnp.float32)
-    return float(jnp.linalg.norm(residual) / jnp.linalg.norm(weight))
+    residual = weight_error(weight, rounded)
+    return float(_relative_error(weight, residual))
 
 
 def _validate_quantized_base(base: Any, layers: QLoRALayers) -> None:
@@ -508,7 +546,7 @@ def apply_cloq[M: eqx.Module](
         assert fn is not None and batches is not None
         require_own_copies({path: node_at(model, path) for path in layers.specs})
         topology, batches = trace_first_batch(base, fn, batches, weight_paths=paths)
-        base, deq_stats = visit_input_stats(
+        base, deq_stats, _ = visit_input_stats(
             base,
             fn,
             batches,

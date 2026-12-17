@@ -69,7 +69,8 @@ def test_split_counters_add_exactly_beyond_32_bits(xp, a, b):
 
 def test_flags_are_counted_in_chunks_that_cannot_overflow(monkeypatch):
     flags = np.random.default_rng(0).random((7, 3, 2)) < 0.5
-    monkeypatch.setattr(rt, "_MAX_FLAGS_PER_SUM", 13)  # two rows of six flags
+    # Even one example can exceed the partial sum limit.
+    monkeypatch.setattr(rt, "_MAX_FLAGS_PER_SUM", 3)
     assert rt.u64_to_int(rt.count_true(jnp.asarray(flags))) == flags.sum()
     np.testing.assert_array_equal(
         rt.u64_to_int(rt.count_true(jnp.asarray(flags), (0, 2), keepdims=True)),

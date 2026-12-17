@@ -40,25 +40,25 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
 
 - `Attention`, `AttentionBlock`: imported from `meristax.core.layers.attention` and registered here as `attention` and
   `attentionblock`. `[attention.py:Attention]`, `[attention.py:AttentionBlock]`
-- `MaskedKeyAttention`: core `Attention` whose `_project_qkv(x, *, key=None, inference=None)` zeroes the key slice of
-  the fused qkv bias and accepts leading batch axes. A PEFT wrapper, `ActQuantized` (`_is_act_quant_wrapper`), or
-  per-layer quantization resolution wrapper (`_is_resolution_wrapper`) on `qkv` is supported: the key bias is dropped
-  from the innermost linear found through the `base`/`layer` chain, and the projection goes through
-  `_apply_module_last_dim`, so the wrapper's update and key/inference handling apply as in core `Attention`. When `qkv`
-  is wrapped by a non-resolution/non-activation wrapper, the wrapper's response to a zero input (taken with
-  `inference=True`, stripping `is_act_quant_wrapper` and substituting `_ZeroProbeLinear(inner.bias, inner.out_features)`
-  via `_replace_compute_with_zero_probe` at any `is_compute_layer` leaf or `_reads_base_weight` wrapper over one so zero
-  `ComputeLinear` GEMMs, `M = 1` FP8 barriers, or `DoRALinear` dequantizations execute during the probe while preserving
-  `_ResolvedLayer` around non-compute `DoRALinear` under `QDoRA + A` and exact affine composition across stacked
-  wrappers) is also subtracted from the keys, so keys carry no constant term: a scale/shift's shift never reaches them,
-  and `merge_peft` or `merge_scale_shift` keep the outputs. For LoRA, DoRA, IA3, VeRA and OFT that response is zero; for
-  other non-affine wrappers it removes their zero-input constant from the keys too. An unwrapped `qkv` (or a bare
-  `_ResolvedLayer` / `ActQuantized` wrapping an unwrapped linear) skips that extra call. It declares the scale bridge of
-  core `Attention` again, because the value rows are not masked, and `_quant_masked_bias_slices()` returns
-  `(("qkv", dim, 2 * dim),)`, the bias rows that bias correction in `meristax.quantize` leaves as they are.
-  `[attention.py:MaskedKeyAttention]`, `[attention.py:MaskedKeyAttention._project_qkv]`,
-  `[attention.py:_without_key_bias]`, `[attention.py:_ZeroProbeLinear]`,
-  `[attention.py:_replace_compute_with_zero_probe]`
+- `MaskedKeyAttention`: core `Attention` whose `_project_qkv(x, *, key=None, inference=None, valid_mask=None)` zeroes
+  the key slice of the fused qkv bias and accepts leading batch axes. A PEFT wrapper, `ActQuantized`
+  (`_is_act_quant_wrapper`), or per-layer quantization resolution wrapper (`_is_resolution_wrapper`) on `qkv` is
+  supported: the key bias is dropped from the innermost linear found through the `base`/`layer` chain, and the
+  projection goes through `_apply_module_last_dim`, so the wrapper's update and key/inference handling apply as in core
+  `Attention`. When `qkv` is wrapped by a non-resolution/non-activation wrapper, the wrapper's response to a zero input
+  (taken with `inference=True`, stripping `is_act_quant_wrapper` and substituting
+  `_ZeroProbeLinear(inner.bias, inner.out_features)` via `_replace_compute_with_zero_probe` at any `is_compute_layer`
+  leaf or `_reads_base_weight` wrapper over one so zero `ComputeLinear` GEMMs, `M = 1` FP8 barriers, or `DoRALinear`
+  dequantizations execute during the probe while preserving `_ResolvedLayer` around non-compute `DoRALinear` under
+  `QDoRA + A` and exact affine composition across stacked wrappers) is also subtracted from the keys, so keys carry no
+  constant term: a scale/shift's shift never reaches them, and `merge_peft` or `merge_scale_shift` keep the outputs. For
+  LoRA, DoRA, IA3, VeRA and OFT that response is zero; for other non-affine wrappers it removes their zero-input
+  constant from the keys too. An unwrapped `qkv` (or a bare `_ResolvedLayer` / `ActQuantized` wrapping an unwrapped
+  linear) skips that extra call. It declares the scale bridge of core `Attention` again, because the value rows are not
+  masked, and `_quant_masked_bias_slices()` returns `(("qkv", dim, 2 * dim),)`, the bias rows that bias correction in
+  `meristax.quantize` leaves as they are. `[attention.py:MaskedKeyAttention]`,
+  `[attention.py:MaskedKeyAttention._project_qkv]`, `[attention.py:_without_key_bias]`,
+  `[attention.py:_ZeroProbeLinear]`, `[attention.py:_replace_compute_with_zero_probe]`
 - Token-sequence (`[seqlen, dim]`) attention: `WindowedAttention` (Swin-v2 MLP relative position bias), `MMSA` (mixed
   multi-head self-attention with head-mixing projections), `SQA` (single-query attention,
   `__call__(x, q, key, inference)`), `LinearAngularAttention` (Castling-ViT, optional sparse softmax term),

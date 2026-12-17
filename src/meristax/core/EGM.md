@@ -68,36 +68,42 @@ its submodule.
   `{"buffer", "quant.frozen"}` (excluded from `trainable_mask` and `weight_decay_mask`), `FakeQuantized.weight` as
   `quant.latent`, and learned `FakeQuantized` quantizer leaves as `quant.scale` / `quant.zero_point` (trainable with
   zero weight decay).
-- `[_quantize.py]`: shared lazy `lignax` bridge that checks `"lignax" in sys.modules` before importing `lignax`:
-  `REMAT_SAVE_NAME` (the `jax.ad_checkpoint.checkpoint_name` tag preserved across `call_resolved` remat boundaries),
-  `QARRAY_CHILD_FIELDS`, `iter_qarray_children`, `is_qarray`, `is_fake_quantized`, `is_quantized_weight`,
-  `is_resolution_wrapper`, `is_fixed_code_weight`, `is_peft_wrapper`, `is_act_quant_wrapper`, `is_attention_act_quant`,
-  `is_static_quantizer`, `is_learned_quantizer`, `is_dynamic_quantizer`, `is_activation_quantizer`, `is_compute_layer`,
-  `is_compute_linear`, `is_linear_module` (`isinstance(node, eqx.nn.Linear) or is_compute_linear(node)`),
-  `has_peft_wrappers`, `has_quantized_weights`, `has_quantized_activations`, `has_compute_layers`, `has_quantized_nodes`
-  (`has_quantized_weights or has_quantized_activations or has_compute_layers`), `has_unwrapped_quantized_weights`
-  (stopping at `is_compute_layer` so compute-owned `QArray`s are self-resolving),
-  `require_no_compute_layers(tree, api_name)`, `clear_compute_keys(tree)` (resets ephemeral `quant_key` buffers to
-  `None` before serialization or digests), `bind_compute_keys(model, key)` (validates `key is not None`, returns
-  pure-float models without importing `lignax`, and otherwise derives live-path
-  `stop_gradient(lignax.paths.derive_leaf_key(key, canonical_path, partition_axes=None))` on every compute layer with
-  `policy.requires_key == True` and `None` on deterministic ones), `canonical_compute_descriptor(node)` (deterministic
-  JSON-encodable dict for `encoder_array_digest` excluding `shard_axes`, `out_feature_axis`, and `quant_key`),
-  `strip_act_quant_layer_path` (drops the `"layer"` segments that `ActQuantized` and resolution wrappers add to a path),
-  `is_inside_activation_quantizer`, `resolve_unwrapped` (resolves unwrapped quantized weights via `lignax.resolve` while
-  stashing both resolution wrappers and compute layers intact and differentiating the scales of fixed-code weights),
-  `require_unpacked_qarray`, `logical_weight_shape`, `logical_weight_dtype` (returns `weight.dtype` for plain arrays and
-  `ShapeDtypeStruct`, `weight.compute_dtype` for unpacked `QArray`s, `weight.compute_dtype` else `weight.weight.dtype`
-  for `FakeQuantized`, and recurses on `weight.base` for fixed-code weights), `logical_owner_slot`, `evaluate_tagger`
-  (strips `ActQuantized`'s `"layer"` segment on both float and quantized weights before tagger evaluation, and strips
-  `"weight"`, `"bias"`, and projection-slot tags `"attention.*"`, `"block.attention.*"`, `"mlp.*"`, `"block.mlp.*"` on
-  leaves inside standalone activation quantizers while preserving block-depth, `"head"`, `"multimodal.*"`, and
-  `"quant.*"` tags), `logical_param_count` (counts `ComputeLinear` logical weight/bias sizes while excluding
-  `quant_key`, counts trainable standalone `LearnedQuantizer` `raw_scale`/`raw_zero_point`, and counts frozen
-  `StaticQuantizer` leaves and `base_scale` as `0`), `materialize_weight_deterministic`, `canonical_quantized_bytes`,
-  and `extract_quantization_fingerprint` (fingerprinting weight and activation quantization only, omitting runtime
-  compute wrappers; treating standalone activation quantizers as `is_leaf` nodes with structural headers and appending
-  child array byte chunks strictly in `canonical_quantized_bytes(..., include_values=True)`).
+- `[_quantize.py]` inspects Lignax nodes lazily through `sys.modules`. `is_quantized_leaf` covers `QArray`,
+  `FakeQuantized` and standalone quantizers. `has_quantized_nodes` also recognizes fixed-code, activation and compute
+  wrappers. `QARRAY_CHILD_FIELDS` and `iter_qarray_children` enumerate physical buffers.
+  - `logical_weight_shape` uses the logical shape even for packed codes. `logical_weight_dtype` reads compute dtype,
+    falling back to the latent dtype for a fake weight without an override and following `base` for fixed codes.
+    `logical_param_count` counts logical weights and compute-layer biases, including learned `raw_scale` and
+    `raw_zero_point` on fake or standalone quantizers. It excludes static quantizer buffers and compute keys.
+  - `logical_owner_slot` maps physical weight children to owner and field. For fixed codes both the trainable scale and
+    zero point and the frozen `base` payload belong to the original weight. Use its logical shape and compute dtype for
+    taggers. `strip_act_quant_layer_path` removes the extra `layer` components of activation and resolution wrappers.
+    `evaluate_tagger` uses the logical owner and a shape and dtype proxy for quantized weights. Custom taggers also see
+    the physical leaf. It strips weight, bias and projection tags inside standalone activation quantizers while
+    preserving block-depth, head, multimodal and quantization tags.
+  - `require_unpacked_qarray` rejects packed storage unless `allow_embeddings=True` and every packed node is an
+    unshared, structurally valid `eqx.nn.Embedding.weight` passing `is_lookup_embedding`. The type must match exactly,
+    both declared dimensions must be positive and match the logical shape, `row_ndim` must be one and codes at most four
+    bits. `require_lookup_dtype` requires a real compute dtype capable of representing the invalid-ID NaN sentinel.
+    Repeated value buffers and `eqx.nn.Shared` ancestors fail. Its return value tells the caller whether indexed lookup
+    is needed. `materialize_weight_deterministic` accepts unpacked weights and switches stochastic fake rounding to
+    nearest. Use `preserve_narrow_cast` to keep FP16/BF16 rounding before widening a decoded matrix or returned adapter
+    activation in a fused computation. Check both primal and gradient under JIT with rematerialization on and off.
+  - `has_unwrapped_quantized_weights` and `resolve_unwrapped` stop at compute and resolution wrappers. Resolution
+    returns the tree unchanged if nothing needs resolving, calls `lignax.resolve` directly for ordinary unwrapped
+    weights, and otherwise preserves wrappers while dequantizing fixed codes differentiably. The live path prefix and
+    partition axes reach Lignax. `REMAT_SAVE_NAME` marks the checkpoint residual to save.
+  - `bind_compute_keys` requires a non-`None` key, derives a stopped-gradient key by live path for each stochastic
+    compute layer and clears deterministic keys. `clear_compute_keys` removes ephemeral keys before hashing or
+    serialization. `canonical_compute_descriptor` records kind, backend, hardware requirement, vmap axes and policy
+    identity for encoder digests. It omits `quant_key`, `shard_axes` and `out_feature_axis`.
+  - `iter_quantized_bytes(node, include_values=...)` yields a length-prefixed JSON header, then optionally each logical
+    array with a single length prefix across all row chunks. `_logical_bytes` unpacks host rows and masks unused
+    sub-byte bits so packing, chunk boundaries and local sharding leave the digest unchanged.
+    `_safetensors._host_chunks` targets 2 MiB or at least one row and requires locally accessible shards to stream
+    partitioned tensors. `extract_quantization_fingerprint` hashes structural entries sorted by path, optionally
+    including weight compute dtypes. It omits values and runtime compute policies and returns `None` without quantized
+    leaves.
 - `[factory.py:build_model_variant]`:
   `build_model_variant(model_cls, registry, variant, *, pretrained=False, inference_mode=True, key=None, deepcopy_cfg=False, pretrained_identifiers=None, pretrained_label=None, allow_pretrained_overrides=True, dtype=None, device=None, ignore_mismatched_head=False, verify=None, revision=None, limits=None, **overrides)`.
   - It builds `model_cls(**(base_cfg | variant_cfg | overrides), key=key)`, where `registry[variant]` is the pair
@@ -116,8 +122,9 @@ its submodule.
   share, which `serialization.py` runs before fetching), `is_state_index`, `static_table(method)` (a `property` wrapper
   evaluating a static-config table under `jax.ensure_compile_time_eval()` so compiled and exported graphs hold the table
   as a constant without storing it as a leaf), and `computed_value_settings(model)`, which lists the static fields of
-  modules declaring `_has_computed_tables` for identity hashes. `meristax.finetune.paths` re-exports the path helpers.
-  `serialization.py`, `finetune/serialization.py`, `finetune/peft/_compat.py` and `vision/_encoder_identity.py` use it.
+  modules declaring `_has_computed_tables` for identity hashes. `replace_at_paths(tree, replacements)` replaces disjoint
+  paths in one `eqx.tree_at` call, treating `None` as a leaf. An empty mapping preserves the tree and a sole `()` key
+  replaces its root. `meristax.finetune.paths` re-exports `path_to_str`, `str_to_path` and `is_path_prefix`.
 - `[tags.py:resolve_tagger]`: taggers may receive `leaf=None`, for a module that computes tables, when identity hashes
   ask whether it belongs to the head; they must then decide from the path alone.
 - `[intermediates.py:intermediate_indices]`:
@@ -150,44 +157,60 @@ Subdirectories:
 
 ## Invariants
 
+- `[_quantize.py:require_unpacked_qarray]` returns whether eligible packed lookups need indexed resolution. With
+  `allow_embeddings=True` check owner, shape, layout and sharing. Other packed leaves remain errors.
+  `[_quantize.py:iter_quantized_bytes]` streams canonical logical bytes for value hashes independent of lookup
+  residency.
+
 - `[_prng.py:split_for_mode]`: `key=None` is accepted only when `inference is True`. Otherwise it raises `ValueError`.
   `inference=None` counts as stochastic. Forward passes therefore run without a key under static inference. Outside
   inference, the convolution blocks in `meristax.vision.layers` ([../vision/layers/EGM.md](../vision/layers/EGM.md)),
   the tabular MLP helper `[../tabular/layers/mlp.py:_call_mlp]` and PEFT prompt features on Meristax ViTs
   (`[../finetune/peft/prompts.py:_meristax_vit_features]`) additionally fall back to a fixed key through
   `[_prng.py:default_key_for_mode]`.
+
 - `[emamodel.py:update_ema_model]`: it averages only trainable leaves (`trainable_mask`). A model that declares its
   tagger has the buffers it names copied, not averaged; the tagger then runs on traced leaves. Other array leaves, such
   as integer indices and buffers, take the current value, and non-array leaves are kept. `current_params` must have the
   same tree structure as the filtered EMA parameters. It returns a new module and mutates nothing.
+
 - `[parameters.py:weight_decay_mask]`: a leaf decays only when it is trainable and none of its tags (tagger tags plus
   `module_tags`) is in `no_decay_tags`. Buffers, declared or tagged `buffer` by the tagger, never decay, even with
   `no_decay_tags=()`.
+
 - `[parameters.py:module_tags]`: a leaf held directly by a class in `_NORM_REGISTRY` gets `norm` unless its own field
   declares tags, so norms nested in containers such as `eqx.nn.Sequential` are found whatever their field name. A
   `tagged` field gives its tags to every leaf below it.
+
 - `[parameters.py:buffer]`: the marker only affects masks; forward passes must still read buffers through
   `jax.lax.stop_gradient`. Values that follow from static configuration are computed at use instead of being stored.
+
 - `[factory.py:build_model_variant]`: it raises these errors:
+
   - `KeyError` when `variant` is unknown;
   - `ValueError` before construction when `pretrained=True` and the identifier is not published; the message is
     `_hub.not_published(variant)` followed by the family's (`pretrained_label`) supported variants, or says the family
     has no published weights;
   - `ValueError` (`Loading options (...) need pretrained=True.`) when loading options are given without `pretrained`;
   - `ValueError` when `pretrained=True`, `allow_pretrained_overrides=False` and overrides are given.
+
 - `[factory.py:build_model_variant]`: on configs and keys:
+
   - Overrides take precedence over `variant_cfg`, which takes precedence over `base_cfg`.
   - The merge builds a new top-level dict but shares nested containers with the registry. `deepcopy_cfg=True` makes a
     deep copy for models that mutate nested config.
   - `key=None` becomes `jax.random.PRNGKey(DEFAULT_SEED)` (42); with `pretrained=True` it only initializes the head
     leaves `ignore_mismatched_head` keeps.
+
 - `[paths.py]`: tensor names follow PyTree paths, never Equinox's `StateIndex.marker`, so a substate (a PMT head's)
   reloads into a standalone module. `named_arrays` names only array leaves (and `eqx.filter_eval_shape` placeholders)
   and raises `ValueError` when two leaves share a name. State binding is one-to-one: `state_index_paths` raises
   `ValueError` for a `StateIndex` reached at two paths, `state_arrays` for a `StateIndex` missing from the state or
   state entries outside the model (pointing to `state.substate(model)`), and `require_state` raises `TypeError` for a
   `state` that is not an `eqx.nn.State`; `bind_state` returns a new state and leaves the template's untouched.
+
 - `[intermediates.py:intermediate_indices]`: it raises `ValueError` in these cases:
+
   - both `indices` and `n_last_blocks` are given;
   - `total < 0`;
   - `n_last_blocks` is outside `[1, total]`;

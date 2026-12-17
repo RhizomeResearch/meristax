@@ -209,30 +209,43 @@ Checkpointing does not change results, only the memory and compute trade-off of 
 
 ## Weight Quantization and Low-Precision Hardware Compute
 
-For 2-bit to 8-bit weight quantization alongside `bfloat16` compute, pair `lignax` with `meristax.quantize` (`mxq`):
-`mxq.weight_plan` builds a quantization plan respecting Meristax's semantic tags,
-`mxq.call_resolved(..., checkpoint=True)` rematerializes per-layer weight dequantization during the backward pass, and
-`load_weights(..., dtype=jnp.bfloat16)` updates `QArray.compute_dtype` while keeping quantized payloads and float32 /
-`float8_e8m0fnu` scales intact.
+To reduce weight storage, build a plan with `meristax.quantize.weight_plan` and use `call_resolved` for ordinary
+quantized layers. `checkpoint=True` rematerializes per-layer dequantization in backward.
+`load_weights(..., dtype=jnp.bfloat16)` changes `QArray.compute_dtype` while retaining codes and scales.
 
-To execute matrix multiplications directly on hardware FP8 (Ada, Hopper, Blackwell) or block-scaled MXFP8 and NVFP4
-Tensor Cores (Blackwell with cuBLAS `>= 13.2`), wrap eligible linear projections with `mxq.prepare_compute` (producing
-flat standalone `ComputeLinear` layers):
+For low-precision matrix products, start with `fp8_rowwise` and compare against a BF16 run. The default planner selects
+linear projections with at least 256 inputs and outputs, excluding heads and embeddings.
 
-- **Coalesced `jax.vmap` & non-divisible ViT sequences:** `ComputeLinear` opts into full `(T, K)` token dispatch and
-  uses `vmap_axes="coalesce"` by default so `grad(vmap(model))` emits single coalesced `fprop`/`dgrad`/`wgrad` GEMMs
-  with per-example outer scaling (exact lane independence), zero `(B, N, K)` FP32 `wgrad` buffer blowup, and automatic
-  per-example `Block2D` `T`-padding on odd ViT token counts (`197`, `261`, `1214`). Always bind stochastic keys with
-  `mxq.bind_compute_keys` **outside** `jax.vmap(model)`.
-- **Multi-GPU sharding:** Supports GSPMD `AxisType.Auto`, leading-axis-preserving `AxisType.Explicit`
-  (`out_feature_axis="tp"` for column-parallel and `out_feature_axis=()` for row-parallel layers, including Blackwell
-  `scaled_matmul`), and manual 2D `shard_map(..., check_vma=True)` via `lignax.compute.ShardAxes`.
-- **Dynamic / NaFlex shapes:** Distinct `(M, K, N)` shapes compile separate scaled-GEMM kernels; bucket variable-length
-  inputs (such as `NaFlexImage` sequences) to fixed shapes to keep XLA compile and autotuning time bounded.
-- **Composing with cuDNN attention:** `with_attention_implementation(model, "cudnn")` composes directly with
-  compute-wrapped `qkv` and `proj` projections.
+```python
+import lignax.compute as lc
+import meristax.quantize as mxq
 
-See the [quantization guide](quantization.md#low-precision-hardware-compute-fp8-mxfp8-nvfp4) for recipes, planning,
-PEFT, and checkpointing, and
-[GPU workload profiling](gpu-workloads.md#low-precision-hardware-compute-ada-hopper-blackwell) for multi-tier
-measurements.
+policy = lc.presets.fp8_rowwise
+# The small example above has width 32 and 16 image patches plus a class token.
+plan = mxq.compute_plan(model_bf16, policy, min_in_features=32, min_out_features=32)
+report = mxq.explain_compute(model_bf16, plan, sample_tokens=17)
+print(report.summary())
+compute_model = mxq.prepare_compute(model_bf16, plan)
+```
+
+Supply the token count for your workload. For example, 224 px images with 16 px patches and a class token give 197
+tokens. `explain_compute` checks shapes without probing hardware by default. Choose `backend="emulated"` for an FP32
+reference or `backend="native", require_hardware=True` to enforce a representative hardware capability check on first
+trace.
+
+- **Recipes.** Ada, Hopper and Blackwell support native FP8. On Blackwell try `mxfp8` for E4M3 in all three matrix
+  products, `mxfp8_hybrid` for wider incoming gradients, or `nvfp4` for 4-bit training. Bind fresh stochastic step keys
+  using `mxq.bind_compute_keys` outside `jax.vmap`, even when dropout is disabled.
+- **Batching.** With shared weights and an unmapped key, `vmap_axes="coalesce"` can combine token and example axes. This
+  avoids separate full weight gradients for each example when differentiating a batch loss. Per-example gradients and
+  mapped stochastic keys have different requirements. Check the [compute design](designs/06-low-precision-compute.md)
+  before changing mapping order.
+- **Sharding.** With automatic sharding, let GSPMD partition the computation. On an explicit mesh,
+  `out_feature_axis="tp"` selects column-parallel output features and `out_feature_axis=()` replicates the trailing axis
+  after a row-parallel product. For manual `shard_map` use `lc.ShardAxes` and supply the corresponding reductions. Keep
+  cuDNN attention for the attention computation itself.
+
+See the [quantization guide](quantization.md#low-precision-hardware-compute-fp8-mxfp8-nvfp4) for a complete training
+step, PEFT and checkpoint examples, and
+[GPU workload profiling](gpu-workloads.md#low-precision-hardware-compute-ada-hopper-blackwell) for setup, benchmark
+commands and earlier measurements.

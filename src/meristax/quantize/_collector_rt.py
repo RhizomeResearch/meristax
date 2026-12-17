@@ -2,8 +2,9 @@
 
 Probes hand raw tensors to :func:`emit`. ``jax.vmap`` only folds its axis into the
 batch axis, so the :class:`Reducer` sees every example of a forward pass at once and
-runs on the device. Its result reaches the host through a debug callback, or leaves
-the forward pass as an ordinary output under :func:`harvest`.
+runs on the device. A debug callback reports summaries to the host. An ordered I/O
+callback preserves row order for streaming sketches. Under :func:`harvest`, summaries
+leave the forward pass as ordinary outputs.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import jax.extend.core as jex_core
 import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
+from jax.experimental import io_callback
 from jax.interpreters import batching, mlir
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from jaxtyping import PRNGKeyArray
@@ -65,20 +67,18 @@ def to_u64(low: jax.Array) -> jax.Array:
 def count_true(
     flags: jax.Array, axis: tuple[int, ...] | None = None, *, keepdims: bool = False
 ) -> jax.Array:
-    """Count the true entries of *flags* over *axis*, which must include axis 0."""
-    rows = max(1, _MAX_FLAGS_PER_SUM // max(1, math.prod(flags.shape[1:])))
-    parts = [
-        to_u64(
-            jnp.sum(
-                flags[start : start + rows],
-                axis=axis,
-                keepdims=keepdims,
-                dtype=jnp.uint32,
-            )
-        )
-        for start in range(0, max(1, flags.shape[0]), rows)
-    ]
-    return functools.reduce(add_u64, parts)
+    """Count flags in split words even when one example exceeds a uint32 sum."""
+    axes = tuple(range(flags.ndim)) if axis is None else axis
+    if math.prod(flags.shape[i] for i in axes) <= _MAX_FLAGS_PER_SUM:
+        return to_u64(jnp.sum(flags, axis=axes, keepdims=keepdims, dtype=jnp.uint32))
+
+    # Bisect a reduced axis so both partial sums have the final shape.
+    dim = max(axes, key=lambda i: flags.shape[i])
+    left, right = jnp.split(flags, (flags.shape[dim] // 2,), axis=dim)
+    return add_u64(
+        count_true(left, axes, keepdims=keepdims),
+        count_true(right, axes, keepdims=keepdims),
+    )
 
 
 def u64_to_int(counter: Any) -> np.ndarray:
@@ -110,6 +110,9 @@ class Reducer(Protocol):
 DEBUG_EFFECTS = jax.make_jaxpr(
     lambda: jax.debug.callback(lambda: None, ordered=False)
 )().effects
+_ORDERED_EFFECTS = jax.make_jaxpr(
+    lambda: io_callback(lambda: None, None, ordered=True)
+)().effects
 
 _emit_p = jex_core.Primitive("meristax_emit")
 _emit_p.multiple_results = True
@@ -120,14 +123,20 @@ def emit(
     reducer: Reducer,
     tag: str,
     sink: Callable[[Any], None] | None = None,
+    ordered: bool = False,
 ) -> None:
     """Report the event tensors *arrays* of one example to *reducer*.
 
     The summary of the whole batch goes to the host function *sink*. Without a
-    sink it is only available to :func:`harvest`, under *tag*.
+    sink it is only available to :func:`harvest`, under *tag*. For a
+    noncommutative sink, use ordered I/O after folding the mapped axes.
     """
     _emit_p.bind(
-        *(array[None] for array in arrays), reducer=reducer, tag=tag, sink=sink
+        *(array[None] for array in arrays),
+        reducer=reducer,
+        tag=tag,
+        sink=sink,
+        ordered=ordered and sink is not None,
     )
 
 
@@ -142,16 +151,21 @@ def _emit_impl(
     reducer: Reducer,
     tag: str,
     sink: Callable[[Any], None] | None,
+    ordered: bool,
 ) -> tuple[()]:
     del tag
     if sink is not None:
-        jax.debug.callback(sink, _observe(*arrays, reducer=reducer), ordered=False)
+        summary = _observe(*arrays, reducer=reducer)
+        if ordered:
+            io_callback(sink, None, summary, ordered=True)
+        else:
+            jax.debug.callback(sink, summary, ordered=False)
     return ()
 
 
 def _emit_abstract_eval(*arrays: Any, **params: Any) -> tuple[list[Any], Any]:
-    del arrays, params
-    return [], DEBUG_EFFECTS
+    del arrays
+    return [], _ORDERED_EFFECTS if params["ordered"] else DEBUG_EFFECTS
 
 
 def _emit_batcher(
@@ -342,7 +356,22 @@ def split_examples(batch: tuple[Any, ...]) -> tuple[Any, Any, int]:
             f"arrays have first axes of lengths {sorted(sizes)}."
         )
     [num_examples] = sizes
-    return jax.tree.map(lambda x: x[:, None], per_example), shared, num_examples
+
+    def scan_rows(x: Any) -> Any:
+        # The sequential Fisher passes consume the examples in order.
+        # Explicit meshes require the scan axis to be replicated.
+        sharding = getattr(x, "sharding", None)
+        if (
+            isinstance(sharding, NamedSharding)
+            and sharding.mesh.explicit_axes
+            and sharding.spec
+            and sharding.spec[0] is not None
+        ):
+            spec = sharding.spec.update(partitions=(None, *sharding.spec[1:]))
+            x = jax.device_put(x, sharding.update(spec=spec))
+        return x[:, None]
+
+    return jax.tree.map(scan_rows, per_example), shared, num_examples
 
 
 def add_call_hints(exc: Exception, batch: Any) -> None:
@@ -369,10 +398,22 @@ def run_batches(
     A plain ``tuple`` is unpacked; any other batch is a single argument. On return,
     every callback has run and all hosts have processed the same number of batches.
     """
+
+    def jobs() -> Iterator[tuple[eqx.Module, Any]]:
+        for batch in iter_batches(batches):
+            yield model, batch
+
+    return run_model_batches(fn, jobs())
+
+
+def run_model_batches(
+    fn: Callable[..., Any], jobs: Iterable[tuple[eqx.Module, Any]]
+) -> int:
+    """Run each model on its given batch, sharing counts and failures across hosts."""
     processed = 0
     batch = None
     try:
-        for batch in iter_batches(batches):
+        for model, batch in jobs:
             args = batch_args(batch)
             outputs = call_resolved(
                 model, lambda resolved, args=args: fn(resolved, *args), checkpoint=True
@@ -419,6 +460,31 @@ def _gather_objects(value: Any) -> list[Any]:
         pickle.loads(row[:size].tobytes())
         for row, size in zip(gathered, sizes, strict=True)
     ]
+
+
+def check_input_layout(
+    layout: tuple[Any, ...] = (), *, error: str | None = None
+) -> None:
+    """Agree on the order of reductions once, before any host starts collecting.
+
+    Hosts can see different batch sizes and encounter new shapes at different times.
+    A collective for each new shape could therefore deadlock.
+    """
+    if jax.process_count() == 1:
+        return
+    layouts = _gather_objects((layout, error))
+    if error is not None:
+        return  # The local caller raises the original exception.
+    for host, (other, problem) in enumerate(layouts):
+        if problem is not None:
+            raise ValueError(
+                f"Tracing calibration batches failed on host {host}: {problem}"
+            )
+        if other != layout:
+            raise ValueError(
+                f"Calibration routing differs from host {host}. Use batches with "
+                "the same projection order, shared inputs and scale bridges on all hosts."
+            )
 
 
 def sync_accumulators(accumulators: Iterable[Accumulator]) -> None:
@@ -760,6 +826,7 @@ __all__ = [
     "add_call_hints",
     "add_u64",
     "batch_args",
+    "check_input_layout",
     "count_true",
     "deq_convergence",
     "describe_deq_stats",
@@ -768,6 +835,7 @@ __all__ = [
     "iter_batches",
     "require_replayable",
     "run_batches",
+    "run_model_batches",
     "split_examples",
     "sync_accumulators",
     "sync_input_stats",

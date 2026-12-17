@@ -13,7 +13,7 @@ The encoders need only the base package. Both tokenizers share the Rust `tokeniz
 
 | Extra        | Installs                               | Needed for                                                |
 | ------------ | -------------------------------------- | --------------------------------------------------------- |
-| `tokenizers` | `tokenizers>=0.22.2`                   | `SentencePieceTokenizer` (TIPS), `ClipBpeTokenizer` (SAM) |
+| `tokenizers` | `tokenizers>=0.22.2,<1`                | `SentencePieceTokenizer` (TIPS), `ClipBpeTokenizer` (SAM) |
 | `extras`     | `matplotlib`, `pillow`, `scikit-learn` | image loading and plots in the TIPS example               |
 
 ```bash

@@ -5,13 +5,19 @@ Meristax models are pure JAX functions of their inputs, and the lazy `meristax.o
 quantized models (including >2 GiB external-data graphs), and verify outputs and `Q/DQ` fusion in
 [ONNX Runtime](https://onnxruntime.ai/). Use it when deploying a Meristax backbone outside JAX.
 
-Install the optional `onnx` extra alongside your preferred ONNX Runtime build (`meristax[onnx]` intentionally omits CPU
-`onnxruntime` so GPU environments with `onnxruntime-gpu` do not conflict):
+For export and CPU verification, use a fresh environment. The `onnx` extra installs jax2onnx, which depends on the CPU
+`onnxruntime` package. Request the tested runtime range explicitly. From a [local checkout](getting-started.md#install)
+with the sibling Lignax source, use
+`uv pip install --python .venv/bin/python -e ../lignax -e ".[onnx]" "onnxruntime>=1.28"`. After publication, install the
+matching major release.
 
 ```bash
-pip install "meristax[onnx]" onnxruntime       # CPU verification / inference
-# or: pip install "meristax[onnx]" onnxruntime-gpu
+pip install "meristax[onnx]>=3,<4" "onnxruntime>=1.28"
 ```
+
+For GPU inference, move the exported graph and any external data to a separate environment with
+[`onnxruntime-gpu`](https://onnxruntime.ai/docs/install/). Both distributions supply the same Python module.
+[Install only one per environment](https://onnxruntime.ai/docs/get-started/with-python.html).
 
 Importing `meristax.onnx` leaves `jax2onnx`, `onnx`, `onnx_ir`, `onnxruntime`, and `lignax` unloaded until you call
 `validate_onnx_profile`, `export_onnx`, or `verify_onnx`; pure-float exports never import `lignax`.
@@ -62,9 +68,12 @@ out_path = mxonnx.export_onnx(
 )
 ```
 
-Pass `output_path=None` (the default) to receive an in-memory `onnx.ModelProto` below `external_data_threshold` (~1.8
-GiB), or pass `output_path=Path(...)` to write atomically (automatically spilling weights into `<name>.onnx.data` when
-constant tensor bytes reach `external_data_threshold`).
+Pass `output_path=None` (the default) for an in-memory `onnx.ModelProto` or `output_path=Path(...)` for a file. At
+`external_data_threshold` (about 1.8 GiB by default), a path is required. The estimate counts serialized tensor
+occurrences, including attributes and function bodies. The writer moves graph and subgraph initializers larger than 1
+KiB into [external data](https://onnx.ai/onnx/repo-docs/ExternalData.html) at `<name>.onnx.data` when present. Tensor
+attributes stay inline, so keep very large constants in initializers. The payload and graph are replaced separately, in
+that order. Write to a fresh directory before switching live readers to the new pair.
 
 `mxonnx.verify_onnx` checks ONNX graph structure, asserts zero leaked PRNG/remat ops, and runs a dual-pass ONNX Runtime
 comparison—Pass A (`ORT_DISABLE_ALL` vs. JAX) and Pass B (`ORT_ENABLE_ALL` vs. Pass A). Supply at least two distinct
@@ -118,23 +127,58 @@ assert embed_report.opt_off_vs_jax[0].max_abs_diff < 1e-4
 
 | Profile        | Lowering mode | Purpose                                                                                                                               |
 | -------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `"plain_onnx"` | `plain_onnx`  | Portable float and fake-quant arithmetic (supports float models, `DynamicQuantizer`, `NF4`, `NVFP4`, and all `QArray` formats).       |
+| `"plain_onnx"` | `plain_onnx`  | Float inference and arithmetic fake quantization. Use for dynamic activations, NF4 and NVFP4.                                         |
 | `"onnx_qdq"`   | `qdq`         | Official ONNX `QuantizeLinear` / `DequantizeLinear` lowering (`opset >= 18`, up to opset 25; requires `jax2onnx` `lignax.*` plugins). |
 | `"ort_cpu"`    | `qdq`         | ONNX Runtime CPU fusable subset (`int8`/`uint8`/`int8_narrow` weights, `int4`/`uint4` `Linear` weights at opset 21+, per-tensor A8).  |
 
-Use `mxonnx.validate_onnx_profile(..., allow_unconverted=True)` *before* running QAT to verify that your target weight
-and activation `QSpec`s will lower cleanly after `lignax.convert()`. During export, `profile="auto"` selects
-`"onnx_qdq"` when quantized nodes pass validation and `jax2onnx` registers the `lignax.*` `Q/DQ` plugins, falling back
-to `"plain_onnx"` otherwise. Explicit `profile="onnx_qdq"` or `"ort_cpu"` fails closed. `"ort_cpu"` writes signed 8-bit
-activation quantizers with unsigned codes on the same grid (zero point + 128), because a default ONNX Runtime session
-fuses a signed activation only while a single operator reads it; results do not change. It writes signed 8-bit weights
-the same way: on x86 CPUs without VNNI, ONNX Runtime saturates the products of unsigned activations and signed weights,
-and multiplies unsigned weights exactly. On `Q/DQ` graphs, `verify_onnx(..., require_qdq_fusion=True)` parses ORT's
-execution profile JSON to confirm fused quantized operators (`MatMulIntegerToFloat`, `QLinearMatMul`, `QLinearConv`,
-`MatMulNBits`) while pinning `session.qdq_matmulnbits_accuracy_level="0"`. The check passes as soon as one operator is
-fused, so read the report's `fused_quant_ops` and `float_kernel_ops` to see how much of the graph runs on integers: the
-second counts the `Conv`, `ConvTranspose`, `MatMul`, `Gemm` and `Einsum` kernels (and their `Fused*` forms) that still
-ran in floating point. Both count nodes, so an operator inside a `Loop` counts once however many iterations run it:
+Use `mxonnx.validate_onnx_profile(..., allow_unconverted=True)` before QAT to check a proposed encoding and opset. For
+export, convert QAT weights and learned ranges with `lignax.convert`. After fixed-code tuning use
+`mxq.freeze_codes(model)`. For resident packed tables, use `lignax.unpack_tree(model)` on an export copy. Every profile,
+including `"auto"`, requires unpacked, converted weights.
+
+`profile="auto"` selects `"onnx_qdq"` when the quantized model passes validation and `jax2onnx` registers both Lignax
+plugins. Otherwise it selects `"plain_onnx"`. Explicit profiles enforce their requirements. Conversion or runtime errors
+propagate in every mode. Verify the graph on your target provider. For instance, ONNX Runtime CPU 1.28 and 1.32 lack
+kernels for several valid FP4 and E8M0 Q/DQ graphs. Use plain export for those cases.
+
+The PyPI wheels for `jax2onnx` 0.19.0 and [0.20.0](https://pypi.org/project/jax2onnx/0.20.0/) lack both Lignax plugins.
+With those wheels, `auto` uses arithmetic export. For Q/DQ, install a build with the plugins and its dependencies in a
+clean environment. Check the
+[tested builds and capabilities](designs/04-activation-quantization-and-onnx.md#65-cpu-qualification) before relying on
+integer kernels.
+
+**Plain export** keeps FP32-scaled integer weights on their original grid. It widens 2-, 3- and 4-bit values and zero
+points to 8 bits for runtime compatibility. Codebooks, floating formats and weights with other scale dtypes are
+dequantized once to their compute dtype before tracing. Budget for those larger weights. Static and dynamic activations
+can still round at inference, including nearest-rounded affine integers, MXFP4, MXFP8 and NVFP4. Custom quantizers need
+a traceable inference path.
+
+For static FP8 activations with FP32 scales, plain export follows Lignax and multiplies by a rounded FP32 reciprocal.
+ONNX [QuantizeLinear](https://onnx.ai/onnx/operators/onnx__QuantizeLinear.html) divides by the scale. Near a rounding
+boundary these can select adjacent codes. Use `profile="plain_onnx"` to preserve the JAX scaling rule. If you need Q/DQ,
+verify representative batches and compare task quality. A fixed `rounding_margin` can miss high-magnitude FP8 ties.
+
+**CPU export** shifts signed 8-bit codes and zero points by 128, preserving the grid. Unsigned activations allow more
+fusions. Unsigned weights avoid
+[saturated pair sums on some x86 CPUs](https://onnxruntime.ai/docs/performance/model-optimizations/quantization.html).
+
+On Q/DQ graphs, inspect all three counts in the verification report. `fused_quant_ops` lists executed quantized kernels
+such as `QLinearConv`, `QGemm` and `MatMulNBits`. `float_kernel_ops` counts the `Conv`, `ConvTranspose`, `MatMul`,
+`Gemm` and `Einsum` kernels (including fused variants) that still ran in floating point. `remaining_qdq_ops` counts
+executed quantizers and dequantizers. The verifier profiles only the first optimized run and counts a loop body node
+once across iterations. Include at least one nonempty output across your sample batches.
+
+For an FP32 check against a CPU JAX reference, pass
+`providers=[("CUDAExecutionProvider", {"device_id": 0, "use_tf32": 0})]`. The CUDA provider can otherwise use
+[TF32](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#use_tf32) even with graph
+optimizations disabled. Check again with the actual serving settings. The
+[RTX 4080 comparison](designs/04-activation-quantization-and-onnx.md#67-cuda-projection-checks) shows why the arithmetic
+and dispatch checks are separate.
+
+Each requested provider must be available. ONNX Runtime can still place individual nodes on CPU. Check
+`session_providers` for registered providers and `provider_ops` for the operators each executed on the profiled batch.
+With `require_qdq_fusion=True`, at least one quantized kernel must run on a requested provider. Leave CPU out of the
+list when testing whether CUDA itself runs one. Measure latency and task quality separately.
 
 ```python docs-test:requires=jax2onnx,onnx,onnx_ir,onnxruntime
 import lignax
@@ -173,35 +217,103 @@ wa_report = mxonnx.verify_onnx(wa_onnx_path, converted_wa, extract, sample_batch
 assert wa_report.opt_off_vs_jax[0].max_abs_diff < 1e-4
 ```
 
+### Verify a four-bit linear layer on CPU
+
+For a fixed INT4 or UINT4 linear layer, `profile="ort_cpu", optimize_w4=True` allows the exporter to store weights in
+input-by-output order. This can let ONNX Runtime use `MatMulNBits` for both batched and sequence inputs. The default
+`False` preserves the stored layout. Neither option modifies your model or checkpoint. For CPU verification use ONNX
+Runtime 1.28 or newer. The extra alone permits older versions. A file can load and match JAX on an older runtime while
+the per-output W4 projection still runs in floating point. Set `require_qdq_fusion=True` and inspect the operator
+counts.
+
+For grouped weights, choose K blocks of 16, 32, 64, 128 or 256 for compatibility across the tested CPU versions. An
+offline profile check cannot establish kernel support. Verify the exported file with the runtime you will deploy. With
+layout optimization enabled, CPU verification rejects power-of-two K blocks larger than 256 on ORT before 1.32. For
+larger blocks keep `optimize_w4=False` or qualify a newer CPU runtime. The
+[runtime checks](designs/04-activation-quantization-and-onnx.md#65-cpu-qualification) include 512 and 1024.
+
+This example needs a jax2onnx build with both Lignax Q/DQ plugins and `StateInput(allow_layout_change=...)`. The tested
+local 0.20.0 candidate requires `onnx-ir>=1.2.0` to preserve metadata in loop bodies. Check capabilities when switching
+builds. An explicit unsupported request raises an error. For an arithmetic export use `profile="plain_onnx"` and leave
+`optimize_w4` off.
+
+```python docs-test:requires=jax2onnx.converter.four_bit_weights,onnx,onnx_ir,onnxruntime
+import equinox as eqx
+
+linear = eqx.nn.Linear(128, 32, key=jr.key(1), dtype=jnp.float32)
+w4, _ = mxq.quantize_ptq(linear, weights=mxq.WeightPTQConfig(lignax.presets.w4_per_channel, method="rtn"))
+samples = np.random.default_rng(42).standard_normal((16, 128), dtype=np.float32)
+
+
+def project(layer, rows):
+    return jax.vmap(layer)(rows)
+
+
+path = mxonnx.export_onnx(
+    w4,
+    project,
+    inputs=[jax.ShapeDtypeStruct(samples.shape, jnp.float32)],
+    output_path=Path("projection.onnx"),
+    profile="ort_cpu",
+    optimize_w4=True,
+)
+reference = mxonnx.verify_onnx(
+    path, w4, project, [(samples,)], matmulnbits_accuracy_level="1", require_qdq_fusion=True
+)
+assert reference.fused_quant_ops == {"MatMulNBits": 1}
+assert not reference.float_kernel_ops
+```
+
+Verify the saved graph again with the settings of your serving session. The verifier applies
+`matmulnbits_accuracy_level` to the optimized session only and records the request in its report.
+
+| Argument        | Meaning                                                                                                    |
+| --------------- | ---------------------------------------------------------------------------------------------------------- |
+| `"0"` (default) | Explicit zero, retained for comparisons with earlier verification runs.                                    |
+| `"1"`           | Request FP32 inputs to the fused product.                                                                  |
+| `"4"`           | Permit INT8 input quantization. Measure the effect on task accuracy.                                       |
+| `None`          | Leave the session option unset. ONNX Runtime CPU 1.28 and 1.32 selected level 4 on the tested projections. |
+
+Use the same value for `session.qdq_matmulnbits_accuracy_level` in your ORT session, omitting it for `None`. A
+successful FP32 check can coexist with a failing deployment check. Keep the two results separate. Compare held-out
+predictions with the float and JAX baselines before enabling a serving configuration. The
+[runtime measurements](designs/04-activation-quantization-and-onnx.md#65-cpu-qualification) include a reproducible
+command and a pretrained encoder example.
+
+Match `verify_onnx(..., intra_op_num_threads=1)` to a single-threaded CPU deployment. The default `0` lets ONNX Runtime
+choose. Thread count can change reductions enough to cross a quantization boundary. The report records the requested
+count. Measure latency separately in the serving session.
+
 ### How `verify_onnx` treats rounding boundaries
 
-JAX, ONNX Runtime's float kernels and its integer kernels are three correct evaluations of the same quantized model.
-They order their floating-point operations differently, so their values agree to about `1e-6` relative, and that is
-enough for a value that lands on a rounding boundary of a quantizer to take one code in one evaluation and the
-neighbouring code in another. The layers that follow amplify that single step: on a few inputs the outputs differ by far
-more than any tolerance that would still catch a defect, while the other inputs match exactly.
+The verifier compares one batch at a time with both ORT sessions resident. Integer and boolean outputs must match
+exactly and floating outputs must be finite. For each output the report takes the maximum absolute and relative errors
+(relative denominator `max(abs(reference), 1e-12)`), mean absolute and root mean square errors across all elements, and
+lowest per-batch cosine similarity. Supply finite nonnegative `rtol` and `atol` and a minimum cosine in `[-1, 1]` to
+override the defaults.
 
-`verify_onnx` therefore keeps its tolerances tight (Pass A `rtol=1e-4, atol=1e-4`; Pass B
-`rtol=1e-2, atol=1e-2, min_cosine_similarity=0.999` on quantized graphs) and measures what rounding can explain. When a
-batch fails them on a graph with `QuantizeLinear` nodes, it runs the unoptimized graph twice more, with every rounding
-boundary moved by `rounding_margin` quantization steps (default `1e-4`) in each direction, and accepts the batch if its
-outputs differ from the reference by no more than twice the distance those two runs move them. The report says how often
-that happened:
+Pass A and the floating-point version of Pass B default to `rtol=1e-4, atol=1e-4`. For quantized models Pass B uses
+`rtol=1e-2, atol=1e-2, min_cosine_similarity=0.999`. Even a tiny change in floating-point operation order can move a
+value across a rounding boundary. Later layers can amplify a one-code difference.
+
+If a batch exceeds tolerance, two extra unoptimized sessions can measure this sensitivity. They shift eligible
+`QuantizeLinear` inputs by `±rounding_margin * scale` (default margin `1e-4`). This needs matching floating input and
+scale types and excludes blocked quantizers. For each failing output the verifier compares the L2 error with twice the
+combined L2 displacement from the two runs. A pass within this bound can still hide a defect of comparable size.
 
 - `opt_off_vs_jax_rounding_batches` and `opt_on_vs_opt_off_rounding_batches` count the batches of each pass that passed
   only within the margin. On a small model few inputs reach a rounding boundary, so most batches should pass without it,
   and a pass in which every batch needs the margin points at a systematic difference.
 - `rounding_margin=0` turns the margin off and leaves only the tolerances.
 
-A large model reaches rounding boundaries on every input, so there every batch needs the margin. One 448 px image sends
-2.5e8 values through the quantizers of a W8A8 ViT-B/14 with 1026 tokens, and about 240 of them lie within `1e-6` steps
-of a boundary. Twelve blocks then spread those steps over the whole output: for the pretrained TIPS ViT-B/14 with static
-min-max activations, the integer ONNX model and the JAX model agree to a cosine similarity of 0.96 to 0.97, and each has
-the same similarity to the floating-point model (0.871 and 0.870 on average over six batches, within 0.01 of each other
-on every batch). The JAX model alone shows the same sensitivity: the same images evaluated one at a time and in a batch
-of four agree to 0.983, where the floating-point model returns identical features. Comparing outputs cannot tell more
-than that. Before deploying such a model, compare the task metric of the exported model with that of the JAX model on
-held-out data.
+The pretrained TIPS ViT-B/14 needed the margin on every tested batch. One 448 px image sends 2.5e8 values through the
+quantizers of a W8A8 ViT-B/14 with 1026 tokens, and about 240 of them lie within `1e-6` steps of a boundary. Twelve
+blocks spread those steps over the whole output. With static min-max activations, the integer ONNX model and the JAX
+model agree to a cosine similarity of 0.96 to 0.97, and each has the same similarity to the floating-point model (0.871
+and 0.870 on average over six batches, within 0.01 of each other on every batch). The JAX model alone shows the same
+sensitivity: the same images evaluated one at a time and in a batch of four agree to 0.983, where the floating-point
+model returns identical features. Comparing outputs cannot tell more than that. Before deploying such a model, compare
+the task metric of the exported model with that of the JAX model on held-out data.
 
 One systematic difference has a fix: `QLinearConv` and `QGemm` round the bias to a multiple of
 `input scale * weight scale`, while float kernels add it as it is. `mxq.calibrate_activations(mode="static")` rounds the
@@ -212,9 +324,9 @@ it.
 
 ### Run on ONNX Runtime integer kernels
 
-A default ONNX Runtime session runs an operator on integers only when every tensor around it is quantized: a product
-needs both operands quantized, and a convolution also needs its result quantized. The default plans quantize less than
-that, so part of a default W8A8 export stays in floating point. With `profile="ort_cpu"`, these switches close the gaps:
+For the W8A8 kernels below, a product needs both operands quantized and a convolution also needs its result quantized.
+Weight-only projections have a separate path through `MatMulNBits`. Part of a default W8A8 export stays in floating
+point. With `profile="ort_cpu"`, these switches extend coverage:
 
 | Switch                                            | What it moves to an integer kernel                                                                         |
 | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -228,6 +340,10 @@ that, so part of a default W8A8 export stays in floating point. With `profile="o
 Quantize the kernel of every convolution whose input and result are quantized, with `allow_conv=True` (and
 `include_embeddings=True` for patch embeddings). ONNX Runtime converts a kernel left in floating point to `int8` itself,
 which changes the results, and `verify_onnx` then reports that the optimized session differs.
+
+The [trained MobileNetV3 control](designs/04-activation-quantization-and-onnx.md#66-mobile-convolution-coverage)
+compares a mixed W4/W8 storage alternative and a deployable W8A8 model on CIFAR-10. It checks every batch, reports
+rejected convolution paths and counts fused products.
 
 Every switch adds quantizers, so measure accuracy again after turning one on. `float_kernel_ops` then tells what is
 left:
@@ -283,10 +399,10 @@ Some operators stay in floating point whatever the plan:
   [Limitation: only softmax attention has attention sites](quantization.md#limitation-only-softmax-attention-has-attention-sites));
 - the two products of the `VSSD` state-space mixer, which has no quantizer slots either;
 - `WeightNormLinear` layers, which it lists as `unsupported_module`;
-- transposed convolutions outside `profile="ort_cpu"`, and under it those with `"SAME"` or circular padding, or with a
-  padding wider than the kernel reaches: ONNX Runtime has no integer `ConvTranspose`, so `ort_cpu` exports a transposed
-  convolution as a convolution over its input with zeros inserted between neighbours (none with a stride of one), which
-  gives the same values and runs as `QLinearConv`;
+- transposed convolutions outside `profile="ort_cpu"`. ONNX Runtime has no integer `ConvTranspose`. For built-in Equinox
+  transposed convolutions, `ort_cpu` can insert zeros between neighbours and run `QLinearConv`. This requires quantized
+  inputs, kernels and outputs. Use `"VALID"` or explicit zero padding that leaves the expanded input intact. The rewrite
+  skips custom subclasses, `"SAME"`, `"SAME_LOWER"`, circular padding and cropping.
 - the convolution of `ATConv` (`AttNet`) whose kernel is computed from its input: a generated kernel is an activation,
   not a weight, so no plan converts it. With a static batch it is one floating-point `Conv`; with a symbolic batch it
   exports as multiplications and sums, which `float_kernel_ops` does not count;
@@ -308,10 +424,9 @@ options.add_session_config_entry("session.qdqisint8allowed", "1")
 session = ort.InferenceSession("vit_w8a8.onnx", options, providers=["CPUExecutionProvider"])
 ```
 
-On x86 CPUs with AVX2 or AVX-512 but without VNNI, ONNX Runtime's integer kernels saturate on the signed weights of such
-a model, and the optimized session returns other values than JAX. The session option `session.x64quantprecision` set to
-`"1"` avoids that for weights stored as constants of the graph, not for a weight that a `lax.map` or `lax.scan` body
-closes over. `ort_cpu` needs neither option.
+On x86 CPUs with AVX2 or AVX-512 but without VNNI, ONNX Runtime's integer kernels can saturate on the signed weights of
+such a model. The session option `session.x64quantprecision` set to `"1"` avoids that for weights stored as constants of
+the graph, not for a weight that a `lax.map` or `lax.scan` body closes over. `ort_cpu` needs neither option.
 
 At opset 21 or later, ONNX Runtime 1.27 to 1.32 can refuse to load an `onnx_qdq` model with
 `output_dtype INT8 does not match y_zero_point type UINT8`
@@ -392,8 +507,8 @@ Limits to keep in mind:
   `MemoryEncoder`, which upsamples masks with antialiased bilinear, is affected. `cubic-pytorch` and `area` (with or
   without antialias) export as an exact dense `MatMul` while the input's element count times the output's element count
   stays at or below 1e6. Above that, `cubic-pytorch` falls back to a cubic `Resize` and fails like `cubic`, and `area`
-  fails at export. `lanczos3` and `lanczos5` do not export. A fix is merged in jax2onnx and applies once a jax2onnx
-  release includes it.
+  fails at export. `lanczos3` and `lanczos5` do not export. The PyPI 0.20.0 wheel with ORT 1.32 passes the
+  [resize cases](../tests/interop/test_onnx_export.py), including the cubic and antialias regressions tested there.
 - Training-mode calls (`inference=False`) and traced `inference` values do not export, because they stage PRNG
   operations.
 
@@ -456,5 +571,11 @@ For full pretrained float or quantized checkpoints, use the maintainer CLI
 (`models/export_embeddinggemma2_onnx.py --output-dir ... --profile auto --opset 18 --verify-ort`), which builds atop
 `meristax.onnx`, validates profiles and opsets, spills >2 GiB weights automatically to `.onnx.data`, and runs dual-pass
 ORT CPU verification.
+
+Keep the CLI default `--batch-size 1` or specify another fixed size with the published 0.19.0 and 0.20.0 wheels. The
+[symbolic batch tests](../tests/interop/test_onnx_export.py) expose padding failures in the text, audio and fusion paths
+and a runtime shape error in the video loop. All six miniature dynamic-batch cases pass on the
+[local build](designs/04-activation-quantization-and-onnx.md#65-cpu-qualification). Verify the intended batch sizes on
+your exported graphs.
 
 For how the test inventory is organized, see [Testing](testing.md).

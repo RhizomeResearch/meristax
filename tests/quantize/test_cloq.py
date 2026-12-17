@@ -199,6 +199,49 @@ def test_adapter_minimizes_output_error_on_calibration_data(
     assert json.loads(json.dumps(report.to_dict()))["leaves"].keys() == {"weight"}
 
 
+@pytest.mark.parametrize(
+    ("scale", "dtype"),
+    [
+        (1.0, jnp.bfloat16),
+        (1e-16, jnp.float32),
+        (1e20, jnp.float32),
+        (0.0, jnp.float16),
+    ],
+)
+def test_report_measures_the_stored_factors_across_weight_scales(
+    scale: float, dtype: Any
+):
+    model = _linear(_DIM, 8)
+    model = eqx.tree_at(lambda m: m.weight, model, model.weight * scale)
+    x = _correlated_inputs(_DIM)
+    adapted, report = apply_cloq(
+        model,
+        _plan("weight"),
+        _WEIGHT_CONFIG,
+        base_method="rtn",
+        stats=_bundle(model, {"weight": x}),
+        svd="full",
+        compute_dtype=dtype,
+    )
+    entry = report.leaves["weight"]
+    weight = np.asarray(model.weight, np.float64)
+    residual = weight - np.asarray(adapted.base.weight.dequantize(), np.float64)
+    a, b = (
+        np.asarray(adapted.lora_A, np.float64),
+        np.asarray(adapted.lora_B, np.float64),
+    )
+    assert entry.lora_A_max_abs == np.max(np.abs(a))
+    assert entry.lora_B_max_abs == np.max(np.abs(b))
+    ratio = np.linalg.norm(residual) / np.linalg.norm(weight) if scale else 0.0
+    assert entry.relative_base_residual == pytest.approx(ratio, rel=1e-5, abs=0)
+    for norm, error in (
+        (entry.whitened_residual_norm, residual),
+        (entry.whitened_error_norm, residual - adapted.scaling * b @ a),
+    ):
+        expected = np.linalg.norm(x @ error.T) / np.sqrt(len(x))
+        assert norm == pytest.approx(expected, rel=5e-5, abs=0)
+
+
 @pytest.mark.parametrize("svd", ["lowrank", "full"])
 def test_projection_segments_keep_the_other_rows_of_a_fused_projection(svd: Any):
     """Only the rows of queries and values count, and may change."""
@@ -468,7 +511,8 @@ other_device = jax.devices()[1]
 
 for apply in (calibrated("gptq"), uncalibrated):
     expected = apply(model, key=jax.random.key(1))
-    adapted = apply(sharded, key=jax.random.key(1))
+    with jax.set_mesh(mesh):
+        adapted = apply(sharded, key=jax.random.key(1))
     np.testing.assert_array_equal(
         adapted.base.weight.values, expected.base.weight.values
     )

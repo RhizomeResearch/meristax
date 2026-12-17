@@ -197,6 +197,14 @@ created operational, legal, performance, and developer-experience failures as th
 
 ## Technical Plan (Architecture)
 
+### Reference identity for quantization
+
+Preserve the source revision, original tensor map and raw checkpoint digest before evaluating a conversion. The
+[DINOv2 control](../../benchmarks/ptq_comparison.py) reads the pinned timm snapshot, checks for leftover tensors and
+compares the normalized CLS token at 518 pixels against the independent repository fixture before the 112-pixel
+retrieval run. The latter uses a separate preprocessing contract. Save the original source identifier, sampled rows,
+preprocessing and frozen index digest with the [comparison](08-recipe-comparison.md).
+
 ### Implementation Contracts
 
 The per-directory `EGM.md` contracts describe the code that implements this design: signatures, error types, private
@@ -308,8 +316,9 @@ uncompressed directory structure:
 
 #### `config.json` Schema
 
-Canonical JSON (sorted keys, no NaN), read under `CheckpointLimits.max_metadata_bytes` (default 16 MiB) and validated to
-hold exactly these fields with their JSON types (a newer `format_version` asks the user to upgrade Meristax):
+`config.json` uses canonical JSON (sorted keys, no NaN) under `CheckpointLimits.max_metadata_bytes` (default 16 MiB).
+The following fields and their types are required. The only optional field is `quantization`. A newer `format_version`
+asks the user to upgrade Meristax.
 
 ```json
 {
@@ -340,6 +349,12 @@ hold exactly these fields with their JSON types (a newer `format_version` asks t
   Python module refactorings. An unregistered class records `null`, and `from_pretrained` then refuses to rebuild it;
   `load_weights` requires the template's registered key to equal the recorded one.
 - `model_config` holds the JSON-primitive constructor arguments Hub-first `from_pretrained` rebuilds the model from.
+- `quantization` records a schema version and fingerprint with one or more of
+  [weights and optional resident packed lookups](03-core-qat-and-qlora.md#5-pure-numpy-host-streamed-packed-safetensors-checkpoints),
+  [activation sites](04-activation-quantization-and-onnx.md) and
+  [compute policies](06-low-precision-compute.md#6-compute-checkpoints-and-identity-digests). `inspect_checkpoint`
+  exposes this object as `CheckpointInfo.quantization`. `compute=False` skips reconstruction of recorded compute layers
+  while retaining any weight and activation quantization.
 - `provenance` records where a published checkpoint comes from: the upstream repository and revision (or checkpoint file
   and SHA-256), the comparison with upstream outputs, and, for checkpoints the migration re-exported, the Equimo
   archive. The publisher renders it into the model card.

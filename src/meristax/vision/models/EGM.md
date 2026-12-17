@@ -292,23 +292,31 @@ auto-imports every module and merges each module's `__all__` into the package na
 
 ## Invariants
 
+- `[pmd.py:PMDAttention._project_qkv]` passes optional observer validity through the core projection before adding query
+  and value biases. Fixed-grid calls omit it.
+
 - Image endpoints take one unbatched channel-first `[C, H, W]` image (or an opt-in `[../naflex.py:NaFlexImage]` on
   `VisionTransformer`'s `__call__`, `features`, `forward_features`, `intermediate_features`, and `feature_metadata`);
   batch with `jax.vmap`. `[vit.py:VisionTransformer.feature_metadata]` raises `ValueError` for non-`NaFlexImage` inputs
   when `x.ndim != 3`; `[vit.py:VisionTransformer.prepare_tokens]`, `[eomt.py:EoMT]` and `[pmt.py:PMT.encode]` require a
   dense `[C, H, W]` image. `Sam3.detect`, `predict_interactive`, `propagate`, `associate` and `commit` take encoded
   features, prompts or tracker state instead. `[sam3/model.py:Sam3]`
+
 - `key` defaults to `None` and is split with `split_for_mode`, so inference (`inference=True`) runs without a key while
   stochastic forwards without a key raise. `[vit.py:VisionTransformer.features]`, `[_features.py:DenseStageFeatures]`,
   `[deq.py:DEQ.features]`
+
 - Exceptions to keyless inference: EoMT and PMT require a key whenever `masked_attention` is on, even at inference
   (`mask_free_eomt` / `mask_free_pmt` turn it off once all mask probabilities are zero). `[eomt.py:EoMT]`,
   `[pmd.py:PlainMaskDecoder]`
+
 - Heads are `eqx.nn.Linear` only when `num_classes` is positive, otherwise `eqx.nn.Identity`.
   `[vit.py:VisionTransformer]`, `[convnext.py:ConvNeXt]`, `[deq.py:DEQ]`
+
 - ViT token order is cls, registers, patches, except `vit5_*` (cls, patches, registers).
   `VisionTransformer(class_token=False)` rejects `global_pool` 'token' and 'cls_patch_mean'.
   `[vit.py:VisionTransformer.forward_features]`
+
 - Query models prepend queries (query, prefix, patch, suffix order). Their attention masks restrict queries over the
   patch span only; prefix and suffix tokens stay visible, so the masks equal the references' when
   `num_suffix_tokens == 0`, and patch reads slice `[queries + prefix, len - suffix)`. EoMT inserts identity rotary rows
@@ -321,21 +329,27 @@ auto-imports every module and merges each module's `__all__` into the package na
   `site_key(key, len(lateral) + 1)`: one draw per example, shared by all decoder blocks, where the reference draws one
   per batch (`utils.py:71-75`). `[../segmentation.py:_query_attention_mask]`, `[eomt.py:_predict_query_masks]`,
   `[pmt.py:_has_dinov3_rope]`, `[pmd.py:PlainMaskDecoder.__call__]`
+
 - `VisionTransformer` masking requires `use_mask_token=True` (assert) and keeps tokens where the mask is true (`(H, W)`
   for dense inputs or `(N,)` for `NaFlexImage`, raising `ValueError` on shape mismatch). A `token_transform` hook cannot
   shrink a `NaFlexImage` sequence (`ValueError`). RoPE requires a static integer `num_heads`. `block_at` raises
   `IndexError` outside `[0, num_blocks)`. `[vit.py:VisionTransformer]`, `[_embedding.py:build_local_rope]`,
   `[vit.py:VisionTransformer.block_at]`
+
 - `VisionTransformer.__init__` takes no `**kwargs`, so an unknown config key raises `TypeError` instead of being
   ignored. EUPE ViTs share the DINOv3 patch RoPE config (`rescale_coords=2.0` during training) but compute periods in
   bfloat16, as the EUPE checkpoints store them. `[vit.py:VisionTransformer]`, `[vit.py:_EUPE_BASE_CFG]`
+
 - `build_token_embeddings` results must stay direct model fields: wrapping them in a submodule changes `jtu.keystr`
   checkpoint paths. `[_embedding.py:build_token_embeddings]`
+
 - `DenseStageFeatures` and `TokenStemFeatures` mixins must declare no fields and no `__init__`; required attributes are
   declared only under `TYPE_CHECKING`. `[_features.py:DenseStageFeatures]`
+
 - `EoMT` requires positive `num_classes` and `num_queries`, and a `VisionTransformer` backbone with `dynamic_img_size`,
   an identity head, plain `AttentionBlock` chunks with an identity `posemb` and no downsampling, square power-of-two
   patches of at least 8, and `1 <= num_blocks <= backbone.num_blocks`. `[eomt.py:EoMT]`
+
 - `PMT` requires `num_classes > 0`, `config.dim == backbone.dim`, `taps[-1] == backbone.num_blocks - 1`, matching heads,
   `dynamic_img_size` (local RoPE is optional; shipped `dinov2_*` and `vit5_*` presets are not dynamic-size), an identity
   head, chunks without downsampling, a square power-of-two patch of at least 8, a nonempty `backbone_id` and
@@ -343,9 +357,11 @@ auto-imports every module and merges each module's `__all__` into the package na
   and `stop_gradient`, so the encoder is frozen. `decode` raises when the feature identity (`backbone_id`,
   `backbone_digest`, `input_view`, positional configuration) differs from the model. `[pmt.py:PMT]`,
   `[pmd.py:PlainMaskDecoder]`, `[pmt.py:PMT.encode]`, `[pmt.py:PMT.decode]`
+
 - `PMTConfig` validates positive sizes, `dim % num_heads == 0`, `(dim // num_heads) % 4 == 0`, sorted unique nonnegative
   taps, `norm_layer` in `{groupnorm, batchnorm, layernorm, rmsnorm, none}`, and a per-norm `norm_kwargs` allowlist.
   `[pmd.py:PMTConfig]`
+
 - `ReferenceBatchNorm` computes in float32, casts back to the input dtype, zeroes invalid examples, stores unbiased
   running variance. In training it raises when exactly one valid observation remains across `axis_name` (`error_if` at
   run time), or, with a literal `example_valid=True`, when the batch statically has fewer than two tokens; a batch with
@@ -353,15 +369,20 @@ auto-imports every module and merges each module's `__all__` into the package na
   requires an `eqx.nn.State` and returns `(output, state)` whenever a state is passed. A literal `example_valid=True`
   derives the observation count from the token count and mapped axis sizes. `[pmd.py:ReferenceBatchNorm]`,
   `[pmd.py:PlainMaskDecoder]`
+
 - Mask states hold float32 per-block probabilities whose length must equal the decoder or query-block count. EoMT and
   PMT treat `mask_state=None` as all-ones probabilities, which keeps every mask while masked attention is on.
   `[eomt.py:EoMTMaskState]`, `[pmd.py:PMTMaskState]`, `[eomt.py:EoMT]`, `[pmd.py:PlainMaskDecoder]`
+
 - `DEQ.readout` raises unless exactly one stage is `fpi`. `[deq.py:DEQ.readout]`
+
 - `LowFormer` and `ReduceFormer` pop the stem entry from the caller's `widths`, `depths`, and `block_types` lists, and
   `LowFormer` also from `att_strides`; their factories pass `deepcopy_cfg=True` to protect the registry configs.
   `[lowformer.py:LowFormer]`, `[reduceformer.py:ReduceFormer]`
+
 - `FasterViT` HAT blocks split one key per window, as the reference's timm `DropPath` draws per window row
   (NVlabs/FasterViT `faster_vit.py` lines 83-87 and 690-691 at 22154cc). `[../layers/attention.py:HATBlock]`
+
 - ConvNeXt variants accept `pretrained=True` exactly when the release manifest publishes them
   [../../core/factory.py:build_model_variant]. The tagged in12k, in22k and fcmae variants,
   `dinov3_convnext_*_pretrain_lvd1689m`, and `eupe_convnext_*` store `act_layer="exactgelu"` in their registry entries

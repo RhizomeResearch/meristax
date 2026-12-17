@@ -27,6 +27,7 @@ from meristax.core.paths import (
     KeyPath,
     get_at_path,
     path_to_str,
+    replace_at_paths,
     str_to_path,
     tensor_name,
 )
@@ -45,12 +46,8 @@ def node_at(tree: Any, path: str) -> Any:
 
 def with_leaves[T](tree: T, leaves: Mapping[str, Any]) -> T:
     """Replace nodes of *tree* by path, and leave the new values where they are."""
-    if not leaves:
-        return tree
-    return eqx.tree_at(
-        lambda tree: [node_at(tree, path) for path in leaves],
-        tree,
-        list(leaves.values()),
+    return replace_at_paths(
+        tree, {str_to_path(path): value for path, value in leaves.items()}
     )
 
 

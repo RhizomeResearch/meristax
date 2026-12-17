@@ -43,6 +43,9 @@ optimizer group, and `plan.group_specs` carries each group's learning-rate multi
 
 ## Choosing a Method
 
+For a calibrated student, follow [Quantized recovery](quantized-recovery.md) to compare fixed-code scale updates,
+activation training and QAT with a common teacher and a fresh evaluation split.
+
 - [Recipes](recipes.md): ready-made plans such as head-plus-norm, full fine-tuning with LLRD, LoRA on transformers, VPT,
   partial unfreezing, and continued self-supervised adaptation.
 - [Linear probe](linear_probe.md) and [spatial linear probe](dense_probe.md) on frozen features.

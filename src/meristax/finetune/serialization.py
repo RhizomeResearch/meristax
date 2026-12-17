@@ -54,6 +54,8 @@ from meristax._io import (
 from meristax._safetensors import (
     DEFAULT_MAX_SHARD_BYTES,
     SafetensorsHeader,
+    _host_chunks,
+    _nbytes,
     plan_shards,
     read_safetensors_header,
     read_tensors,
@@ -62,6 +64,7 @@ from meristax._safetensors import (
     write_safetensors,
 )
 from meristax.core._quantize import (
+    _logical_bytes,
     extract_quantization_fingerprint,
     has_quantized_weights,
     is_learned_quantizer,
@@ -2170,7 +2173,11 @@ def _unselected_check_leaves(tree: PyTree) -> dict[TreePath, Any]:
         if is_qarray(leaf):
             for field_name, child in iter_qarray_children(leaf):
                 if eqx.is_array(child):
-                    leaves[(*path, field_name)] = child
+                    # Keep layout metadata with the codes. Scales may be trainable
+                    # and must be checked independently.
+                    leaves[(*path, field_name)] = (
+                        leaf if field_name == "values" else child
+                    )
             continue
         if is_static_quantizer(leaf):
             for sub_kp, child in jtu.tree_leaves_with_path(leaf):
@@ -2182,6 +2189,32 @@ def _unselected_check_leaves(tree: PyTree) -> dict[TreePath, Any]:
     return leaves
 
 
+def _same_frozen_leaf(a: Any, b: Any) -> bool:
+    """Compare frozen data without caching a host copy of the complete base."""
+    if a is b:
+        return True
+    if b is None:
+        return False
+    if is_qarray(a) or is_qarray(b):
+        if not (is_qarray(a) and is_qarray(b)):
+            return False
+        if a.encoding != b.encoding or a.logical_shape != b.logical_shape:
+            return False
+        if a.values is b.values and a.packed == b.packed:
+            return True
+        left = _logical_bytes(a.values, packed=a if a.packed else None)
+        right = _logical_bytes(b.values, packed=b if b.packed else None)
+        return all(x == y for x, y in zip(left, right, strict=True))
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return False
+    equal_nan = jnp.issubdtype(a.dtype, jnp.floating)
+    size = _nbytes(a)
+    return all(
+        np.array_equal(x, y, equal_nan=equal_nan)
+        for x, y in zip(_host_chunks(a, size), _host_chunks(b, size), strict=True)
+    )
+
+
 def _reject_unselected_changes(
     model: PyTree, reference: PyTree, trainable_paths: frozenset[TreePath]
 ) -> None:
@@ -2191,17 +2224,7 @@ def _reject_unselected_changes(
     for path, leaf in current.items():
         if path in trainable_paths:
             continue
-        base_leaf = baseline.get(path)
-        if (
-            base_leaf is None
-            or base_leaf.shape != leaf.shape
-            or base_leaf.dtype != leaf.dtype
-            or not np.array_equal(
-                np.asarray(leaf),
-                np.asarray(base_leaf),
-                equal_nan=jnp.issubdtype(leaf.dtype, jnp.floating),
-            )
-        ):
+        if not _same_frozen_leaf(leaf, baseline.get(path)):
             changed.append(path_to_str(path))
     for path in baseline:
         if path not in current and path not in trainable_paths:

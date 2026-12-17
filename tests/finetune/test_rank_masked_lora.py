@@ -124,11 +124,36 @@ def test_apply_lora_rank_pattern_validates_paths_and_shapes():
         )
 
 
-def test_apply_lora_rank_pattern_rejects_merged_modules():
+@pytest.mark.parametrize("inner_first", [False, True])
+def test_rank_masks_compose_on_stacked_wrappers(inner_first):
     model = _rank_masked_linear_lora()
+    config = mxft.AdaLoRAConfig(
+        rank=2, target=mxft.TargetSpec(predicate=mxft.is_linear)
+    )
+    stack = mxft.apply_adalora(model, config, key=jr.key(1))
+    masks = {
+        "linear": jnp.array([True, False, True, False]),
+        "linear.base": jnp.array([False, True]),
+    }
+    pattern = dict(reversed(masks.items())) if inner_first else masks
+    masked = mxft.apply_lora_rank_pattern(stack, pattern, final=True)
+    assert jnp.array_equal(masked.linear.rank_mask, masks["linear"])
+    assert jnp.array_equal(masked.linear.base.final_mask, masks["linear.base"])
+    assert masked.linear.base.metadata == stack.linear.base.metadata
+
+
+@pytest.mark.parametrize("method", ["LoRA", "AdaLoRA"])
+def test_apply_lora_rank_pattern_rejects_merged_modules(method):
+    if method == "LoRA":
+        model = _rank_masked_linear_lora()
+    else:
+        config = mxft.AdaLoRAConfig(
+            rank=4, target=mxft.TargetSpec(predicate=mxft.is_linear)
+        )
+        model = mxft.apply_adalora(TinyLinearModel(), config, key=jr.key(0))
     merged = mxft.merge_lora(model)
 
-    with pytest.raises(ValueError, match="merged LoRA module"):
+    with pytest.raises(ValueError, match=f"merged {method} module"):
         mxft.apply_lora_rank_pattern(
             merged,
             {"linear": jnp.ones((4,), dtype=jnp.bool_)},

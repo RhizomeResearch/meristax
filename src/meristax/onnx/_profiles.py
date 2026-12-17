@@ -31,9 +31,6 @@ type OnnxProfileName = Literal["plain_onnx", "onnx_qdq", "ort_cpu"]
 
 _VALID_PROFILES: frozenset[str] = frozenset({"plain_onnx", "onnx_qdq", "ort_cpu"})
 _MIN_OPSET = 18
-# The ONNX Q/DQ schemas accept a float8_e8m0fnu scale from opset 24; lignax 0.1.2
-# lists 23 in MIN_ONNX_OPSET.
-_E8M0_SCALE_OPSET = 24
 _LEAF_TREEDEF = jtu.tree_structure(0)
 
 
@@ -81,10 +78,8 @@ def _required_qdq_opset(encoding: Any, *, block_size: int | None) -> int:
         int(opset_table.get(encoding.format.native_dtype, _MIN_OPSET)),
         int(opset_table.get(scale_dtype, _MIN_OPSET)),
     )
-    if scale_dtype == "float8_e8m0fnu":
-        req = max(req, _E8M0_SCALE_OPSET)
     if block_size is not None:
-        req = max(req, int(opset_table.get("block_size", 21)))
+        req = max(req, opset_table["block_size"])
     return req
 
 

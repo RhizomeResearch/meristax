@@ -239,12 +239,29 @@ def test_vision_spatial_pool_matches_one_hot_and_uint8_vs_float():
     pos = jnp.pad(_tiny_grid(6, 6), ((0, 9), (0, 0)), constant_values=-1)
     hidden = jr.normal(jr.PRNGKey(2), (45, 16))
     cells = pos[:, 0] // 3 + 2 * (pos[:, 1] // 3)
-    weights = jax.nn.one_hot(cells, 5, dtype=jnp.float32) / 9.0
-    expected = (weights.T @ hidden) * (16**0.5)
+    weights = (np.asarray(cells)[:, None] == np.arange(5)) / 9.0
+    expected = (weights.T @ np.asarray(hidden)) * (16**0.5)
     for order in (jnp.arange(45), jr.permutation(jr.PRNGKey(3), 45)):
         indices, _ = tower._pool_indices(pos[order])
         actual = tower._pool(hidden[order], indices)
         np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_text_pooling_excludes_nonfinite_padding_from_values_and_gradients():
+    model = eqx.filter_eval_shape(_make_tiny_model, with_vision=False, with_audio=False)
+    rows = np.zeros((3, 16), dtype=np.float32)
+    rows[0, 0], rows[1], rows[2, 1] = 3, np.nan, 4
+    valid = jnp.array([True, False, True])
+
+    def first_coordinate(x):
+        return model.text_model.pool_and_normalize(x, valid)[0]
+
+    value, grad = jax.value_and_grad(first_coordinate)(jnp.asarray(rows, jnp.bfloat16))
+    # d(x / hypot(x, y)) at the valid sum (3, 4) is (16, -12) / 125.
+    expected = np.zeros_like(rows)
+    expected[[0, 2], :2] = np.array([16, -12]) / 125
+    assert float(value) == pytest.approx(3 / 5, rel=4e-3)
+    np.testing.assert_allclose(grad.astype(jnp.float32), expected, rtol=4e-3)
 
 
 def test_bfloat16_out_of_box_audio_uint8_vision_mrl_and_zero_vector_grads():
@@ -299,6 +316,8 @@ def test_bfloat16_out_of_box_audio_uint8_vision_mrl_and_zero_vector_grads():
     assert jnp.all(jnp.isfinite(g_trunc))
 
 
+# A batched dot and a per-frame dot can select different TF32 kernels.
+@jax.default_matmul_precision("highest")
 def test_checkpoint_remat_and_frame_chunking_gradients():
     model = _make_tiny_model(key=jr.PRNGKey(7))
     inp = _make_tiny_input(key=jr.PRNGKey(8))
@@ -310,10 +329,11 @@ def test_checkpoint_remat_and_frame_chunking_gradients():
             )
         )
 
-    v1, g1 = eqx.filter_value_and_grad(lambda m: loss_fn(m, ckpt=False, fcs=None))(
-        model
-    )
-    v2, g2 = eqx.filter_value_and_grad(lambda m: loss_fn(m, ckpt=True, fcs=1))(model)
+    # Compile both training paths so the checkpoint boundary does not also
+    # compare eager arithmetic against a fused backward pass.
+    step = eqx.filter_jit(eqx.filter_value_and_grad(loss_fn))
+    v1, g1 = step(model, ckpt=False, fcs=None)
+    v2, g2 = step(model, ckpt=True, fcs=1)
     np.testing.assert_allclose(float(v1), float(v2), rtol=1e-5, atol=1e-5)
     for l1, l2 in zip(jax.tree.leaves(g1), jax.tree.leaves(g2), strict=True):
         if eqx.is_inexact_array(l1):
@@ -767,6 +787,7 @@ def test_non_pretrained_modalities_config_conflicts(
         )
 
 
+@jax.default_matmul_precision("highest")
 def test_traced_inference_and_mixed_batch_grad():
     # Traced/non-bool inference flags raise TypeError rather than silently skipping remat.
     model = _make_tiny_model(text_depth=2, vision_depth=1, audio_depth=1)
@@ -859,3 +880,61 @@ def test_traced_inference_and_mixed_batch_grad():
         np.asarray(model(perturbed_video, inference=True)),
         atol=1e-4,
     )
+
+
+def test_calibration_counts_follow_tower_masks_through_pooling_and_stride():
+    net = _make_tiny_model(text_depth=1, vision_depth=1, audio_depth=1)
+    inp = _make_tiny_input()
+
+    def forward(m, a, b):
+        return jax.vmap(lambda i, j: m(i, j, inference=True))(a, b)
+
+    def counts(tower, x, mask):
+        plan = mxq.activation_plan(
+            tower,
+            lignax.presets.a8_static_per_tensor,
+            include_qkv_inputs=True,
+            include_conv_outputs=True,
+            include_embeddings=True,
+            include_head=True,
+        )
+        _, report = mxq.calibrate_activations(
+            tower,
+            plan,
+            forward,
+            [(x, mask)],
+        )
+        return {s.path: s.sample_count for s in report.sites}
+
+    vision = counts(net.vision_tower, inp.video_pixel_values, inp.video_position_ids)
+    assert vision["patch_embed.quantizer"] == 2 * 9 * 12
+    assert vision["projector.proj.quantizer"] == 2 * 16
+    mask = inp.audio_mask.at[0, 4].set(False)
+    audio = counts(net.audio_tower, inp.audio_features, mask)
+    assert audio["output_proj.quantizer"] == 3 * 16
+    assert audio["stem.layer0.conv.quantizer"] == 15 * 16
+    assert (
+        audio["stem.layer1.conv.output_quantizer"]
+        == 3 * 4 * net.audio_tower.stem.layer1.conv.out_channels
+    )
+
+    # The vision block operates on patches, before its projector pools them.
+    text = jr.normal(jr.key(3), (2, 5, 16))
+    valid = jnp.arange(5) < jnp.array([[3], [4]])
+    plan = lignax.QuantPlan(
+        (lignax.Rule("blocks.0.mlp.down.weight", spec=lignax.presets.w4_per_channel),)
+    )
+    for tower, x, positions, observed in (
+        (net.vision_tower, inp.video_pixel_values, inp.video_position_ids, 18),
+        (net.text_model, text, valid, 7),
+    ):
+        _, report = mxq.reconstruct_blocks(
+            tower,
+            plan,
+            forward,
+            [(x, positions)],
+            config=mxq.ReconstructionConfig(num_steps=1),
+        )
+        [entry] = report.blocks
+        assert entry.valid_mask_active and entry.observed_elements == observed * 16
+        assert entry.excluded_elements == (x.shape[0] * x.shape[1] - observed) * 16

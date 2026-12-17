@@ -349,6 +349,7 @@ def test_evaluate_tagger_custom_head_and_flat_graph_buffers():
     def custom_head_tagger(path, leaf):
         tags = set(canonical_tags_for_path(path, leaf))
         if path == ("modules", "head.fc", "weight"):
+            assert leaf.shape == flat.modules["head.fc"].weight.shape
             tags.add("head")
         return frozenset(tags)
 
@@ -372,6 +373,23 @@ def test_evaluate_tagger_custom_head_and_flat_graph_buffers():
     t_mask = parameters.trainable_mask(qat_flat, tagger=flat_graph_tagger)
     assert t_mask.modules["blocks.1.attn.qkv"].weight.weight is False
     assert t_mask.modules["blocks.1.attn.qkv"].weight.quantizer.raw_scale is False
+
+    fixed = mxq.prepare_fixed_codes(lignax.convert(qat_flat), train_zero_points=True)
+    tuning = mxft.prepare_finetune(
+        fixed, trainable=mxft.quant_scales_trainable_spec(), tagger=flat_graph_tagger
+    )
+    blocked = tuning.trainable_mask.modules["blocks.1.attn.qkv"].weight
+    assert blocked.scale is False and blocked.zero_point is False
+    head = tuning.trainable_mask.modules["head.fc"].weight
+    assert head.scale is True and head.zero_point is True and head.base.scale is False
+    fixed_tags = {
+        info.path[3:]: info.tags
+        for info in iter_param_infos(fixed, tagger=custom_head_tagger)
+        if info.path[:3] == ("modules", "head.fc", "weight")
+    }
+    assert {"head", "quant.frozen", "buffer"} <= fixed_tags["base", "scale"]
+    assert {"head", "quant.scale"} <= fixed_tags[("scale",)]
+    assert {"head", "quant.zero_point"} <= fixed_tags[("zero_point",)]
 
 
 def test_selectors_layerscale_glob_does_not_collide_with_qarray_scale():
@@ -451,6 +469,21 @@ def test_fixed_code_tuning_preserves_codes_and_dequantization_gradients(
             assert jnp.allclose(grad.weight.zero_point, -8 * 1.17)
         else:
             assert grad.weight.zero_point is None
+    if train_zero_points:
+        # For sum((codes - zp) * s), descent increases zp. Reverse the sign
+        # of the loss to check recovery from the opposite side.
+        for point, sign in ((-9.0, 1.0), (8.0, -1.0)):
+            beyond = eqx.tree_at(
+                lambda m: m.weight.zero_point, params, jnp.full_like(q.scale, point)
+            )
+            _, grad = run(beyond, plan.frozen, False)
+            assert jnp.allclose(grad.weight.zero_point, -8 * 1.17 if sign > 0 else 0)
+            reverse = jax.grad(lambda p: -loss(p, plan.frozen, False))(beyond)
+            assert jnp.allclose(reverse.weight.zero_point, 8 * 1.17 if sign < 0 else 0)
+            deployed = mxq.freeze_codes(plan.combine(beyond))
+            assert jnp.array_equal(deployed.weight.values, q.values)
+            expected = -8 if sign > 0 else 7
+            assert jnp.all(deployed.weight.zero_point == expected)
     frozen = mxq.freeze_codes(plan.combine(params))
     assert jnp.array_equal(frozen.weight.values, q.values)
     assert jnp.allclose(frozen.weight.dequantize(), weight * 1.17)
@@ -469,7 +502,7 @@ def test_fixed_code_tuning_positivity_floor_and_recovery_gradient():
     q = lignax.quantize(weight, spec)
     q_holder = eqx.tree_at(lambda m: m.weight, base, q)
 
-    for bad_min_scale in (0.0, -1e-4, float("nan"), float("inf"), True):
+    for bad_min_scale in (0.0, -1e-4, 1e-40, 1e40, float("nan"), float("inf"), True):
         with pytest.raises(ValueError, match="min_scale"):
             mxq.prepare_fixed_codes(q_holder, min_scale=bad_min_scale)
 

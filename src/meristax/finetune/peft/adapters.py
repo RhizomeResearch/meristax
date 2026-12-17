@@ -202,10 +202,10 @@ class AdapterFusion(eqx.Module):
             if query is None
             else query
         )
+        # A zero query starts attention uniformly. Keep the keys distinct
+        # so the first backward pass can move the query away from zero.
         self.key = (
-            _zero_linear(eqx.nn.Linear(dim, dim, key=key_key))
-            if key_proj is None
-            else key_proj
+            eqx.nn.Linear(dim, dim, key=key_key) if key_proj is None else key_proj
         )
         self.value = (
             _identity_linear(eqx.nn.Linear(dim, dim, key=key_value))
@@ -1354,9 +1354,6 @@ def _adapter_fusion_from_state(state: dict[str, Any]) -> AdapterFusion:
             key=jr.PRNGKey(0),
             fusion=state["fusion"],
             dropout=float(state["dropout"]),
-            query=_zero_linear(eqx.nn.Linear(dim, dim, key=jr.PRNGKey(0))),
-            key_proj=_zero_linear(eqx.nn.Linear(dim, dim, key=jr.PRNGKey(1))),
-            value=_identity_linear(eqx.nn.Linear(dim, dim, key=jr.PRNGKey(2))),
         )
     return AdapterFusion(
         int(state["dim"]),

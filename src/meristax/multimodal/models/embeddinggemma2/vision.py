@@ -116,13 +116,20 @@ class VisionMLP(eqx.Module):
         self,
         x: Float[Array, "N D"],
         *,
+        valid_mask: jax.Array | None = None,
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
     ) -> Float[Array, "N D"]:
-        g = _apply_linear(self.gate, x, key=key, inference=inference, site=0)
-        u = _apply_linear(self.up, x, key=key, inference=inference, site=1)
+        g = _apply_linear(
+            self.gate, x, key=key, inference=inference, valid_mask=valid_mask, site=0
+        )
+        u = _apply_linear(
+            self.up, x, key=key, inference=inference, valid_mask=valid_mask, site=1
+        )
         h = jax.nn.gelu(g, approximate=True) * u
-        return _apply_linear(self.down, h, key=key, inference=inference, site=2)
+        return _apply_linear(
+            self.down, h, key=key, inference=inference, valid_mask=valid_mask, site=2
+        )
 
 
 class VisionAttention(eqx.Module):
@@ -186,9 +193,15 @@ class VisionAttention(eqx.Module):
         inference: bool | None = None,
     ) -> Float[Array, "N D"]:
         seq_len = x.shape[0]
-        q = _apply_linear(self.q, x, key=key, inference=inference, site=0)
-        k = _apply_linear(self.k, x, key=key, inference=inference, site=1)
-        v = _apply_linear(self.v, x, key=key, inference=inference, site=2)
+        q = _apply_linear(
+            self.q, x, key=key, inference=inference, valid_mask=valid[:, None], site=0
+        )
+        k = _apply_linear(
+            self.k, x, key=key, inference=inference, valid_mask=valid[:, None], site=1
+        )
+        v = _apply_linear(
+            self.v, x, key=key, inference=inference, valid_mask=valid[:, None], site=2
+        )
 
         q = jnp.swapaxes(q.reshape(seq_len, self.num_heads, self.head_dim), 0, 1)
         k = jnp.swapaxes(k.reshape(seq_len, self.num_heads, self.head_dim), 0, 1)
@@ -216,6 +229,8 @@ class VisionAttention(eqx.Module):
                 q,
                 k,
                 v,
+                query_valid=valid[None, :, None],
+                key_valid=valid[None, :, None],
                 allowed=valid[None, None, :],
                 chunk_size=self.attention_chunk_size,
                 scale=1.0,
@@ -224,7 +239,14 @@ class VisionAttention(eqx.Module):
             )
 
         merged = jnp.swapaxes(attn_out, 0, 1).reshape(seq_len, -1)
-        return _apply_linear(self.proj, merged, key=key, inference=inference, site=3)
+        return _apply_linear(
+            self.proj,
+            merged,
+            key=key,
+            inference=inference,
+            valid_mask=valid[:, None],
+            site=3,
+        )
 
 
 class VisionBlock(eqx.Module):
@@ -273,6 +295,10 @@ class VisionBlock(eqx.Module):
         )
         self.mlp = VisionMLP(dim=dim, intermediate_size=intermediate_size, key=km)
 
+    @staticmethod
+    def _quant_output_mask(x: Array, valid: Array, *args: Any, **kwargs: Any) -> Array:
+        return valid[..., None]
+
     def __call__(
         self,
         x: Float[Array, "N D"],
@@ -294,7 +320,12 @@ class VisionBlock(eqx.Module):
         )
         x = x + rms_norm(self.post_attn_norm, h)
 
-        h = self.mlp(rms_norm(self.norm2, x), key=k_mlp, inference=inference)
+        h = self.mlp(
+            rms_norm(self.norm2, x),
+            key=k_mlp,
+            inference=inference,
+            valid_mask=valid[:, None],
+        )
         x = x + rms_norm(self.post_mlp_norm, h)
         return jnp.where(valid[:, None], x, jnp.zeros_like(x))
 
@@ -322,11 +353,17 @@ class MultimodalProjector(eqx.Module):
         self,
         x: Float[Array, "S in_dim"],
         *,
+        valid_mask: jax.Array | None = None,
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
     ) -> Float[Array, "S out_dim"]:
         return _apply_linear(
-            self.proj, rms_norm(self.norm, x), key=key, inference=inference, site=0
+            self.proj,
+            rms_norm(self.norm, x),
+            key=key,
+            inference=inference,
+            site=0,
+            valid_mask=valid_mask,
         )
 
 
@@ -534,7 +571,12 @@ class EmbeddingGemma2VisionTower(eqx.Module):
             key, 2 + self.depth, inference=inference
         )
         hidden = _apply_linear(
-            self.patch_embed, pixels, key=k_patch, inference=inference, site=0
+            self.patch_embed,
+            pixels,
+            key=k_patch,
+            inference=inference,
+            site=0,
+            valid_mask=valid[:, None],
         )
 
         clamped = jnp.maximum(pixel_position_ids.astype(jnp.int32), 0)
@@ -569,5 +611,7 @@ class EmbeddingGemma2VisionTower(eqx.Module):
 
         pooled = self._pool(hidden, indices)
         out_valid = jnp.any(indices >= 0, axis=1)
-        projected = self.projector(pooled, key=k_proj, inference=inference)
+        projected = self.projector(
+            pooled, key=k_proj, inference=inference, valid_mask=out_valid[:, None]
+        )
         return jnp.where(out_valid[:, None], projected, jnp.zeros_like(projected))

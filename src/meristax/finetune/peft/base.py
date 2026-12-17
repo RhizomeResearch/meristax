@@ -8,6 +8,8 @@ from typing import Any
 import equinox as eqx
 import jax.tree_util as jtu
 
+from meristax.core.paths import replace_at_paths
+
 from .._typing import Path as TreePath
 from .._typing import PyTree
 from ..paths import key_path_to_path
@@ -51,14 +53,10 @@ def map_wrappers(
 ) -> PyTree:
     """Return ``model`` with each matched wrapper replaced by ``fn(wrapper)``."""
 
-    wrappers = iter_wrappers(model, wrapper_types)
-    if not wrappers:
-        return model
     # Matches are traversal leaves, so their paths cannot overlap.
-    return eqx.tree_at(
-        lambda tree: tuple(get_path(tree, path) for path, _ in wrappers),
+    return replace_at_paths(
         model,
-        tuple(fn(module) for _, module in wrappers),
+        {path: fn(module) for path, module in iter_wrappers(model, wrapper_types)},
     )
 
 

@@ -44,7 +44,7 @@ def _stated_tensor_facts(scope: Any) -> dict[str, _TensorFacts]:
 def shift_rounding_boundaries(model_proto: Any, steps: float) -> tuple[Any, int]:
     """Return a copy of *model_proto* whose quantizers round ``steps`` steps off.
 
-    Every ``QuantizeLinear`` reads ``x + steps * scale`` instead of ``x``, which
+    Each eligible ``QuantizeLinear`` reads ``x + steps * scale`` instead of ``x``, which
     moves each of its rounding boundaries by ``steps`` quantization steps. The
     second result counts the shifted nodes. A node is left alone when the graph
     does not state the type of its input and scale (or the rank of its input,
@@ -54,7 +54,8 @@ def shift_rounding_boundaries(model_proto: Any, steps: float) -> tuple[Any, int]
     from onnx import TensorProto, helper, numpy_helper
 
     floats = (TensorProto.FLOAT, TensorProto.FLOAT16, TensorProto.DOUBLE)
-    model = type(model_proto).FromString(model_proto.SerializeToString())
+    model = type(model_proto)()
+    model.CopyFrom(model_proto)
     shifted = 0
 
     def shift_nodes(node: Any, facts_of: Any, serial: int) -> list[Any]:

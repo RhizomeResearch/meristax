@@ -15,6 +15,7 @@ from ._bias import align_biases
 from ._calibrate import CalibrationReport, SiteCalibrationStats, calibrate_activations
 from ._cloq import CLoQReport, LeafCLoQEntry, apply_cloq
 from ._collector_rt import DEQConvergenceStats
+from ._compare import PTQComparison, PTQTrial, compare_ptq
 from ._compute import (
     ComputeLinear,
     ComputePlan,
@@ -44,6 +45,7 @@ from ._input_stats import (
 )
 from ._loftq import apply_loftq
 from ._migrate import MigrationReport, migrate_scales, transport_input_stats
+from ._paired import PTQBatch
 from ._pipeline import PTQPipelineReport, explain_ptq, quantize_ptq
 from ._plan import weight_plan
 from ._ptq import LeafWeightPTQEntry, WeightPTQReport, quantize_weights
@@ -53,7 +55,7 @@ from ._reconstruct import (
     reconstruct_blocks,
 )
 from ._resolve import call_resolved
-from ._sensitivity import allocation_to_quant_plan, score_sensitivity
+from ._sensitivity import allocation_to_quant_plan, score_fitted, score_sensitivity
 from ._topology import BridgeMigrationEntry, PTQTopologyReport
 
 __all__ = [
@@ -76,8 +78,11 @@ __all__ = [
     "MigrationConfig",
     "MigrationReport",
     "MixedPrecisionConfig",
+    "PTQBatch",
+    "PTQComparison",
     "PTQPipelineReport",
     "PTQTopologyReport",
+    "PTQTrial",
     "ReconstructionConfig",
     "ReconstructionReport",
     "SiteCalibrationStats",
@@ -95,6 +100,7 @@ __all__ = [
     "calibrate_activations",
     "call_resolved",
     "collect_input_stats",
+    "compare_ptq",
     "compute_plan",
     "explain_activations",
     "explain_compute",
@@ -107,6 +113,7 @@ __all__ = [
     "quantize_ptq",
     "quantize_weights",
     "reconstruct_blocks",
+    "score_fitted",
     "score_sensitivity",
     "strip_activations",
     "strip_compute",

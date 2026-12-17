@@ -24,6 +24,7 @@ from meristax.timeseries.layers import (
     T0Block,
     get_layer,
 )
+from meristax.timeseries.layers.registry import _valid_mask_kwargs
 
 DEFAULT_MAX_HORIZON = 1024
 _SCALER_EPS = 1e-1
@@ -460,18 +461,30 @@ class T0(eqx.Module):
         values, mask, group_ids, variate_type = self._patch(
             values, mask, group_ids, variate_type
         )
+        # Missing and withheld values still describe real tokens. Exclude only
+        # padding and patches outside a group from calibration observations.
+        valid = (group_ids[..., :1] >= 0) & jnp.any(
+            mask != _PAD, axis=-1, keepdims=True
+        )
         x = self.patch_encoder(
-            values, mask, variate_type, key=key_encoder, inference=inference
+            values,
+            mask,
+            variate_type,
+            key=key_encoder,
+            inference=inference,
+            **_valid_mask_kwargs(self.patch_encoder, valid),
         )
         time_mask, group_mask = self._masks(group_ids, variate_type, mask)
+        blocks = self.blocks[0].blocks
         x = self.blocks[0](
             x,
             time_attn_mask=time_mask,
             group_attn_mask=group_mask,
             key=key_blocks,
             inference=inference,
+            **_valid_mask_kwargs(blocks[0] if blocks else None, valid),
         )
-        return self.out_norm(x)
+        return self.out_norm(x), valid
 
     def features(
         self,
@@ -491,7 +504,7 @@ class T0(eqx.Module):
         """
 
         key_encoder, key_blocks, _ = split_for_mode(key, 3, inference=inference)
-        x = self._encode(
+        x, _ = self._encode(
             values,
             mask,
             group_ids,
@@ -515,7 +528,7 @@ class T0(eqx.Module):
         key_encoder, key_blocks, key_decoder = split_for_mode(
             key, 3, inference=inference
         )
-        x = self._encode(
+        x, valid = self._encode(
             values,
             mask,
             group_ids,
@@ -524,7 +537,12 @@ class T0(eqx.Module):
             key_blocks=key_blocks,
             inference=inference,
         )
-        x = self.decoder(x, key=key_decoder, inference=inference)
+        x = self.decoder(
+            x,
+            key=key_decoder,
+            inference=inference,
+            **_valid_mask_kwargs(self.decoder, valid),
+        )
         x = x.reshape(*x.shape[:-1], self.patch_size, len(self.quantile_levels))
         working = x.astype(jnp.result_type(x, jnp.float32))
         first = working[..., :1]

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 from typing import Any, ClassVar
 
 import equinox as eqx
@@ -11,11 +10,10 @@ import jax
 from .._quantize import has_compute_layers
 from ..parameters import tagged
 from ._apply import (
-    _apply_linear,
-    _apply_module_last_dim,
+    _apply_vectors,
     _call_vector_module,
     _needs_key,
-    _unwrap_layer,
+    _static_layer_attr,
 )
 
 # Result of ``_quant_scale_bridges()``, which a module defines to tell
@@ -61,14 +59,17 @@ def _quantize_attention_operands(
     q: jax.Array,
     k: jax.Array,
     v: jax.Array,
+    *,
+    query_valid: jax.Array | None = None,
+    key_valid: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Quantize the operands of the query-key and probability-value products."""
     if act_quant is None:
         return q, k, v
     return (
-        _apply_act_quant(act_quant.q, q),
-        _apply_act_quant(act_quant.k, k),
-        _apply_act_quant(act_quant.v, v),
+        _apply_act_quant(act_quant.q, q, valid_mask=query_valid),
+        _apply_act_quant(act_quant.k, k, valid_mask=key_valid),
+        _apply_act_quant(act_quant.v, v, valid_mask=key_valid),
     )
 
 
@@ -87,6 +88,7 @@ def _quantize_attention_probs(
 class ActQuantized(eqx.Module):
     """Wrap a projection module to quantize its input tensor, its result, or both."""
 
+    _accepts_valid_mask: ClassVar[bool] = True
     _is_act_quant_wrapper: ClassVar[bool] = True
     layer: Any
     quantizer: Any = tagged("quant.activation", "quant.activation.input")
@@ -123,16 +125,7 @@ class ActQuantized(eqx.Module):
         return _needs_key(self.layer)
 
     def __getattr__(self, name: str) -> Any:
-        if name.startswith("__") and name.endswith("__"):
-            raise AttributeError(name)
-        inner = _unwrap_layer(object.__getattribute__(self, "layer"))
-        if dataclasses.is_dataclass(inner):
-            for field in dataclasses.fields(inner):
-                if field.name == name and field.metadata.get("static", False):
-                    return getattr(inner, name)
-        raise AttributeError(
-            f"{type(self).__name__!r} object has no attribute {name!r}"
-        )
+        return _static_layer_attr(self, name)
 
     def _call_batched(
         self,
@@ -142,11 +135,19 @@ class ActQuantized(eqx.Module):
         inference: bool | None = None,
         site: int | None = 0,
         flatten_leading: bool = False,
+        valid_mask: jax.Array | None = None,
     ) -> jax.Array:
-        x_q = _apply_act_quant(self.quantizer, x)
-        apply = _apply_module_last_dim if flatten_leading else _apply_linear
-        y = apply(self.layer, x_q, key=key, inference=inference, site=site)
-        return _apply_act_quant(self.output_quantizer, y)
+        x_q = _apply_act_quant(self.quantizer, x, valid_mask=valid_mask)
+        y = _apply_vectors(
+            self.layer,
+            x_q,
+            key=key,
+            inference=inference,
+            site=site,
+            flatten_leading=flatten_leading,
+            valid_mask=valid_mask,
+        )
+        return _apply_act_quant(self.output_quantizer, y, valid_mask=valid_mask)
 
     def __call__(
         self,
@@ -154,16 +155,18 @@ class ActQuantized(eqx.Module):
         *args: Any,
         key: Any = None,
         inference: bool | None = None,
+        valid_mask: jax.Array | None = None,
+        output_valid_mask: jax.Array | None = None,
         **kwargs: Any,
     ) -> Any:
-        x_q = _apply_act_quant(self.quantizer, x)
+        x_q = _apply_act_quant(self.quantizer, x, valid_mask=valid_mask)
         if not (args or kwargs):
             y = _call_vector_module(self.layer, x_q, key=key, inference=inference)
         elif _needs_key(self.layer):
             y = self.layer(x_q, *args, key=key, inference=inference, **kwargs)
         else:
             y = self.layer(x_q, *args, **kwargs)
-        return _apply_act_quant(self.output_quantizer, y)
+        return _apply_act_quant(self.output_quantizer, y, valid_mask=output_valid_mask)
 
 
 class AttentionActQuant(eqx.Module):

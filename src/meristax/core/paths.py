@@ -49,11 +49,25 @@ def get_at_path(tree: Any, path: Path) -> Any:
     """Return the node of *tree* at *path*."""
 
     for part in path:
-        if isinstance(part, int) or (isinstance(tree, dict) and part in tree):
+        if isinstance(part, int) or (isinstance(tree, Mapping) and part in tree):
             tree = tree[part]
         else:
             tree = getattr(tree, part)
     return tree
+
+
+def replace_at_paths[T](tree: T, replacements: Mapping[Path, Any]) -> T:
+    """Replace disjoint nodes, including empty optional slots, in a single traversal."""
+    if not replacements:
+        return tree
+    if len(replacements) == 1 and () in replacements:
+        return replacements[()]
+    return eqx.tree_at(
+        lambda t: [get_at_path(t, path) for path in replacements],
+        tree,
+        list(replacements.values()),
+        is_leaf=lambda node: node is None,
+    )
 
 
 def is_path_prefix(prefix: Path, path: Path) -> bool:

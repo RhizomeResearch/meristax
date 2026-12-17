@@ -110,6 +110,7 @@ def _mixed(**kwargs: Any) -> mxq.MixedPrecisionConfig:
     return mxq.MixedPrecisionConfig(**options)
 
 
+@jax.default_matmul_precision("highest")
 def test_migrated_channels_shape_the_statistics_of_later_stages(
     normed_model: _NormedModel, tokens: list[jax.Array]
 ):
@@ -749,6 +750,49 @@ def test_reports_say_why_weights_stay_in_float(wrapped: bool):
             assert topology.unselected_weights == unselected
             assert f"in float by the settings: {summary}" in topology.summary()
         assert f"in float by the settings: {summary}" in report.summary()
+
+
+def test_filter_width_selection_reverses_depthwise_and_rgb_decisions():
+    key = jax.random.key(42)
+    model = {
+        "depthwise": eqx.nn.Conv2d(128, 256, 3, groups=128, dilation=2, key=key),
+        "rgb": eqx.nn.Conv2d(3, 32, 7, key=key),
+        "grouped": eqx.nn.ConvTranspose2d(32, 32, 2, groups=2, stride=2, key=key),
+    }
+    config = mxq.WeightPTQConfig(
+        _W4, method="rtn", allow_conv=True, min_filter_fan_in=64
+    )
+    result, report = mxq.quantize_ptq(model, weights=config)
+    dry = mxq.explain_ptq(model, weights=config)
+    assert dry.filter_dimensions == report.topology.filter_dimensions
+    assert sorted(dry.filter_dimensions.values()) == [(3, 147), (32, 64), (128, 9)]
+    assert list(dry.transpose_phase_support.values()) == [((1, 1), (1, 1))]
+    assert list(dry.unselected_weights.values()) == ["min_filter_fan_in"]
+    assert isinstance(result["rgb"].weight, lignax.QArray)
+    assert isinstance(result["grouped"].weight, lignax.QArray)
+    assert isinstance(result["depthwise"].weight, jax.Array)
+    scores = mxq.score_sensitivity(
+        model, {"w4": _W4}, metric="sse", allow_conv=True, min_filter_fan_in=64
+    )
+    assert {group.group_id for group in scores.groups} == {
+        "rgb.weight",
+        "grouped.weight",
+    }
+    old = mxq.explain_ptq(model, weights=mxq.WeightPTQConfig(_W4, allow_conv=True))
+    assert list(old.unselected_weights.values()) == ["min_in_features"] * 2
+
+
+def test_stacked_convolutions_keep_each_output_channel_scale():
+    conv = eqx.nn.Conv2d(3, 8, 3, key=jax.random.key(42))
+    stacked = jax.tree.map(lambda x: jnp.stack((x, 2 * x)), conv)
+    result, _ = mxq.quantize_ptq(
+        stacked,
+        weights=mxq.WeightPTQConfig(
+            _W4, method="rtn", allow_conv=True, min_filter_fan_in=27
+        ),
+    )
+    expected = np.max(np.abs(stacked.weight), axis=(-3, -2, -1), keepdims=True) / 7
+    np.testing.assert_allclose(result.weight.scale, expected, rtol=2e-7)
 
 
 def test_errors_tell_how_to_pass_batches(

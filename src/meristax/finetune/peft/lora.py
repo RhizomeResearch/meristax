@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
+from heapq import merge
+from itertools import islice, repeat
 from typing import Any, ClassVar, Literal, Protocol, cast
 
 import equinox as eqx
 import jax
+import jax.core
 import jax.numpy as jnp
 import jax.random as jr
+import numpy as np
+from jax.sharding import NamedSharding, PartitionSpec
 
 from meristax.core._quantize import is_quantized_weight, strip_act_quant_layer_path
 from meristax.core.parameters import buffer
+from meristax.core.paths import replace_at_paths
 
 from .._typing import Path, PyTree
+from ..calibration import _solver_matrix, _svd_variance_ratios
 from ..config import (
     CalibrationArtifact,
     FineTuneBundle,
@@ -210,6 +218,64 @@ class FourierFTConfig:
     )
 
 
+def _lora_accumulation(*operands: jax.Array) -> jnp.dtype | None:
+    # Even at unit scale the hidden projection or its cotangent can exceed
+    # FP16 range before a small (or zero) second factor is applied.
+    if all(x.dtype == jnp.float16 for x in operands):
+        return jnp.dtype(jnp.float32)
+    return None
+
+
+def _low_rank_update(
+    x: jax.Array,
+    a: jax.Array,
+    b: jax.Array,
+    *,
+    dtype: jnp.dtype | None = None,
+    rank_scale: jax.Array | None = None,
+) -> jax.Array:
+    """Apply B A along the last axis with an optional diagonal rank scale."""
+    if dtype is None:
+        dtype = _lora_accumulation(x, a)
+    hidden = (
+        jnp.matmul(a, x, preferred_element_type=dtype)
+        if x.ndim == 1
+        else jnp.matmul(x, a.T, preferred_element_type=dtype)
+    )
+    if rank_scale is not None:
+        hidden = hidden * rank_scale
+    return b @ hidden if x.ndim == 1 else hidden @ b.T
+
+
+def _low_rank_delta(a: jax.Array, b: jax.Array, scale: float) -> jax.Array:
+    """Keep the scaled product wide until its caller chooses the destination."""
+    return (
+        jnp.matmul(
+            b, a, precision="highest", preferred_element_type=_lora_accumulation(a, b)
+        )
+        * scale
+    )
+
+
+def _lora_inputs(
+    base: _LinearLike,
+    x: jax.Array,
+    dropout: float,
+    merged: bool,
+    key: jax.Array | None,
+    inference: bool | None,
+) -> tuple[jax.Array, jax.Array]:
+    """Route the base key independently and restrict dropout to the adapter branch."""
+    active = dropout > 0.0 and not merged
+    dropout_key, base_key = _common.wrapper_keys(
+        key, dropout=active, base=base, inference=inference
+    )
+    y = _common.call_base(base, x, key=base_key, inference=inference)
+    if active and not inference:
+        x = _common.wrapper_dropout(x, dropout, dropout_key)
+    return y, x
+
+
 class LoRALinear(_common._BatchedPEFTMixin, eqx.Module):
     """LoRA wrapper for linear-like modules."""
 
@@ -288,11 +354,7 @@ class LoRALinear(_common._BatchedPEFTMixin, eqx.Module):
     @property
     def _needs_key(self) -> bool:
         # Hosts then forward their key and mode (meristax.core.layers._apply).
-        return self._dropout_active or _common.needs_key(self.base)
-
-    @property
-    def _dropout_active(self) -> bool:
-        return self.dropout > 0.0 and not self.merged
+        return (self.dropout > 0 and not self.merged) or _common.needs_key(self.base)
 
     def __call__(
         self,
@@ -301,37 +363,27 @@ class LoRALinear(_common._BatchedPEFTMixin, eqx.Module):
         key: jax.Array | None = None,
         inference: bool | None = None,
     ) -> jax.Array:
-        dropout_key, base_key = _common.wrapper_keys(
-            key, dropout=self._dropout_active, base=self.base, inference=inference
+        y, x_drop = _lora_inputs(
+            self.base, x, self.dropout, self.merged, key, inference
         )
-        y = _common.call_base(self.base, x, key=base_key, inference=inference)
         if self.merged:
             return _common.as_activation(y, x)
-        x_drop = (
-            _common.wrapper_dropout(x, self.dropout, dropout_key)
-            if self.dropout > 0.0 and not inference
-            else x
-        )
+        update = _low_rank_update(x_drop, self.lora_A, self._active_lora_B())
+        return _common.as_activation(y + update * self.scaling, x)
+
+    def _active_lora_B(self) -> jax.Array:
         lora_B = self.lora_B
         if self.rank_mask is not None:
             lora_B = lora_B * self.rank_mask[None, :]
-        lora_B = _mask_projection_segments(lora_B, self.projection_segments)
-        if self.fan_in_fan_out:
-            update = (x_drop @ self.lora_A.T) @ lora_B.T
-        elif x_drop.ndim == 1:
-            update = lora_B @ (self.lora_A @ x_drop)
-        else:
-            update = (x_drop @ self.lora_A.T) @ lora_B.T
-        return _common.as_activation(y + update * self.scaling, x)
+        return _mask_projection_segments(lora_B, self.projection_segments)
 
     def delta_weight(self) -> jax.Array:
         """Return the dense LoRA delta in base weight layout."""
 
-        lora_B = self.lora_B
-        if self.rank_mask is not None:
-            lora_B = lora_B * self.rank_mask[None, :]
-        delta = (lora_B @ self.lora_A) * self.scaling
-        delta = _mask_projection_segments(delta, self.projection_segments)
+        return self._merge_delta().astype(jnp.result_type(self.lora_A, self.lora_B))
+
+    def _merge_delta(self) -> jax.Array:
+        delta = _low_rank_delta(self.lora_A, self._active_lora_B(), self.scaling)
         return delta.T if self.fan_in_fan_out else delta
 
     def merge(self):
@@ -363,6 +415,7 @@ class LoRAFALinear(_common._BatchedPEFTMixin, eqx.Module):
     gradient_mode: Literal["frozen_A", "corrected_v3"] = eqx.field(static=True)
     gram_ridge: float = eqx.field(static=True)
     custom_vjp: bool = eqx.field(static=True)
+    dropout: float = eqx.field(static=True)
     train_base: bool = eqx.field(static=True)
     mergeable: bool = eqx.field(static=True)
     merged: bool = eqx.field(static=True)
@@ -384,10 +437,17 @@ class LoRAFALinear(_common._BatchedPEFTMixin, eqx.Module):
         frozen_A: jax.Array | None = None,
         lora_fa_B: jax.Array | None = None,
         correction_matrix: jax.Array | None = None,
+        dropout: float = 0.0,
         merged: bool = False,
     ):
         if rank < 1:
             raise ValueError("LoRA-FA rank must be >= 1.")
+        if not math.isfinite(alpha) or alpha <= 0:
+            raise ValueError("LoRA-FA alpha must be finite and positive.")
+        if not math.isfinite(gram_ridge) or gram_ridge < 0:
+            raise ValueError("LoRA-FA gram_ridge must be finite and nonnegative.")
+        if not 0 <= dropout < 1:
+            raise ValueError("LoRA-FA dropout must be in [0, 1).")
         if gradient_mode not in {"frozen_A", "corrected_v3"}:
             raise ValueError(
                 "LoRAFAConfig.gradient_mode must be 'frozen_A' or 'corrected_v3'."
@@ -401,6 +461,7 @@ class LoRAFALinear(_common._BatchedPEFTMixin, eqx.Module):
         self.gradient_mode = gradient_mode
         self.gram_ridge = gram_ridge
         self.custom_vjp = custom_vjp
+        self.dropout = dropout
         self.train_base = train_base
         self.mergeable = mergeable
         self.merged = merged
@@ -438,8 +499,7 @@ class LoRAFALinear(_common._BatchedPEFTMixin, eqx.Module):
 
     @property
     def _needs_key(self) -> bool:
-        # A base that needs the key and mode gets them through this wrapper.
-        return _common.needs_key(self.base)
+        return (self.dropout > 0 and not self.merged) or _common.needs_key(self.base)
 
     def __call__(
         self,
@@ -448,42 +508,40 @@ class LoRAFALinear(_common._BatchedPEFTMixin, eqx.Module):
         key: jax.Array | None = None,
         inference: bool | None = None,
     ) -> jax.Array:
-        y = _common.call_base(self.base, x, key=key, inference=inference)
+        y, x_drop = _lora_inputs(
+            self.base, x, self.dropout, self.merged, key, inference
+        )
         if self.merged:
             return _common.as_activation(y, x)
-        if not self.custom_vjp:
-            frozen_A = jax.lax.stop_gradient(self.frozen_A)
-            if x.ndim == 1:
-                update = (self.lora_fa_B @ (frozen_A @ x)) * self.scaling
-            else:
-                update = ((x @ frozen_A.T) @ self.lora_fa_B.T) * self.scaling
-            return _common.as_activation(y + update, x)
-        # The hand-written cotangents take the dtype of their inputs, so every
-        # input shares one dtype; at least float32 also keeps the corrected
-        # gradient's division by ``scaling**2`` finite in float16.
-        dtype = jnp.result_type(self.lora_fa_B.dtype, jnp.float32, x.dtype)
-        A = self.frozen_A.astype(dtype)
-        B = self.lora_fa_B.astype(dtype)
-        x_compute = x.astype(dtype)
-        scaling = jnp.asarray(self.scaling, dtype=dtype)
-        if self.gradient_mode == "corrected_v3":
-            correction = self.correction_matrix.astype(dtype)
-            update = _lora_fa_update_corrected(A, B, x_compute, scaling, correction)
-        else:
-            update = _lora_fa_update_frozen(A, B, x_compute, scaling)
+        a = jax.lax.stop_gradient(self.frozen_A)
+        b = self.lora_fa_B
+        dtype = None
+        if self.custom_vjp:
+            dtype = jnp.result_type(a, b, x, jnp.float32)
+            b = b.astype(dtype)
+            if self.gradient_mode == "corrected_v3":
+                b = _with_fa_gradient(
+                    b, self.correction_matrix.astype(dtype), self.scaling
+                )
+        update = _low_rank_update(x_drop, a, b, dtype=dtype) * self.scaling
         return _common.as_activation(y + update, x)
 
     def delta_weight(self) -> jax.Array:
         """Return the dense LoRA-FA delta in base weight layout."""
 
-        return (self.lora_fa_B @ self.frozen_A) * self.scaling
+        return self._merge_delta().astype(
+            jnp.result_type(self.frozen_A, self.lora_fa_B)
+        )
+
+    def _merge_delta(self) -> jax.Array:
+        return _low_rank_delta(self.frozen_A, self.lora_fa_B, self.scaling)
 
     def corrected_B_gradient(self, raw_grad_B: jax.Array) -> jax.Array:
         """Return the v3 projected LoRA-FA gradient for the B factor."""
 
         if self.gradient_mode == "frozen_A":
             return raw_grad_B
-        return (raw_grad_B @ self.correction_matrix) / (self.scaling**2)
+        return _correct_fa_gradient(raw_grad_B, self.correction_matrix, self.scaling)
 
     def merge(self):
         """Return a module with the LoRA-FA delta folded into ``base.weight``."""
@@ -602,7 +660,12 @@ class RandLoRALinear(_common._BatchedPEFTMixin, eqx.Module):
         y = _common.call_base(self.base, x, key=key, inference=inference)
         if self.merged:
             return _common.as_activation(y, x)
-        hidden = jnp.einsum("bri,...i->...br", jax.lax.stop_gradient(self.random_A), x)
+        hidden = jnp.einsum(
+            "bri,...i->...br",
+            jax.lax.stop_gradient(self.random_A),
+            x,
+            preferred_element_type=_lora_accumulation(x, self.random_A),
+        )
         update = jnp.einsum(
             "bor,...br->o...",
             jax.lax.stop_gradient(self.random_B),
@@ -614,13 +677,23 @@ class RandLoRALinear(_common._BatchedPEFTMixin, eqx.Module):
     def delta_weight(self) -> jax.Array:
         """Return the dense update composed from all random bases."""
 
-        delta = jnp.einsum(
-            "b,bor,bri->oi",
-            self.basis_scales,
-            jax.lax.stop_gradient(self.random_B),
-            jax.lax.stop_gradient(self.random_A),
+        dtype = jnp.result_type(self.random_A, self.random_B, self.basis_scales)
+        return self._merge_delta().astype(dtype)
+
+    def _merge_delta(self) -> jax.Array:
+        dtype = _lora_accumulation(self.random_A, self.random_B, self.basis_scales)
+        delta = (
+            jnp.einsum(
+                "b,bor,bri->oi",
+                self.basis_scales,
+                jax.lax.stop_gradient(self.random_B),
+                jax.lax.stop_gradient(self.random_A),
+                precision="highest",
+                preferred_element_type=dtype,
+            )
+            * self.scaling
         )
-        return _mask_projection_segments(delta * self.scaling, self.projection_segments)
+        return _mask_projection_segments(delta, self.projection_segments)
 
     def merge(self):
         """Return a module with the RandLoRA delta folded into ``base.weight``."""
@@ -719,6 +792,9 @@ class FourierFTLinear(_common._BatchedPEFTMixin, eqx.Module):
     def delta_weight(self) -> jax.Array:
         """Reconstruct the real dense update by inverse DFT."""
 
+        return self._merge_delta().astype(self.coefficients_real.dtype)
+
+    def _merge_delta(self) -> jax.Array:
         size = self.weight_shape[0] * self.weight_shape[1]
         coeffs = self.coefficients_real + 1j * self.coefficients_imag
         spectrum = jnp.zeros((size,), dtype=coeffs.dtype)
@@ -740,7 +816,7 @@ class FourierFTLinear(_common._BatchedPEFTMixin, eqx.Module):
             )
         # The transform runs in complex64 even for bfloat16 coefficients.
         delta = jnp.fft.ifft(spectrum, n=size).real.reshape(self.weight_shape)
-        return (delta * self.scale).astype(self.coefficients_real.dtype)
+        return delta * self.scale
 
     def merge(self):
         """Return a module with the FourierFT delta folded into ``base.weight``."""
@@ -826,20 +902,23 @@ class AdaLoRAModule(_common._BatchedPEFTMixin, eqx.Module):
         y = _common.call_base(self.base, x, key=key, inference=inference)
         if not self.merged:
             left = self._scaled_left_factor()
-            if x.ndim == 1:
-                y = y + (left @ (self.Q @ x)) * self.scaling
-            else:
-                y = y + ((x @ self.Q.T) @ left.T) * self.scaling
+            y = y + _low_rank_update(x, self.Q, left) * self.scaling
         return _common.as_activation(y, x)
 
     def _scaled_left_factor(self) -> jax.Array:
         singular = self.singular
         if self.final_mask is not None:
             singular = singular * self.final_mask.astype(singular.dtype)
-        return self.P * singular[None, :]
+        return _common.scale_adapter_factor(self.P, singular[None, :])
 
     def delta_weight(self) -> jax.Array:
-        return self._scaled_left_factor() @ self.Q * self.scaling
+        return self._merge_delta().astype(
+            jnp.result_type(self.P, self.Q, self.singular)
+        )
+
+    def _merge_delta(self) -> jax.Array:
+        left = self._scaled_left_factor()
+        return jnp.matmul(left, self.Q, precision="highest") * self.scaling
 
     def orthogonality_loss(self) -> jax.Array:
         p = self.P.astype(jnp.float32)
@@ -907,6 +986,14 @@ def _build_lora_wrapper(
     )
 
 
+def _require_lora_target(module: eqx.Module, path: Path, method: str) -> None:
+    if not _is_linear_like(module):
+        raise TypeError(
+            f"{method} target {path_to_str(path)!r} is "
+            f"{type(module).__name__}, expected a linear-like module."
+        )
+
+
 def apply_lora(
     model: PyTree,
     config: LoRAConfig | None = None,
@@ -918,60 +1005,44 @@ def apply_lora(
 
     config = LoRAConfig() if config is None else config
     targets = _lora_targets(model, config.target, tagger=tagger)
-    keys = jr.split(key, len(targets.paths))
-    updated = model
 
-    for module_path, subkey in zip(targets.paths, keys, strict=True):
-        module = get_path(updated, module_path)
-        if _common.inside_wrapper(updated, module_path, LoRALinear):
-            continue
-        if not _is_linear_like(module):
-            raise TypeError(
-                f"LoRA target {path_to_str(module_path)!r} is "
-                f"{type(module).__name__}, expected a linear-like module."
-            )
+    def build(module_path: Path, module: eqx.Module, subkey: jax.Array) -> LoRALinear:
+        _require_lora_target(module, module_path, "LoRA")
         weight_shape = _linear_weight_shape(module)
-        weight_dtype = _linear_weight_dtype(module)
         fused = targets.is_fused_qkv(module_path)
+        segments = _projection_segments_for_target(
+            weight_shape[1 if config.fan_in_fan_out else 0],
+            config.target,
+            fused=fused,
+        )
         lora_A = lora_B = None
-        base_weight_delta = None
         metadata: tuple[tuple[str, str], ...] = ()
         rank = config.rank
+        freeze_residual = False
         if config.init == "pissa":
-            module, lora_A, lora_B, base_weight_delta, metadata = _pissa_prepare(
-                module,
-                config,
+            lora_A, lora_B, freeze_residual, metadata = _pissa_init(
+                module, config, subkey, segments
             )
             rank = int(lora_A.shape[0])
         elif config.init != "kaiming_A_zero_B":
             raise ValueError(
                 f"Unsupported LoRA init {config.init!r}; expected kaiming_A_zero_B or pissa."
             )
-        rank_mask = _rank_mask(config, weight_dtype)
-        lora_module = _build_lora_wrapper(
+        wrapper = _build_lora_wrapper(
             module,
             config,
             lora_A=lora_A,
             lora_B=lora_B,
             key=subkey,
             merged_qkv=fused,
-            projection_segments=_projection_segments_for_target(
-                weight_shape[1 if config.fan_in_fan_out else 0],
-                config.target,
-                fused=fused,
-            ),
+            projection_segments=segments,
             rank=rank,
-            rank_mask=rank_mask,
-            base_weight_delta=base_weight_delta,
+            rank_mask=_rank_mask(config, rank),
             metadata=metadata,
         )
-        updated = eqx.tree_at(
-            lambda tree, path=module_path: get_path(tree, path),
-            updated,
-            lora_module,
-        )
+        return _pissa_prepare(wrapper) if freeze_residual else wrapper
 
-    return updated
+    return _common.wrap_targets(model, targets.paths, LoRALinear, key, build)
 
 
 def apply_adalora(
@@ -989,33 +1060,26 @@ def apply_adalora(
     # AdaLoRAModule derives its scaling as alpha / rank, so pass the alpha that
     # reproduces the configured scaling mode.
     effective_alpha = _scaling(config.scaling, config.alpha, config.rank) * config.rank
-    module_paths = _target_linear_module_paths(model, config.target, tagger=tagger)
-    keys = jr.split(key, len(module_paths))
-    updated = model
-    for module_path, subkey in zip(module_paths, keys, strict=True):
-        module = get_path(updated, module_path)
-        if _common.inside_wrapper(updated, module_path, AdaLoRAModule):
-            continue
-        if not _is_linear_like(module):
-            raise TypeError(
-                f"AdaLoRA target {path_to_str(module_path)!r} is "
-                f"{type(module).__name__}, expected a linear-like module."
-            )
-        logical_path = strip_act_quant_layer_path(updated, module_path)
-        updated = eqx.tree_at(
-            lambda tree, path=module_path: get_path(tree, path),
-            updated,
-            AdaLoRAModule(
-                module,
-                rank=config.rank,
-                alpha=effective_alpha,
-                train_base=config.train_base,
-                mergeable=config.mergeable,
-                key=subkey,
-                metadata=AdaLoRAMetadata(logical_id=path_to_str(logical_path)),
-            ),
+    module_paths = _whole_projection_paths(
+        model, config.target, "AdaLoRA", tagger=tagger
+    )
+
+    def build(
+        module_path: Path, module: eqx.Module, subkey: jax.Array
+    ) -> AdaLoRAModule:
+        _require_lora_target(module, module_path, "AdaLoRA")
+        logical_path = strip_act_quant_layer_path(model, module_path)
+        return AdaLoRAModule(
+            module,
+            rank=config.rank,
+            alpha=effective_alpha,
+            train_base=config.train_base,
+            mergeable=config.mergeable,
+            key=subkey,
+            metadata=AdaLoRAMetadata(logical_id=path_to_str(logical_path)),
         )
-    return updated
+
+    return _common.wrap_targets(model, module_paths, AdaLoRAModule, key, build)
 
 
 def apply_lora_fa(
@@ -1028,40 +1092,32 @@ def apply_lora_fa(
     """Apply LoRA-FA wrappers with frozen A and trainable B."""
 
     config = LoRAFAConfig() if config is None else config
-    module_paths = _target_linear_module_paths(model, config.target, tagger=tagger)
-    keys = jr.split(key, len(module_paths))
-    updated = model
-    for module_path, subkey in zip(module_paths, keys, strict=True):
-        module = get_path(updated, module_path)
-        if _common.inside_wrapper(updated, module_path, LoRAFALinear):
-            continue
-        if not _is_linear_like(module):
-            raise TypeError(
-                f"LoRA-FA target {path_to_str(module_path)!r} is "
-                f"{type(module).__name__}, expected a linear-like module."
-            )
+    module_paths = _whole_projection_paths(
+        model, config.target, "LoRA-FA", tagger=tagger
+    )
+
+    def build(module_path: Path, module: eqx.Module, subkey: jax.Array) -> LoRAFALinear:
+        _require_lora_target(module, module_path, "LoRA-FA")
         if config.fan_in_fan_out:
             raise ValueError(
                 "LoRA-FA currently requires canonical out_in weight layout."
             )
-        updated = eqx.tree_at(
-            lambda tree, path=module_path: get_path(tree, path),
-            updated,
-            LoRAFALinear(
-                module,
-                rank=config.rank,
-                alpha=config.alpha,
-                scaling=config.scaling,
-                A_init=config.A_init,
-                gradient_mode=config.gradient_mode,
-                gram_ridge=config.gram_ridge,
-                custom_vjp=config.custom_vjp,
-                train_base=config.train_base,
-                mergeable=config.mergeable,
-                key=subkey,
-            ),
+        return LoRAFALinear(
+            module,
+            rank=config.rank,
+            alpha=config.alpha,
+            scaling=config.scaling,
+            A_init=config.A_init,
+            gradient_mode=config.gradient_mode,
+            gram_ridge=config.gram_ridge,
+            custom_vjp=config.custom_vjp,
+            dropout=config.dropout,
+            train_base=config.train_base,
+            mergeable=config.mergeable,
+            key=subkey,
         )
-    return updated
+
+    return _common.wrap_targets(model, module_paths, LoRAFALinear, key, build)
 
 
 def apply_randlora(
@@ -1075,50 +1131,41 @@ def apply_randlora(
 
     config = RandLoRAConfig() if config is None else config
     targets = _lora_targets(model, config.target, tagger=tagger)
-    keys = jr.split(key, len(targets.paths))
-    updated = model
-    for module_path, subkey in zip(targets.paths, keys, strict=True):
-        module = get_path(updated, module_path)
-        if _common.inside_wrapper(updated, module_path, RandLoRALinear):
-            continue
-        if not _is_linear_like(module):
-            raise TypeError(
-                f"RandLoRA target {path_to_str(module_path)!r} is "
-                f"{type(module).__name__}, expected a linear-like module."
-            )
+
+    def build(
+        module_path: Path, module: eqx.Module, subkey: jax.Array
+    ) -> RandLoRALinear:
+        _require_lora_target(module, module_path, "RandLoRA")
         if config.fan_in_fan_out:
             raise ValueError(
                 "RandLoRA currently requires canonical out_in weight layout."
             )
-        updated = eqx.tree_at(
-            lambda tree, path=module_path: get_path(tree, path),
-            updated,
-            RandLoRALinear(
-                module,
-                rank=config.rank,
-                basis_count=config.basis_count,
-                alpha=config.alpha,
-                scaling=config.scaling,
-                init_scale=config.init_scale,
-                train_base=config.train_base,
-                mergeable=config.mergeable,
-                key=subkey,
-                seed=config.seed,
-                projection_segments=_projection_segments_for_target(
-                    _linear_weight_shape(module)[0],
-                    config.target,
-                    fused=targets.is_fused_qkv(module_path),
-                ),
-                metadata=(
-                    ("method", "randlora"),
-                    ("basis_count", str(config.basis_count)),
-                    ("rank", str(config.rank)),
-                    ("seed", str(config.seed)),
-                    ("composition", "sum_i scale_i * B_i @ A_i"),
-                ),
+        return RandLoRALinear(
+            module,
+            rank=config.rank,
+            basis_count=config.basis_count,
+            alpha=config.alpha,
+            scaling=config.scaling,
+            init_scale=config.init_scale,
+            train_base=config.train_base,
+            mergeable=config.mergeable,
+            key=subkey,
+            seed=config.seed,
+            projection_segments=_projection_segments_for_target(
+                _linear_weight_shape(module)[0],
+                config.target,
+                fused=targets.is_fused_qkv(module_path),
+            ),
+            metadata=(
+                ("method", "randlora"),
+                ("basis_count", str(config.basis_count)),
+                ("rank", str(config.rank)),
+                ("seed", str(config.seed)),
+                ("composition", "sum_i scale_i * B_i @ A_i"),
             ),
         )
-    return updated
+
+    return _common.wrap_targets(model, targets.paths, RandLoRALinear, key, build)
 
 
 def apply_eva_lora(
@@ -1134,73 +1181,54 @@ def apply_eva_lora(
     """Initialize LoRA A factors from EVA activation right-singular directions."""
 
     target = LoRAConfig().target if target is None else target
-    module_paths = tuple(
-        path
-        for path in _target_linear_module_paths(model, target, tagger=tagger)
+    targets = _lora_targets(model, target, tagger=tagger)
+    logical_by_path = {
+        path: path_to_str(strip_act_quant_layer_path(model, path))
+        for path in targets.paths
         if not _common.inside_wrapper(model, path, LoRALinear)
+    }
+    factors = _eva_rank_allocation(
+        tuple(logical_by_path.values()), activation_artifacts, config
     )
-    logical_paths = tuple(
-        strip_act_quant_layer_path(model, path) for path in module_paths
-    )
-    activation_statistics = _eva_activation_statistics(
-        logical_paths,
-        activation_artifacts,
-        config,
-    )
-    rank_pattern = _eva_rank_allocation(
-        logical_paths,
-        activation_statistics,
-        rank_budget=config.rank_budget,
-        per_layer_min_rank=config.per_layer_min_rank,
-        per_layer_max_rank=config.per_layer_max_rank,
-        activation_centering=config.activation_centering,
-    )
-    keys = jr.split(key, len(module_paths))
-    updated = model
-    for module_path, logical_path, subkey in zip(
-        module_paths, logical_paths, keys, strict=True
-    ):
-        module = get_path(updated, module_path)
-        if not _is_linear_like(module):
-            raise TypeError(
-                f"EVA target {path_to_str(module_path)!r} is "
-                f"{type(module).__name__}, expected a linear-like module."
+
+    def build(
+        module_path: Path, module: eqx.Module, subkey: jax.Array
+    ) -> LoRALinear | None:
+        _require_lora_target(module, module_path, "EVA")
+        path_name = logical_by_path[module_path]
+        directions = factors[path_name]
+        rank, width = directions.shape
+        out_features, in_features = _linear_weight_shape(module)
+        if width != in_features:
+            raise ValueError(
+                f"EVA directions for {path_name!r} have width {width}, expected input width {in_features}."
             )
-        path_name = path_to_str(logical_path)
-        rank = rank_pattern[path_name]
-        if rank < 1:
-            continue
-        weight_shape = _linear_weight_shape(module)
-        weight_dtype = _linear_weight_dtype(module)
-        lora_A = _eva_lora_A(
-            activation_statistics[path_name],
-            rank,
-            dtype=weight_dtype,
-            center=config.activation_centering,
-            fallback_key=subkey,
+        if rank == 0:
+            return None
+        dtype = _linear_weight_dtype(module)
+        lora_A, lora_B = _place_lora_factors(
+            directions.astype(dtype),
+            jnp.zeros((out_features, rank), dtype=dtype),
+            getattr(module, "weight", None),
         )
-        lora_B = jnp.zeros((weight_shape[0], rank), dtype=weight_dtype)
-        updated = eqx.tree_at(
-            lambda tree, path=module_path: get_path(tree, path),
-            updated,
-            LoRALinear(
-                module,
-                rank=rank,
-                alpha=lora_alpha,
-                scaling="alpha_over_r",
-                dropout=0.0,
-                train_base=False,
-                mergeable=True,
-                key=subkey,
-                lora_A=lora_A,
-                lora_B=lora_B,
-                metadata=(
-                    ("method", "eva"),
-                    *_eva_artifact_metadata(activation_artifacts[path_name]),
-                ),
+        segments = _projection_segments_for_target(
+            out_features, target, fused=targets.is_fused_qkv(module_path)
+        )
+        return _build_lora_wrapper(
+            module,
+            LoRAConfig(rank=rank, alpha=lora_alpha, target=target),
+            key=subkey,
+            lora_A=lora_A,
+            lora_B=lora_B,
+            merged_qkv=bool(segments),
+            projection_segments=segments,
+            metadata=(
+                ("method", "eva"),
+                *_eva_artifact_metadata(activation_artifacts[path_name]),
             ),
         )
-    return updated
+
+    return _common.wrap_targets(model, tuple(logical_by_path), LoRALinear, key, build)
 
 
 def apply_fourierft(
@@ -1212,20 +1240,16 @@ def apply_fourierft(
 ) -> PyTree:
     """Apply FourierFT sparse spectral wrappers to selected linears."""
 
-    module_paths = _target_linear_module_paths(model, config.target, tagger=tagger)
+    module_paths = _whole_projection_paths(
+        model, config.target, "FourierFT", tagger=tagger
+    )
     if key is None:
         key = jr.PRNGKey(0 if config.seed is None else config.seed)
-    keys = jr.split(key, len(module_paths))
-    updated = model
-    for module_path, subkey in zip(module_paths, keys, strict=True):
-        module = get_path(updated, module_path)
-        if _common.inside_wrapper(updated, module_path, FourierFTLinear):
-            continue
-        if not _is_linear_like(module):
-            raise TypeError(
-                f"FourierFT target {path_to_str(module_path)!r} is "
-                f"{type(module).__name__}, expected a linear-like module."
-            )
+
+    def build(
+        module_path: Path, module: eqx.Module, subkey: jax.Array
+    ) -> FourierFTLinear:
+        _require_lora_target(module, module_path, "FourierFT")
         out_features, in_features = _linear_weight_shape(module)
         indices = _fourier_frequency_indices(
             out_features * in_features,
@@ -1234,22 +1258,19 @@ def apply_fourierft(
             explicit=config.frequency_indices,
             key=subkey,
         )
-        updated = eqx.tree_at(
-            lambda tree, path=module_path: get_path(tree, path),
-            updated,
-            FourierFTLinear(
-                module,
-                frequency_indices=indices,
-                coefficient_dtype=config.coefficient_dtype,
-                reconstruction=config.reconstruction,
-                frequency_selection=config.frequency_selection,
-                seed=config.seed,
-                scale=config.scale,
-                train_base=False,
-                mergeable=True,
-            ),
+        return FourierFTLinear(
+            module,
+            frequency_indices=indices,
+            coefficient_dtype=config.coefficient_dtype,
+            reconstruction=config.reconstruction,
+            frequency_selection=config.frequency_selection,
+            seed=config.seed,
+            scale=config.scale,
+            train_base=False,
+            mergeable=True,
         )
-    return updated
+
+    return _common.wrap_targets(model, module_paths, FourierFTLinear, key, build)
 
 
 def merge_fourierft(model: PyTree, *, unwrap: bool = False) -> PyTree:
@@ -1337,6 +1358,14 @@ def extract_lora_delta(
 ) -> FineTuneBundle:
     """Extract a portable LoRA-only delta bundle."""
 
+    def base_shape(path: Path, base: Any) -> tuple[int, int]:
+        if getattr(base, "_is_peft_wrapper", False):
+            raise FineTuneBundleError(
+                f"Cannot extract a LoRA delta at {path_to_str(path)!r} over a stacked "
+                f"{type(base).__name__}. Save the adapter against a linear base."
+            )
+        return _linear_weight_shape(base)
+
     entries = []
     for path, module in iter_lora_modules(model):
         base_weight_delta = module.base_weight_delta
@@ -1357,7 +1386,7 @@ def extract_lora_delta(
                     module.projection_segments
                 ),
                 "merged": module.merged,
-                "base_weight_shape": _linear_weight_shape(module.base),
+                "base_weight_shape": base_shape(path, module.base),
                 "base_bias_shape": None
                 if base_bias is None
                 else tuple(base_bias.shape),
@@ -1386,7 +1415,7 @@ def extract_lora_delta(
                 ),
                 "merged": module.merged,
                 "seed": module.seed,
-                "base_weight_shape": _linear_weight_shape(module.base),
+                "base_weight_shape": base_shape(path, module.base),
                 "base_bias_shape": None
                 if base_bias is None
                 else tuple(base_bias.shape),
@@ -1408,10 +1437,11 @@ def extract_lora_delta(
                 "gradient_mode": module.gradient_mode,
                 "gram_ridge": module.gram_ridge,
                 "custom_vjp": module.custom_vjp,
+                "dropout": module.dropout,
                 "train_base": module.train_base,
                 "mergeable": module.mergeable,
                 "merged": module.merged,
-                "base_weight_shape": _linear_weight_shape(module.base),
+                "base_weight_shape": base_shape(path, module.base),
                 "base_bias_shape": None
                 if base_bias is None
                 else tuple(base_bias.shape),
@@ -1438,7 +1468,7 @@ def extract_lora_delta(
                 "train_base": module.train_base,
                 "mergeable": module.mergeable,
                 "merged": module.merged,
-                "base_weight_shape": _linear_weight_shape(module.base),
+                "base_weight_shape": base_shape(path, module.base),
                 "base_bias_shape": None
                 if base_bias is None
                 else tuple(base_bias.shape),
@@ -1464,7 +1494,7 @@ def extract_lora_delta(
                 "train_base": module.train_base,
                 "mergeable": module.mergeable,
                 "merged": module.merged,
-                "base_weight_shape": _linear_weight_shape(module.base),
+                "base_weight_shape": base_shape(path, module.base),
                 "base_bias_shape": None
                 if base_bias is None
                 else tuple(base_bias.shape),
@@ -1513,11 +1543,14 @@ def _fold_delta(module: _AdditiveWrapper, method_name: str, *, merged: bool):
     linear = get_path(module, path)
     _common.require_linear_base(linear, method_name)
     weight = _linear_weight(linear)
-    delta = module.delta_weight().astype(weight.dtype)
+    # A wider adapter update can cancel the base even when the update alone
+    # would overflow or lose the residual in the storage dtype.
+    delta = module._merge_delta()
+    folded = weight + delta if merged else weight - delta
     updated = eqx.tree_at(
         lambda tree: get_path(tree, path).weight,
         module,
-        weight + delta if merged else weight - delta,
+        folded.astype(weight.dtype),
     )
     return _common.replace_fields(updated, merged=merged)
 
@@ -1533,8 +1566,17 @@ def load_lora_delta(base_model: PyTree, bundle: FineTuneBundle) -> PyTree:
     check_architecture_hash(base_model, bundle, "LoRA")
 
     updated = base_model
+    replacements = {}
+    prefixes: set[Path] = set()
     for entry in bundle.adapter_config["entries"]:
         path = str_to_path(entry["path"])
+        # A later entry may address a wrapper installed by a previous one.
+        # Apply pending changes before resolving either kind of overlap.
+        ancestors = tuple(path[:i] for i in range(len(path) + 1))
+        if path in prefixes or not replacements.keys().isdisjoint(ancestors):
+            updated = replace_at_paths(updated, replacements)
+            replacements.clear()
+            prefixes.clear()
         module = _bundle_get_path(updated, path, method_name="LoRA")
         if not _is_linear_like(module):
             raise FineTuneBundleError(
@@ -1564,6 +1606,7 @@ def load_lora_delta(base_model: PyTree, bundle: FineTuneBundle) -> PyTree:
                 gradient_mode=entry["gradient_mode"],
                 gram_ridge=float(entry["gram_ridge"]),
                 custom_vjp=bool(entry["custom_vjp"]),
+                dropout=float(entry.get("dropout", 0.0)),
                 train_base=bool(entry["train_base"]),
                 mergeable=bool(entry["mergeable"]),
                 key=jr.PRNGKey(0),
@@ -1665,11 +1708,10 @@ def load_lora_delta(base_model: PyTree, bundle: FineTuneBundle) -> PyTree:
             )
         if entry["merged"]:
             lora_module = lora_module.merge()
-        updated = eqx.tree_at(
-            lambda tree, p=path: get_path(tree, p), updated, lora_module
-        )
+        replacements[path] = lora_module
+        prefixes.update(ancestors)
 
-    return updated
+    return replace_at_paths(updated, replacements)
 
 
 def strip_lora(model: PyTree) -> PyTree:
@@ -1745,19 +1787,10 @@ def apply_lora_rank_pattern(
     unmasked; pass ``final=True`` to install the final persistent support mask.
     """
 
-    modules: dict[
-        str,
-        tuple[Path, LoRALinear | AdaLoRAModule, Literal["lora", "adalora"]],
-    ] = {
-        path_to_str(path): (path, module, "lora")
-        for path, module in iter_lora_modules(model)
+    modules = {
+        path_to_str(path): (path, module)
+        for path, module in (*iter_lora_modules(model), *iter_adalora_modules(model))
     }
-    modules.update(
-        {
-            path_to_str(path): (path, module, "adalora")
-            for path, module in iter_adalora_modules(model)
-        }
-    )
     if strict:
         unknown = sorted(set(rank_pattern) - set(modules))
         if unknown:
@@ -1766,14 +1799,15 @@ def apply_lora_rank_pattern(
                 f"{', '.join(unknown)}."
             )
 
-    updated = model
+    replacements: dict[Path, jax.Array | None] = {}
     for name, value in rank_pattern.items():
         if name not in modules:
             continue
-        path, module, _ = modules[name]
-        if isinstance(module, LoRALinear) and module.merged:
+        path, module = modules[name]
+        if module.merged:
+            method = "LoRA" if isinstance(module, LoRALinear) else "AdaLoRA"
             raise ValueError(
-                f"Cannot apply rank mask for merged LoRA module {name!r}; "
+                f"Cannot apply rank mask for merged {method} module {name!r}; "
                 "unmerge the module before changing rank masks."
             )
         mask = jnp.asarray(value, dtype=jnp.bool_)
@@ -1784,18 +1818,13 @@ def apply_lora_rank_pattern(
             raise ValueError(
                 f"Rank mask for {name!r} must have shape ({rank},), got {mask.shape}."
             )
-        replacement = (
-            _replace_lora_rank_mask(module, mask)
-            if isinstance(module, LoRALinear)
-            else _replace_adalora_support(module, mask, final=final)
-        )
-        updated = eqx.tree_at(
-            lambda tree, p=path: get_path(tree, p),
-            updated,
-            replacement,
-        )
-
-    return updated
+        # The mask leaves stay disjoint even when the wrappers are stacked.
+        if isinstance(module, LoRALinear):
+            replacements[(*path, "rank_mask")] = mask
+        else:
+            replacements[(*path, "singular")] = jnp.where(mask, module.singular, 0)
+            replacements[(*path, "final_mask")] = mask if final else None
+    return replace_at_paths(model, replacements)
 
 
 def architecture_hash(model: PyTree) -> str:
@@ -1829,13 +1858,25 @@ def check_architecture_hash(
         )
 
 
-def _target_linear_module_paths(
+def _whole_projection_paths(
     model: PyTree,
     target: TargetSpec,
+    method: str,
     *,
     tagger: Tagger | None,
 ) -> tuple[Path, ...]:
-    return _lora_targets(model, target, tagger=tagger).paths
+    targets = _lora_targets(model, target, tagger=tagger)
+    if (
+        target.target_kind == "projection_segment"
+        and _common.selected_qkv_segment_names(target)
+    ):
+        for path in targets.paths:
+            if targets.is_fused_qkv(path):
+                raise ValueError(
+                    f"{method} cannot select individual segments of the fused QKV projection "
+                    f"{path_to_str(path)!r}. Use LoRA for selected rows or target the whole projection."
+                )
+    return targets.paths
 
 
 def _lora_targets(
@@ -1851,12 +1892,12 @@ def _lora_targets(
         rewrites=("weight",),
         allow_empty=target.target_kind == "projection_segment",
     )
-    paths = set(targets.paths)
     if _common.target_mentions_qkv_segment(target):
-        paths.update(targets.fused_qkv)
-    if not paths and not target.allow_empty:
+        paths = set(targets.paths).union(targets.fused_qkv)
+        targets = replace(targets, paths=tuple(sorted(paths, key=path_to_str)))
+    if not targets.paths and not target.allow_empty:
         raise ValueError("TargetSpec resolved no LoRA linear modules.")
-    return replace(targets, paths=tuple(sorted(paths, key=path_to_str)))
+    return targets
 
 
 def _metadata_pairs(metadata: Any) -> tuple[tuple[str, str], ...]:
@@ -1917,81 +1958,134 @@ def _init_lora(
     return lora_A, lora_B
 
 
-def _pissa_prepare(
+def _place_lora_factors(
+    lora_A: jax.Array,
+    lora_B: jax.Array,
+    weight: object,
+) -> tuple[jax.Array, jax.Array]:
+    """Carry the logical input/output partitions through a replicated solve."""
+
+    if isinstance(weight, jax.Array):
+        sharding = jax.typeof(weight).sharding
+        if sharding.mesh.explicit_axes and any(sharding.spec):
+            row, col = sharding.spec
+            lora_A = jax.reshard(
+                lora_A, NamedSharding(sharding.mesh, PartitionSpec(None, col))
+            )
+            lora_B = jax.reshard(
+                lora_B, NamedSharding(sharding.mesh, PartitionSpec(row, None))
+            )
+    return lora_A, lora_B
+
+
+@jax.jit
+def _all_finite(arrays: PyTree) -> jax.Array:
+    flags = [jnp.all(jnp.isfinite(x)) for x in jax.tree.leaves(arrays)]
+    return jnp.all(jnp.stack(flags))
+
+
+def _finite_initialization[T](arrays: T, message: str) -> T:
+    finite = _all_finite(arrays)
+    if isinstance(finite, jax.core.Tracer):
+        return eqx.error_if(arrays, ~finite, message)
+    if not bool(finite):
+        raise ValueError(message)
+    return arrays
+
+
+def _pissa_init(
     base: eqx.Module,
     config: LoRAConfig,
-) -> tuple[
-    eqx.Module, jax.Array, jax.Array, jax.Array | None, tuple[tuple[str, str], ...]
-]:
-    if not isinstance(config, PiSSAConfig):
-        config = PiSSAConfig(
-            rank=config.rank,
-            alpha=config.alpha,
-            scaling=config.scaling,
-            dropout=config.dropout,
-            target=config.target,
-            train_base=config.train_base,
-            mergeable=config.mergeable,
-            fan_in_fan_out=config.fan_in_fan_out,
-            weight_layout=config.weight_layout,
-        )
-    if config.svd not in {"truncated", "exact", "full"}:
+    key: jax.Array,
+    segments: tuple[ProjectionSegment, ...],
+) -> tuple[jax.Array, jax.Array, bool, tuple[tuple[str, str], ...]]:
+    options = config if isinstance(config, PiSSAConfig) else PiSSAConfig()
+    if options.svd not in {"truncated", "exact", "full"}:
         raise ValueError("PiSSAConfig.svd must be 'truncated', 'exact', or 'full'.")
-    if config.niter < 0:
+    if options.niter < 0:
         raise ValueError("PiSSAConfig.niter must be non-negative.")
-    if config.residual_handling not in {"freeze_residual", "none"}:
+    if options.residual_handling not in {"freeze_residual", "none"}:
         raise ValueError(
             "PiSSAConfig.residual_handling must be 'freeze_residual' or 'none'."
         )
-    _require_dense_linear_weight(
+    weight = _require_dense_linear_weight(
         getattr(base, "weight", None),
         context=(
             "PiSSA initialization is not supported on quantized weights; use "
             "meristax.quantize.apply_loftq instead"
         ),
     )
+    logical_weight = weight.T if config.fan_in_fan_out else weight
+    matrix = _finite_initialization(
+        _solver_matrix(logical_weight), "PiSSA requires a finite base weight."
+    )
+    out_features = matrix.shape[0]
+    rows = None
+    if segments:
+        # Excluded K/Q/V rows must not consume any of the singular directions.
+        rows = jnp.concatenate([jnp.arange(s.start, s.stop) for s in segments])
+        matrix = matrix[rows]
+
+    rank = min(config.rank, *matrix.shape)
+    if rank < 1:
+        raise ValueError("PiSSA requires a positive rank and a non-empty weight.")
+    scaling = _scaling(config.scaling, config.alpha, rank)
+    if not math.isfinite(scaling) or scaling <= 0:
+        raise ValueError("PiSSA requires finite, positive LoRA scaling.")
+
+    # Half-precision SVD is unsupported on several backends. Round each
+    # factor once, after splitting the scaled singular values between A and B.
     try:
-        lora_A, lora_B = _pissa_init(
-            base,
-            config.rank,
-            scaling=_scaling(config.scaling, config.alpha, config.rank),
-            fan_in_fan_out=config.fan_in_fan_out,
-        )
-    except Exception:
-        if config.fallback_init != "kaiming_A_zero_B":
+        u, s, vh = jnp.linalg.svd(matrix, full_matrices=False)
+    except (np.linalg.LinAlgError, NotImplementedError) as error:
+        if options.fallback_init != "kaiming_A_zero_B":
             raise
+        warnings.warn(
+            f"PiSSA SVD failed ({error}). Using kaiming_A_zero_B initialization.",
+            RuntimeWarning,
+            stacklevel=5,
+        )
         lora_A, lora_B = _init_lora(
             base,
-            config.rank,
-            jr.PRNGKey(0),
+            rank,
+            key,
             fan_in_fan_out=config.fan_in_fan_out,
         )
-        metadata = _pissa_metadata(
-            config,
-            effective_rank=int(lora_A.shape[0]),
-            fallback=True,
-        )
-        return base, lora_A, lora_B, None, metadata
-    metadata = _pissa_metadata(
-        config,
-        effective_rank=int(lora_A.shape[0]),
-        fallback=False,
-    )
-    if config.residual_handling == "none":
-        return base, lora_A, lora_B, None, metadata
+        lora_A, lora_B = _place_lora_factors(lora_A, lora_B, logical_weight)
+        metadata = _pissa_metadata(options, effective_rank=rank, fallback=True)
+        return lora_A, lora_B, False, metadata
 
-    rank = int(lora_A.shape[0])
-    delta = (lora_B @ lora_A) * _scaling(config.scaling, config.alpha, rank)
-    if config.fan_in_fan_out:
-        delta = delta.T
-    weight = _linear_weight(base)
-    base_weight_delta = -delta.astype(weight.dtype)
-    residual_base = eqx.tree_at(
-        lambda linear: linear.weight,
-        base,
-        weight + base_weight_delta,
+    sqrt_s = jnp.sqrt(s[:rank] / scaling)
+    lora_B = (u[:, :rank] * sqrt_s[None, :]).astype(weight.dtype)
+    lora_A = (sqrt_s[:, None] * vh[:rank]).astype(weight.dtype)
+    # A failed SVD may return NaNs without raising. A successful solve may
+    # still overflow when storing the scaled factors in the weight dtype.
+    lora_A, lora_B = _finite_initialization(
+        (lora_A, lora_B),
+        f"PiSSA factors must be finite in {weight.dtype}. Check scaling or use a wider weight dtype.",
     )
-    return residual_base, lora_A, lora_B, base_weight_delta, metadata
+    if rows is not None:
+        lora_B = (
+            jnp.zeros((out_features, rank), dtype=weight.dtype).at[rows].set(lora_B)
+        )
+    lora_A, lora_B = _place_lora_factors(lora_A, lora_B, logical_weight)
+    metadata = _pissa_metadata(options, effective_rank=rank, fallback=False)
+    return lora_A, lora_B, options.residual_handling == "freeze_residual", metadata
+
+
+def _pissa_prepare(wrapper: LoRALinear) -> LoRALinear:
+    # Use the same active ranks, projection segments and scaling as merge.
+    delta = -wrapper.delta_weight()
+    residual = _finite_initialization(
+        wrapper.base.weight + delta,
+        "PiSSA residual must be finite. Use a wider weight dtype.",
+    )
+    return eqx.tree_at(
+        lambda m: (m.base.weight, m.base_weight_delta),
+        wrapper,
+        (residual, delta),
+        is_leaf=lambda x: x is None,
+    )
 
 
 def _pissa_metadata(
@@ -2003,30 +2097,18 @@ def _pissa_metadata(
     return (
         ("method", "pissa_fallback" if fallback else "pissa"),
         ("svd", config.svd),
-        ("svd_effective", "exact_dense_top_rank"),
+        ("svd_effective", "none" if fallback else "exact_dense_top_rank"),
         ("niter", str(config.niter)),
         ("rank", str(effective_rank)),
         ("residual_handling", config.residual_handling),
         ("fallback_init", config.fallback_init if fallback else "none"),
-        ("principal_product", "base_weight_delta = -scaling * B0 @ A0"),
+        (
+            "principal_product",
+            "none"
+            if fallback or config.residual_handling == "none"
+            else "base_weight_delta = -scaling * B0 @ A0",
+        ),
     )
-
-
-def _pissa_init(
-    base: eqx.Module,
-    rank: int,
-    *,
-    scaling: float,
-    fan_in_fan_out: bool = False,
-) -> tuple[jax.Array, jax.Array]:
-    weight = _linear_weight(base)
-    svd_weight = weight.T if fan_in_fan_out else weight
-    u, s, vh = jnp.linalg.svd(svd_weight, full_matrices=False)
-    rank = min(rank, s.shape[0])
-    sqrt_s = jnp.sqrt(s[:rank] / scaling).astype(weight.dtype)
-    lora_B = u[:, :rank].astype(weight.dtype) * sqrt_s[None, :]
-    lora_A = sqrt_s[:, None] * vh[:rank].astype(weight.dtype)
-    return lora_A, lora_B
 
 
 def _scaling(mode: ScalingMode, alpha: float, rank: int) -> float:
@@ -2050,8 +2132,7 @@ def _restore_base_weight(module: LoRALinear) -> eqx.Module:
     )
 
 
-def _rank_mask(config: LoRAConfig, dtype) -> jax.Array | None:
-    del dtype
+def _rank_mask(config: LoRAConfig, rank: int) -> jax.Array | None:
     if not isinstance(config, StaticRankMaskedLoRAConfig):
         return None
     if not config.min_rank <= config.target_rank <= config.max_rank:
@@ -2059,13 +2140,12 @@ def _rank_mask(config: LoRAConfig, dtype) -> jax.Array | None:
     if not config.min_rank <= config.initial_rank <= config.max_rank:
         raise ValueError("initial_rank must lie between min_rank and max_rank.")
     if config.rank_mask_init == "all_active":
-        active_rank = min(config.initial_rank, config.rank)
+        active_rank = config.initial_rank
     elif config.rank_mask_init == "target_rank":
-        active_rank = min(config.target_rank, config.rank)
+        active_rank = config.target_rank
     else:
         raise ValueError("rank_mask_init must be either 'all_active' or 'target_rank'.")
-    values = jnp.arange(config.rank) < active_rank
-    return values.astype(jnp.bool_)
+    return jnp.arange(rank) < active_rank
 
 
 def _init_lora_fa_A(
@@ -2094,93 +2174,42 @@ def _init_lora_fa_A(
     return q.T.astype(dtype)
 
 
-@jax.custom_vjp
-def _lora_fa_update_frozen(
-    A: jax.Array,
-    B: jax.Array,
-    x: jax.Array,
-    scaling: jax.Array,
-) -> jax.Array:
-    if x.ndim == 1:
-        return (B @ (A @ x)) * scaling
-    return ((x @ A.T) @ B.T) * scaling
-
-
-def _lora_fa_update_frozen_fwd(A, B, x, scaling):
-    if x.ndim == 1:
-        z = A @ x
-        return (B @ z) * scaling, (A, B, z, scaling)
-    z = x @ A.T
-    return (z @ B.T) * scaling, (A, B, z, scaling)
-
-
-def _lora_fa_update_frozen_bwd(residual, cotangent):
-    A, B, z, scaling = residual
-    grad_A = jnp.zeros_like(A)
-    if cotangent.ndim == 1:
-        grad_B = jnp.outer(cotangent, z) * scaling
-        grad_x = A.T @ (B.T @ cotangent) * scaling
-    else:
-        flat_c = cotangent.reshape(-1, cotangent.shape[-1])
-        flat_z = z.reshape(-1, z.shape[-1])
-        grad_B = (flat_c.T @ flat_z) * scaling
-        grad_x = ((cotangent @ B) @ A) * scaling
-    return grad_A, grad_B, grad_x, None
-
-
-_lora_fa_update_frozen.defvjp(
-    _lora_fa_update_frozen_fwd,
-    _lora_fa_update_frozen_bwd,
-)
+def _correct_fa_gradient(grad_b, correction, scaling):
+    # LoRA-FA, Algorithm 1. Keep the two divisions in at least FP32.
+    dtype = jnp.result_type(grad_b, correction, jnp.float32)
+    adjusted = jnp.matmul(
+        grad_b.astype(dtype), correction.astype(dtype), precision="highest"
+    )
+    return adjusted / scaling / scaling
 
 
 @jax.custom_vjp
-def _lora_fa_update_corrected(
-    A: jax.Array,
-    B: jax.Array,
-    x: jax.Array,
-    scaling: jax.Array,
-    correction_matrix: jax.Array,
-) -> jax.Array:
-    if x.ndim == 1:
-        return (B @ (A @ x)) * scaling
-    return ((x @ A.T) @ B.T) * scaling
+def _with_fa_gradient(b, correction, scaling):
+    """Correct only B's cotangent. Autodiff through frozen A needs no saved input."""
+    return b
 
 
-def _lora_fa_update_corrected_fwd(A, B, x, scaling, correction_matrix):
-    if x.ndim == 1:
-        z = A @ x
-        return (B @ z) * scaling, (A, B, z, scaling, correction_matrix)
-    z = x @ A.T
-    return (z @ B.T) * scaling, (A, B, z, scaling, correction_matrix)
+def _fa_forward(b, correction, scaling):
+    return b, (correction, scaling)
 
 
-def _lora_fa_update_corrected_bwd(residual, cotangent):
-    A, B, z, scaling, correction_matrix = residual
-    if cotangent.ndim == 1:
-        raw_grad_B = jnp.outer(cotangent, z) * scaling
-        grad_x = A.T @ (B.T @ cotangent) * scaling
-    else:
-        flat_c = cotangent.reshape(-1, cotangent.shape[-1])
-        flat_z = z.reshape(-1, z.shape[-1])
-        raw_grad_B = (flat_c.T @ flat_z) * scaling
-        grad_x = ((cotangent @ B) @ A) * scaling
-    grad_A = jnp.zeros_like(A)
-    grad_B = (raw_grad_B @ correction_matrix) / (scaling**2)
-    return grad_A, grad_B, grad_x, None, None
+def _fa_backward(saved, grad_b):
+    correction, scaling = saved
+    return _correct_fa_gradient(grad_b, correction, scaling), None, None
 
 
-_lora_fa_update_corrected.defvjp(
-    _lora_fa_update_corrected_fwd,
-    _lora_fa_update_corrected_bwd,
-)
+_with_fa_gradient.defvjp(_fa_forward, _fa_backward)
 
 
+@jax.default_matmul_precision("highest")
 def _lora_fa_correction_matrix(A: jax.Array, gram_ridge: float) -> jax.Array:
-    A32 = A.astype(jnp.float32)
-    gram = A32 @ A32.T
-    eye = jnp.eye(gram.shape[0], dtype=jnp.float32)
-    return jnp.linalg.solve(gram + gram_ridge * eye, eye).astype(A.dtype)
+    # Gaussian factors may have more rows than columns. Keep the regularized
+    # pseudoinverse in FP32 even for low-precision adapters.
+    a = A.astype(jnp.float32)
+    gram = a @ a.T
+    return jnp.linalg.pinv(
+        gram + gram_ridge * jnp.eye(gram.shape[0], dtype=gram.dtype), hermitian=True
+    )
 
 
 def _coefficient_dtype(name: str):
@@ -2225,82 +2254,100 @@ def _fourier_frequency_indices(
     return indices[unique_positions]
 
 
-def _eva_activation_statistics(
-    module_paths: tuple[Path, ...],
-    activation_artifacts: Mapping[str, jax.Array | CalibrationArtifact],
-    config: EVAInitializerConfig,
-) -> dict[str, jax.Array]:
-    names = tuple(path_to_str(path) for path in module_paths)
-    missing = sorted(set(names) - set(activation_artifacts))
-    if missing:
-        raise ValueError(f"Missing EVA activation artifacts for: {', '.join(missing)}.")
-    return {
-        name: _eva_statistics_array(name, activation_artifacts[name], config)
-        for name in names
-    }
+def _eva_observations(name: str, count: int, centered: bool) -> int:
+    # A full feature covariance also yields eigenvectors in the unobserved
+    # subspace. Apply the same rank limit as an economy SVD of the inputs.
+    if centered and count < 2:
+        raise ValueError(
+            f"Centering EVA activations for {name!r} requires at least two observations."
+        )
+    return count - int(centered)
 
 
-def _eva_statistics_array(
-    logical_id: str,
+def _eva_directions(
+    name: str,
     artifact: jax.Array | CalibrationArtifact,
     config: EVAInitializerConfig,
-) -> jax.Array:
+) -> tuple[np.ndarray, jax.Array]:
+    """Return normalized scores and the corresponding right singular vectors."""
+
     if isinstance(artifact, CalibrationArtifact):
-        _validate_eva_calibration_artifact(logical_id, artifact, config)
-        return _eva_statistics_payload_array(logical_id, artifact.statistics)
-    if config.calibration is not None:
+        _validate_eva_calibration_artifact(name, artifact, config)
+        statistics = artifact.statistics
+    elif config.calibration is not None:
         raise ValueError(
             "EVA calibration requires immutable CalibrationArtifact entries; "
-            f"got bare statistics for {logical_id!r}."
+            f"got bare statistics for {name!r}."
         )
-    return jnp.asarray(artifact)
+    else:
+        statistics = artifact
 
-
-def _eva_statistics_payload_array(logical_id: str, statistics: PyTree) -> jax.Array:
     if isinstance(statistics, Mapping):
-        if "activations" in statistics:
-            return jnp.asarray(statistics["activations"])
-        if "input_activations" in statistics:
-            return jnp.asarray(statistics["input_activations"])
-        if "right_singular_vectors" in statistics:
-            vh = jnp.asarray(statistics["right_singular_vectors"])
-            singular_values = statistics.get("singular_values")
-            return _svd_statistics_matrix(vh, singular_values)
-        if "vh" in statistics:
-            vh = jnp.asarray(statistics["vh"])
-            singular_values = statistics.get("singular_values")
-            return _svd_statistics_matrix(vh, singular_values)
-        if "covariance" in statistics:
-            return _covariance_statistics_factor(statistics["covariance"])
-        raise ValueError(
-            f"EVA calibration statistics for {logical_id!r} must include "
-            "'activations', 'input_activations', 'right_singular_vectors', or 'vh'."
+        activations = statistics.get("activations", statistics.get("input_activations"))
+        if activations is None:
+            scores, vh = _eva_precomputed_directions(
+                name, statistics, config.activation_centering
+            )
+            if isinstance(artifact, CalibrationArtifact):
+                limit = _eva_observations(
+                    name, artifact.sample_count, statistics.get("centered") is True
+                )
+                return scores[:limit], vh[:limit]
+            return scores, vh
+        statistics = activations
+
+    matrix = jnp.asarray(statistics)
+    if not matrix.ndim or not matrix.size:
+        raise ValueError(f"EVA activation matrix for {name!r} must be non-empty.")
+    matrix = _solver_matrix(matrix.reshape((-1, matrix.shape[-1])))
+    limit = _eva_observations(name, matrix.shape[0], config.activation_centering)
+    if config.activation_centering:
+        matrix = matrix - jnp.mean(matrix, axis=0, keepdims=True)
+    matrix = _finite_initialization(
+        matrix, f"EVA activations for {name!r} must be finite."
+    )
+    _, s, vh = jnp.linalg.svd(matrix, full_matrices=False)
+    return _svd_variance_ratios(name, vh, s)[:limit], vh[:limit]
+
+
+def _eva_precomputed_directions(
+    name: str,
+    statistics: Mapping[str, Any],
+    center: bool,
+) -> tuple[np.ndarray, jax.Array]:
+    # Centering applies to observations. It is meaningless on a stack of
+    # right singular vectors, and a truncated SVD cannot recover the mean.
+    if center and statistics.get("centered") is not True:
+        raise ValueError(f"EVA requires centered calibration statistics for {name!r}.")
+    directions = statistics.get("right_singular_vectors", statistics.get("vh"))
+    if directions is not None:
+        vh = jnp.asarray(directions)
+        ratios = _svd_variance_ratios(
+            name,
+            vh,
+            statistics.get("singular_values"),
+            statistics.get("total_variance"),
         )
-    return jnp.asarray(statistics)
+        return ratios, vh
+    if "covariance" not in statistics:
+        raise ValueError(
+            f"EVA calibration statistics for {name!r} must include activations, "
+            "an SVD, or a covariance matrix."
+        )
 
-
-def _covariance_statistics_factor(covariance: Any) -> jax.Array:
-    matrix = jnp.asarray(covariance, dtype=jnp.float32)
+    matrix = jnp.asarray(statistics["covariance"])
     if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
         raise ValueError("EVA activation covariance must be a square matrix.")
-    eigenvalues, eigenvectors = jnp.linalg.eigh(matrix)
-    order = jnp.argsort(eigenvalues)[::-1]
-    return (
-        jnp.sqrt(jnp.maximum(eigenvalues[order], 0))[:, None] * eigenvectors[:, order].T
+    matrix = _finite_initialization(
+        _solver_matrix(matrix), f"EVA covariance for {name!r} must be finite."
     )
-
-
-def _svd_statistics_matrix(
-    right_singular_vectors: jax.Array,
-    singular_values: Any | None,
-) -> jax.Array:
-    if singular_values is None:
-        return right_singular_vectors
-    singular_values = jnp.asarray(singular_values, dtype=jnp.float32)
-    count = min(int(right_singular_vectors.shape[0]), int(singular_values.shape[0]))
-    return singular_values[:count, None] * right_singular_vectors[:count].astype(
-        jnp.float32
-    )
+    values, vectors = jnp.linalg.eigh(matrix)
+    vh = vectors.T[::-1]
+    spectrum = np.asarray(values, dtype=np.float64)[::-1]
+    if spectrum.size and spectrum[-1] < -1e-5 * spectrum[0]:
+        raise ValueError(f"EVA covariance for {name!r} must be positive semidefinite.")
+    singular_values = np.sqrt(np.maximum(spectrum, 0))
+    return _svd_variance_ratios(name, vh, singular_values), vh
 
 
 def _validate_eva_calibration_artifact(
@@ -2382,120 +2429,49 @@ def _eva_artifact_metadata(
 
 
 def _eva_rank_allocation(
-    module_paths: tuple[Path, ...],
-    activation_artifacts: Mapping[str, jax.Array],
-    *,
-    rank_budget: int,
-    per_layer_min_rank: int,
-    per_layer_max_rank: int | None,
-    activation_centering: bool,
-) -> dict[str, int]:
-    if rank_budget < 1:
+    names: tuple[str, ...],
+    activation_artifacts: Mapping[str, jax.Array | CalibrationArtifact],
+    config: EVAInitializerConfig,
+) -> dict[str, jax.Array]:
+    """Select leading directions using the global budget and per-layer bounds."""
+
+    minimum = config.per_layer_min_rank
+    maximum = config.per_layer_max_rank
+    if config.rank_budget < 1:
         raise ValueError("EVA rank_budget must be >= 1.")
-    if per_layer_min_rank < 0:
+    if minimum < 0:
         raise ValueError("EVA per_layer_min_rank must be non-negative.")
-    names = tuple(path_to_str(path) for path in module_paths)
-    missing = sorted(set(names) - set(activation_artifacts))
-    if missing:
-        raise ValueError(f"Missing EVA activation artifacts for: {', '.join(missing)}.")
-    max_rank = rank_budget if per_layer_max_rank is None else per_layer_max_rank
-    if max_rank < 1:
-        raise ValueError("EVA per_layer_max_rank must be >= 1 when provided.")
-    allocation = {name: min(per_layer_min_rank, max_rank) for name in names}
-    remaining = rank_budget - sum(allocation.values())
+    if maximum is not None and maximum < max(1, minimum):
+        raise ValueError(
+            "EVA per_layer_max_rank must be positive and >= per_layer_min_rank."
+        )
+    remaining = config.rank_budget - len(names) * minimum
     if remaining < 0:
         raise ValueError(
             "EVA rank_budget is smaller than the requested per-layer minimum."
         )
-    scores: list[tuple[float, str, int]] = []
+    missing = sorted(set(names) - set(activation_artifacts))
+    if missing:
+        raise ValueError(f"Missing EVA activation artifacts for: {', '.join(missing)}.")
+
+    limit = min(minimum + remaining, maximum or config.rank_budget)
+    allocation = dict.fromkeys(names, minimum)
+    directions: dict[str, jax.Array] = {}
+    candidates = []
     for name in names:
-        activations = _activation_matrix(
-            activation_artifacts[name], center=activation_centering
-        )
-        _, s, _ = jnp.linalg.svd(activations.astype(jnp.float32), full_matrices=False)
-        width = int(s.shape[0])
-        for index in range(allocation[name], min(width, max_rank)):
-            scores.append((float(s[index] ** 2), name, index))
-    scores.sort(key=lambda item: (-item[0], item[1], item[2]))
-    for _, name, _ in scores[:remaining]:
+        ratios, vh = _eva_directions(name, activation_artifacts[name], config)
+        if len(ratios) < minimum:
+            raise ValueError(
+                f"EVA statistics for {name!r} cannot satisfy per_layer_min_rank={minimum}."
+            )
+        vh = _finite_initialization(vh, f"EVA directions for {name!r} must be finite.")
+        directions[name] = vh[:limit]
+        # Spectra are already sorted. Merge just the required prefix, breaking
+        # exact ties by logical ID, then by the original component order.
+        candidates.append(zip(-ratios[minimum:limit], repeat(name)))
+    for _, name in islice(merge(*candidates), remaining):
         allocation[name] += 1
-    return allocation
-
-
-def _activation_matrix(activations: jax.Array, *, center: bool) -> jax.Array:
-    matrix = jnp.asarray(activations)
-    if matrix.ndim == 1:
-        matrix = matrix[None, :]
-    matrix = matrix.reshape((-1, matrix.shape[-1]))
-    matrix = matrix.astype(jnp.float32)
-    if center:
-        matrix = matrix - jnp.mean(matrix, axis=0, keepdims=True)
-    return matrix
-
-
-def _eva_lora_A(
-    activations: jax.Array,
-    rank: int,
-    *,
-    dtype,
-    center: bool,
-    fallback_key: jax.Array,
-) -> jax.Array:
-    matrix = _activation_matrix(activations, center=center)
-    try:
-        _, _, vh = jnp.linalg.svd(matrix, full_matrices=False)
-        return vh[:rank].astype(dtype)
-    # Any SVD failure falls back to orthonormal rows, as peft/EGM.md documents.
-    except Exception:  # noqa: BLE001
-        return _init_lora_fa_A(
-            rank, int(matrix.shape[-1]), fallback_key, dtype, "orthonormal_rows"
-        )
-
-
-def _replace_lora_rank_mask(
-    module: LoRALinear,
-    rank_mask: jax.Array | None,
-) -> LoRALinear:
-    return module.__class__(
-        module.base,
-        rank=module.rank,
-        alpha=module.alpha,
-        scaling=module.scaling_mode,
-        dropout=module.dropout,
-        train_base=module.train_base,
-        mergeable=module.mergeable,
-        fan_in_fan_out=module.fan_in_fan_out,
-        key=jr.PRNGKey(0),
-        lora_A=module.lora_A,
-        lora_B=module.lora_B,
-        rank_mask=rank_mask,
-        base_weight_delta=module.base_weight_delta,
-        merged=module.merged,
-        projection_segments=module.projection_segments,
-        metadata=module.metadata,
-    )
-
-
-def _replace_adalora_support(
-    module: AdaLoRAModule,
-    rank_mask: jax.Array,
-    *,
-    final: bool,
-) -> AdaLoRAModule:
-    singular = jnp.where(rank_mask, module.singular, jnp.zeros_like(module.singular))
-    return AdaLoRAModule(
-        module.base,
-        rank=int(module.singular.shape[0]),
-        alpha=float(module.scaling * module.singular.shape[0]),
-        train_base=module.train_base,
-        mergeable=module.mergeable,
-        key=jr.PRNGKey(0),
-        P=module.P,
-        singular=singular,
-        Q=module.Q,
-        final_mask=rank_mask if final else None,
-        metadata=module.metadata,
-    )
+    return {name: vh[: allocation[name]] for name, vh in directions.items()}
 
 
 def lora_config_to_dict(config: LoRAConfig) -> dict[str, Any]:

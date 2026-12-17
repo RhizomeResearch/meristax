@@ -1,15 +1,20 @@
-"""Empirical hardware benchmark gates for low-precision compute.
+"""Empirical hardware benchmarks for low-precision compute.
 
-Gates:
-- ``--gate fp8_amax``: Measures the interleaved step-time delta
-  ``(t_current - t_fixed) / t_current`` between current-scaling
-  ``fp8_tensorwise`` and an otherwise-identical fixed-constant-scale FP8 pass
-  on ViT-L/14 or ViT-7B with cuDNN attention. Closes delayed scaling if ``< 5%``.
-- ``--gate fp8_delayed``: Conditional 3-GEMM delayed-scaling A/B comparison
-  against current-scaling ``fp8_tensorwise`` and BF16.
-- ``--gate conv1x1``: Measures ConvNeXt-Base / ConvNeXt-Large 1x1 convolutions
-  lowered via ``moveaxis + lignax.compute.linear + moveaxis`` against BF16 cuDNN
-  ``Conv2d`` (both forward-only and forward+backward).
+- ``--gate fp8_amax`` compares current tensorwise FP8 with an FP8 control
+  that fixes scales at one. This changes rounding and gives a timing
+  estimate for the cost of current scaling.
+- ``--gate fp8_delayed`` compares the three-product delayed prototype
+  against current tensorwise FP8 and BF16. Both FP8 arms pool mapped rows
+  before each tensorwise cast. Include the matching Lignax
+  checkout's ``benchmarks`` directory on PYTHONPATH. Missing observations,
+  clipping and nonfinite outputs invalidate a run.
+- ``--gate conv1x1`` compares eligible ConvNeXt 1×1 projections implemented
+  via ``moveaxis`` and ``lignax.compute.linear`` with BF16 cuDNN convolutions.
+  Stochastic backward passes use a fresh key per update and projection.
+
+Both FP8 gates use cuDNN attention and share one donated training trajectory.
+Use them for timing only. The historical ``vit_7b`` CLI name selects 40 blocks
+of width 4096 with 8.06 billion parameters at 224 px.
 """
 
 from __future__ import annotations
@@ -20,279 +25,41 @@ import functools
 import json
 import statistics
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, ClassVar
 
 import equinox as eqx
 import jax
-import jax.core
-import jax.extend.core
-import jax.interpreters.ad as jax_ad
-import jax.interpreters.batching as jax_batching
-import jax.interpreters.mlir as jax_mlir
 import jax.numpy as jnp
 import jax.random as jr
 import jax.tree_util as jtu
 import lignax
 import lignax.compute as lc
+import numpy as np
 import optax
 
 import meristax.quantize as mxq
-from meristax.core.layers import with_attention_implementation
-from meristax.vision.models import (
-    VisionTransformer,
-    convnext_base,
-    convnext_large,
-    dinov2_vitl14_reg,
-)
-
-_E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
-_E5M2_MAX = float(jnp.finfo(jnp.float8_e5m2).max)
-
-_emit_amax_p = jax.extend.core.Primitive("bench_emit_amax")
-_emit_amax_p.def_impl(lambda x, *, slot: x)
-_emit_amax_p.def_abstract_eval(
-    lambda x, *, slot: jax.core.ShapedArray(x.shape, x.dtype)
-)
-jax_mlir.register_lowering(_emit_amax_p, lambda ctx, x, *, slot: [x])
+from meristax.core.layers import ComputeLinear, with_attention_implementation
+from meristax.vision.models.convnext import convnext_base, convnext_large
+from meristax.vision.models.vit import VisionTransformer, dinov2_vitl14_reg
 
 
-def _emit_amax_batch(args, dims, *, slot):
-    (x,) = args
-    (d,) = dims
-    val = jnp.max(x, axis=d) if d is not None else x
-    return _emit_amax_p.bind(val, slot=slot), None
+class _ObservedLinear(eqx.Module):
+    """Keep regular ComputeLinear dispatch under a per-projection scope."""
 
-
-jax_batching.primitive_batchers[_emit_amax_p] = _emit_amax_batch
-jax_ad.primitive_jvps[_emit_amax_p] = lambda primals, tangents, *, slot: (
-    _emit_amax_p.bind(primals[0], slot=slot),
-    jax_ad.Zero.from_primal_value(primals[0]),
-)
-
-
-def _qfp8(arr: jax.Array, scale: jax.Array, max_val: float, dtype: Any) -> jax.Array:
-    return jnp.clip(arr.astype(jnp.float32) / scale, -max_val, max_val).astype(dtype)
-
-
-def _dfp8_fprop_impl(x, w, sx, sw):
-    xq = _qfp8(x, sx, _E4M3_MAX, jnp.float8_e4m3fn)
-    wq = _qfp8(w, sw, _E4M3_MAX, jnp.float8_e4m3fn)
-    y = jax.lax.dot_general(
-        xq, wq, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
-    )
-    return (y * (sx * sw)).astype(x.dtype)
-
-
-def _dfp8_dgrad_impl(ct, w, sdy, sw):
-    cq = _qfp8(ct, sdy, _E5M2_MAX, jnp.float8_e5m2)
-    wq = _qfp8(w, sw, _E4M3_MAX, jnp.float8_e4m3fn)
-    dx = jax.lax.dot_general(
-        cq, wq, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
-    )
-    return (dx * (sdy * sw)).astype(ct.dtype)
-
-
-def _dfp8_wgrad_impl(ct, x, sdy, sx):
-    cq = _qfp8(ct, sdy, _E5M2_MAX, jnp.float8_e5m2)
-    xq = _qfp8(x, sx, _E4M3_MAX, jnp.float8_e4m3fn)
-    dw = jax.lax.dot_general(
-        cq, xq, (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
-    )
-    return (dw * (sdy * sx)).astype(ct.dtype)
-
-
-def _coalesce_first_batch(prim, args, dims, out_dim, **params):
-    first, *rest = args
-    first_d, *rest_d = dims
-    assert all(d is None for d in rest_d)
-    if first_d is None:
-        return prim.bind(first, *rest, **params), None
-    first_m = jnp.moveaxis(first, first_d, 0)
-    b, m, k = first_m.shape
-    y = prim.bind(first_m.reshape(b * m, k), *rest, **params)
-    return y.reshape(b, m, out_dim), 0
-
-
-_dfp8_fprop_p = jax.extend.core.Primitive("bench_dfp8_fprop")
-_dfp8_fprop_p.def_impl(_dfp8_fprop_impl)
-_dfp8_fprop_p.def_abstract_eval(
-    lambda x, w, sx, sw: jax.core.ShapedArray((x.shape[0], w.shape[0]), x.dtype)
-)
-jax_mlir.register_lowering(
-    _dfp8_fprop_p, jax_mlir.lower_fun(_dfp8_fprop_impl, multiple_results=False)
-)
-jax_batching.primitive_batchers[_dfp8_fprop_p] = lambda args, dims: (
-    _coalesce_first_batch(_dfp8_fprop_p, args, dims, args[1].shape[0])
-)
-
-_dfp8_dgrad_exec_p = jax.extend.core.Primitive("bench_dfp8_dgrad_exec")
-_dfp8_dgrad_exec_p.def_impl(_dfp8_dgrad_impl)
-_dfp8_dgrad_exec_p.def_abstract_eval(
-    lambda ct, w, sdy, sw: jax.core.ShapedArray((ct.shape[0], w.shape[1]), ct.dtype)
-)
-jax_mlir.register_lowering(
-    _dfp8_dgrad_exec_p, jax_mlir.lower_fun(_dfp8_dgrad_impl, multiple_results=False)
-)
-
-_dfp8_wgrad_exec_p = jax.extend.core.Primitive("bench_dfp8_wgrad_exec")
-_dfp8_wgrad_exec_p.def_impl(_dfp8_wgrad_impl)
-_dfp8_wgrad_exec_p.def_abstract_eval(
-    lambda ct, x, sdy, sx: jax.core.ShapedArray((ct.shape[1], x.shape[1]), ct.dtype)
-)
-jax_mlir.register_lowering(
-    _dfp8_wgrad_exec_p, jax_mlir.lower_fun(_dfp8_wgrad_impl, multiple_results=False)
-)
-
-_dfp8_dgrad_adj_p = jax.extend.core.Primitive("bench_dfp8_dgrad_adj")
-_dfp8_dgrad_adj_p.def_abstract_eval(
-    lambda tx, w, sdy, sw, *, slot: jax.core.ShapedArray(
-        (tx.shape[0], w.shape[0]), tx.dtype
-    )
-)
-
-
-def _dfp8_dgrad_adj_transpose(ct, tx, w, sdy, sw, *, slot):
-    if type(ct) is jax_ad.Zero:
-        return jax_ad.Zero.from_primal_value(tx), None, None, None
-    _ = _emit_amax_p.bind(jnp.max(jnp.abs(ct.astype(jnp.float32))), slot=3 * slot + 2)
-    dx = _dfp8_dgrad_exec_p.bind(ct, w, sdy, sw)
-    return dx, None, None, None
-
-
-jax_batching.primitive_batchers[_dfp8_dgrad_adj_p] = lambda args, dims, *, slot: (
-    _coalesce_first_batch(_dfp8_dgrad_adj_p, args, dims, args[1].shape[0], slot=slot)
-)
-jax_ad.primitive_transposes[_dfp8_dgrad_adj_p] = _dfp8_dgrad_adj_transpose
-
-_dfp8_wgrad_adj_p = jax.extend.core.Primitive("bench_dfp8_wgrad_adj")
-_dfp8_wgrad_adj_p.def_abstract_eval(
-    lambda x, tw, sdy, sx: jax.core.ShapedArray((x.shape[0], tw.shape[0]), x.dtype)
-)
-
-
-def _dfp8_wgrad_adj_transpose(ct, x, tw, sdy, sx):
-    if type(ct) is jax_ad.Zero:
-        return None, jax_ad.Zero.from_primal_value(tw), None, None
-    dw = _dfp8_wgrad_exec_p.bind(ct, x, sdy, sx)
-    return None, dw, None, None
-
-
-jax_batching.primitive_batchers[_dfp8_wgrad_adj_p] = lambda args, dims: (
-    _coalesce_first_batch(_dfp8_wgrad_adj_p, args, dims, args[1].shape[0])
-)
-jax_ad.primitive_transposes[_dfp8_wgrad_adj_p] = _dfp8_wgrad_adj_transpose
-
-
-@functools.partial(jax.custom_jvp, nondiff_argnums=(5,))
-def _delayed_fp8_matmul(
-    x: jax.Array,
-    w: jax.Array,
-    sx: jax.Array,
-    sw: jax.Array,
-    sdy: jax.Array,
-    slot: int,
-) -> jax.Array:
-    del sdy
-    x_2d = x.reshape(-1, x.shape[-1])
-    _ = _emit_amax_p.bind(jnp.max(jnp.abs(x_2d.astype(jnp.float32))), slot=3 * slot)
-    _ = _emit_amax_p.bind(jnp.max(jnp.abs(w.astype(jnp.float32))), slot=3 * slot + 1)
-    y_2d = _dfp8_fprop_p.bind(x_2d, w, sx, sw)
-    return y_2d.reshape(*x.shape[:-1], w.shape[0])
-
-
-@_delayed_fp8_matmul.defjvp
-def _delayed_fp8_matmul_jvp(slot: int, primals, tangents):
-    x, w, sx, sw, sdy = primals
-    tx, tw, _, _, _ = tangents
-    x_2d = x.reshape(-1, x.shape[-1])
-    _ = _emit_amax_p.bind(
-        jax.lax.stop_gradient(jnp.max(jnp.abs(x_2d.astype(jnp.float32)))),
-        slot=3 * slot,
-    )
-    _ = _emit_amax_p.bind(
-        jax.lax.stop_gradient(jnp.max(jnp.abs(w.astype(jnp.float32)))),
-        slot=3 * slot + 1,
-    )
-    y_2d = _dfp8_fprop_p.bind(x_2d, w, sx, sw)
-    ty_2d = None
-    if type(tx) is not jax.custom_derivatives.SymbolicZero:
-        ty_2d = _dfp8_dgrad_adj_p.bind(
-            tx.reshape(-1, tx.shape[-1]), w, sdy, sw, slot=slot
-        )
-    if type(tw) is not jax.custom_derivatives.SymbolicZero:
-        tw_out = _dfp8_wgrad_adj_p.bind(x_2d, tw, sdy, sx)
-        ty_2d = tw_out if ty_2d is None else (ty_2d + tw_out)
-    out_shape = (*x.shape[:-1], w.shape[0])
-    if ty_2d is None:
-        return y_2d.reshape(out_shape), jnp.zeros(out_shape, dtype=y_2d.dtype)
-    return y_2d.reshape(out_shape), ty_2d.reshape(out_shape)
-
-
-_ACTIVE_DELAYED_SCALES: list[jax.Array] = []
-
-
-class _BenchDelayedFp8Linear(eqx.Module):
-    """Benchmark-only 3-GEMM delayed-scaling FP8 linear with batched dispatch."""
-
-    _is_batched_dispatch: ClassVar[bool] = True
     _needs_key: ClassVar[bool] = False
-    weight: jax.Array
-    bias: jax.Array | None
+    layer: ComputeLinear
     slot: int = eqx.field(static=True)
 
-    def _call_batched(
-        self,
-        x: jax.Array,
-        *,
-        key: Any = None,
-        inference: bool | None = None,
-        site: int | None = 0,
-        flatten_leading: bool = False,
-    ) -> jax.Array:
-        del key, inference, site, flatten_leading
-        scales = _ACTIVE_DELAYED_SCALES[-1]
-        base = 3 * self.slot
-        y = _delayed_fp8_matmul(
-            x,
-            self.weight,
-            scales[base],
-            scales[base + 1],
-            scales[base + 2],
-            self.slot,
-        )
-        if self.bias is not None:
-            y = y + self.bias.astype(y.dtype)
-        return y
+    def _call_batched(self, x, **kwargs):
+        from fp8_observation import site
 
-    def __call__(
-        self,
-        x: jax.Array,
-        *,
-        key: Any = None,
-        inference: bool | None = None,
-    ) -> jax.Array:
-        return self._call_batched(x, key=key, inference=inference)
+        with site(self.slot):
+            return self.layer._call_batched(x, **kwargs)
 
-
-def _harvest_emitted_amaxes(
-    closed_jaxpr: jax.extend.core.ClosedJaxpr,
-    n_slots: int,
-) -> jax.extend.core.ClosedJaxpr:
-    """Append all ``_emit_amax_p`` outputs (sorted by slot) to a ClosedJaxpr."""
-    jaxpr = closed_jaxpr.jaxpr
-    slot_vars: dict[int, Any] = {}
-    for eqn in jaxpr.eqns:
-        if eqn.primitive is _emit_amax_p:
-            slot_vars[int(eqn.params["slot"])] = eqn.outvars[0]
-    if len(slot_vars) != n_slots:
-        raise RuntimeError(
-            f"Expected {n_slots} emitted amax slots, harvested {len(slot_vars)}."
-        )
-    extra_outvars = [slot_vars[i] for i in range(n_slots)]
-    new_jaxpr = jaxpr.replace(outvars=[*jaxpr.outvars, *extra_outvars])
-    return closed_jaxpr.replace(jaxpr=new_jaxpr)
+    def __call__(self, x, **kwargs):
+        return self._call_batched(x, **kwargs)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -307,15 +74,14 @@ class _FixedScaleFp8Quantizer:
     def quantize_operand(
         self, x_canon: jax.Array, *, key: Any, ctx: Any
     ) -> lignax.QArray:
-        del key, ctx
+        del key
         layout = self.encoding.layout(
             tuple(int(d) for d in x_canon.shape),
             str(jnp.dtype(x_canon.dtype)),
             packed=False,
         )
         scale = jnp.full(layout.scale.shape, self.scale_value, dtype=layout.scale.dtype)
-        fmt_dtype = jnp.dtype(self.encoding.format.native_dtype)
-        codes = (x_canon.astype(jnp.float32) / scale).astype(fmt_dtype)
+        codes = ctx.quantize(x_canon.astype(jnp.float32) / scale, self.encoding.format)
         return lignax.QArray.from_parts(
             codes,
             scale,
@@ -349,8 +115,7 @@ class _BenchConv1x1(eqx.Module):
 
     weight: jax.Array
     bias: jax.Array | None
-    policy: Any = eqx.field(static=True)
-    backend: str = eqx.field(static=True)
+    policy: lc.Policy = eqx.field(static=True)
     require_hardware: bool = eqx.field(static=True)
     quant_key: jax.Array | None = None
 
@@ -360,7 +125,6 @@ class _BenchConv1x1(eqx.Module):
         conv: eqx.nn.Conv2d,
         policy: lc.Policy,
         *,
-        backend: str = "native",
         require_hardware: bool = True,
     ) -> _BenchConv1x1:
         w = conv.weight.reshape(conv.out_channels, conv.in_channels)
@@ -369,7 +133,6 @@ class _BenchConv1x1(eqx.Module):
             weight=w,
             bias=b,
             policy=policy,
-            backend=backend,
             require_hardware=require_hardware,
         )
 
@@ -382,7 +145,6 @@ class _BenchConv1x1(eqx.Module):
             self.bias,
             policy=self.policy,
             key=self.quant_key,
-            backend=self.backend,
             require_hardware=self.require_hardware,
             vmap_axes="coalesce",
         )
@@ -401,7 +163,7 @@ def _cast_bf16(tree: Any) -> Any:
 
 
 class _RematBlock(eqx.Module):
-    """Thin activation-checkpointing wrapper for 7B-scale transformer blocks."""
+    """Checkpoint one transformer block to bound activation memory."""
 
     block: eqx.Module
 
@@ -428,18 +190,10 @@ def _build_vit(model_name: str, *, img_size: int, key: jax.Array) -> eqx.Module:
             num_classes=1000,
             key=key,
         )
-        # Checkpoint every transformer block so 7B fits comfortably on 80 GB H100.
         model = eqx.tree_at(
-            lambda m: m.blocks,
+            lambda m: tuple(chunk.blocks for chunk in m.blocks),
             model,
-            tuple(
-                eqx.tree_at(
-                    lambda c: c.blocks,
-                    chunk,
-                    tuple(_RematBlock(blk) for blk in chunk.blocks),
-                )
-                for chunk in model.blocks
-            ),
+            replace_fn=lambda blocks: tuple(_RematBlock(block) for block in blocks),
         )
     else:
         raise ValueError(f"Unknown ViT benchmark model {model_name!r}.")
@@ -459,7 +213,9 @@ def _build_convnext(model_name: str, *, key: jax.Array) -> eqx.Module:
 
 def _replace_conv1x1(
     model: eqx.Module, policy: lc.Policy, *, require_hardware: bool = True
-) -> eqx.Module:
+) -> tuple[eqx.Module, int]:
+    count = 0
+
     def _is_pwconv(node: Any) -> bool:
         return (
             isinstance(node, eqx.nn.Conv2d)
@@ -470,42 +226,54 @@ def _replace_conv1x1(
         )
 
     def _convert(node: Any) -> Any:
+        nonlocal count
         if _is_pwconv(node):
+            count += 1
             return _BenchConv1x1.from_conv2d(
-                node, policy, backend="native", require_hardware=require_hardware
+                node, policy, require_hardware=require_hardware
             )
         return node
 
-    replaced = jtu.tree_map(_convert, model, is_leaf=_is_pwconv)
-    if policy.requires_key:
-        idx = 0
+    converted = jtu.tree_map(_convert, model, is_leaf=_is_pwconv)
+    if not count:
+        raise ValueError("No eligible pointwise convolutions in this model.")
+    return converted, count
 
-        def _bind(node: Any) -> Any:
-            nonlocal idx
-            if isinstance(node, _BenchConv1x1):
-                k = jr.fold_in(jr.PRNGKey(0), idx)
-                idx += 1
-                return eqx.tree_at(
-                    lambda m: m.quant_key, node, k, is_leaf=lambda x: x is None
-                )
+
+def _bind_conv_keys(model: eqx.Module, key: jax.Array) -> eqx.Module:
+    # A key captured by the training closure lets XLA precompute random
+    # bits. Each projection needs a fresh draw on every measured update.
+    index = 0
+
+    def assign(node):
+        nonlocal index
+        if not isinstance(node, _BenchConv1x1):
             return node
+        site_key = jr.fold_in(key, index)
+        index += 1
+        return dataclasses.replace(node, quant_key=site_key)
 
-        replaced = jtu.tree_map(
-            _bind, replaced, is_leaf=lambda n: isinstance(n, _BenchConv1x1)
-        )
-    return replaced
+    return jtu.tree_map(assign, model, is_leaf=lambda n: isinstance(n, _BenchConv1x1))
 
 
 def _interleaved_benchmark(
-    runners: dict[str, Callable[[], Any]],
+    runners: Mapping[str, Callable[[], jax.Array]],
     *,
     warmup: int,
     steps: int,
 ) -> dict[str, tuple[float, float]]:
     """Run interleaved warmup + timed steps with jax.block_until_ready."""
+
+    def validate(name, output):
+        # Validate forward logits as well as scalar losses outside the timed interval.
+        if not np.all(np.isfinite(jax.device_get(output))):
+            raise FloatingPointError(
+                f"{name} produced non-finite output or exceeded the observed range."
+            )
+
     for _ in range(warmup):
-        for fn in runners.values():
-            jax.block_until_ready(fn())
+        for name, run in runners.items():
+            validate(name, jax.block_until_ready(run()))
 
     timings_ms: dict[str, list[float]] = {name: [] for name in runners}
     names = list(runners.keys())
@@ -517,6 +285,7 @@ def _interleaved_benchmark(
             out = runners[name]()
             jax.block_until_ready(out)
             t1 = time.perf_counter()
+            validate(name, out)
             timings_ms[name].append((t1 - t0) * 1000.0)
 
     summary: dict[str, tuple[float, float]] = {}
@@ -527,297 +296,175 @@ def _interleaved_benchmark(
     return summary
 
 
-def _make_train_step(model: eqx.Module, batch_x: jax.Array, batch_y: jax.Array):
-    params, static = eqx.partition(model, eqx.is_inexact_array)
-    tx = optax.adamw(1e-4)
-    opt_state = tx.init(params)
-
-    @jax.jit
-    def _step(p, s):
-        def _loss(pp):
-            m = eqx.combine(pp, static)
-            logits = jax.vmap(lambda img: m(img, inference=True))(batch_x)
-            return optax.softmax_cross_entropy_with_integer_labels(
-                logits.astype(jnp.float32), batch_y
-            ).mean()
-
-        loss, grads = jax.value_and_grad(_loss)(p)
-        updates, new_s = tx.update(grads, s, p)
-        new_p = optax.apply_updates(p, updates)
-        return new_p, new_s, loss
-
-    state_box = [params, opt_state]
-
-    def _run():
-        p, s, loss = _step(state_box[0], state_box[1])
-        state_box[0] = p
-        state_box[1] = s
-        return loss
-
-    return _run
+def _predict(model, batch_x):
+    return jax.vmap(lambda img: model(img, inference=True))(batch_x)
 
 
-def _make_shared_train_runners(
-    models: dict[str, eqx.Module],
-    batch_x: jax.Array,
-    batch_y: jax.Array,
-) -> tuple[dict[str, Callable[[], Any]], list[Any], optax.GradientTransformation]:
-    """Build interleaved train-step runners sharing one donated (leaves, opt_state).
+def _labelled_loss(model, batch_x, batch_y):
+    logits = _predict(model, batch_x)
+    return optax.softmax_cross_entropy_with_integer_labels(
+        logits.astype(jnp.float32), batch_y
+    ).mean()
 
-    All models must share identical trainable leaf shapes and order (guaranteed
-    between plain ``eqx.nn.Linear`` and ``ComputeLinear`` variants), keeping peak
-    VRAM at 1x model+optimizer footprint so 7B benchmarks fit on a single 80 GB GPU.
+
+def _fp8_gradients(loss, params, n_layers, *, delayed, history_len=16):
+    from fp8_observation import observed_value_and_grad, seed_amax
+
+    observe = observed_value_and_grad(loss, n_layers, shared_amax=True)
+    if not delayed:
+        # Keep the regular current-scale product and discard diagnostic
+        # peaks at trace time. Only the delayed arm needs history.
+        def current(p, _):
+            (value, grads), _ = observe(p)
+            return value, grads, None
+
+        return current, None
+
+    seed = seed_amax(loss, n_layers, params)
+    history = jnp.broadcast_to(seed[..., None], (*seed.shape, history_len))
+
+    def evaluate(p, state):
+        hist, reference = state
+        (value, grads), (peaks, seen, failed) = observe(p, reference=reference)
+        # A clipped run cannot qualify a speedup. The recovery experiment
+        # in delayed_fp8.py exercises window rejection and retries.
+        valid = jnp.all(seen & jnp.isfinite(peaks) & ~failed)
+        updated = jnp.concatenate((hist[..., 1:], peaks[..., None]), axis=-1)
+        high = jnp.max(updated, axis=-1)
+        ref = jnp.where(high > 0, high, reference)
+        return jnp.where(valid, value, jnp.nan), grads, (updated, ref)
+
+    return evaluate, (history, seed)
+
+
+def _train_runner(
+    model, batch_x, batch_y, *, shared=None, n_layers=0, delayed=False, quant_key=None
+) -> Callable[[], jax.Array]:
+    """Share a donated trajectory across ViT timing arms to fit the larger model.
+
+    ConvNeXt variants reshape their parameters and use independent optimizers.
+    Timings measure cost only, never relative quality or convergence.
     """
-    first_model = next(iter(models.values()))
-    first_params, _ = eqx.partition(first_model, eqx.is_inexact_array)
-    shared_leaves, _ = jtu.tree_flatten(first_params)
+    params, static = eqx.partition(model, eqx.is_inexact_array)
+    leaves, structure = jtu.tree_flatten(params)
+    if shared is None:
+        tx = optax.adamw(1e-4)
+        state = [leaves, tx.init(leaves)]
+        donate = ()
+    else:
+        tx, state = shared
+        if not all(a is b for a, b in zip(leaves, state[0], strict=True)):
+            raise ValueError("ViT variants must share the same parameters in order.")
+        donate = (0, 1, 2)
+
+    def loss(p, key=None):
+        current = eqx.combine(structure.unflatten(p), static)
+        if key is not None:
+            current = _bind_conv_keys(current, key)
+        return _labelled_loss(current, batch_x, batch_y)
+
+    if n_layers:
+        evaluate, aux_state = _fp8_gradients(loss, leaves, n_layers, delayed=delayed)
+    else:
+        aux_state = quant_key
+        value_grad = jax.value_and_grad(loss)
+
+        def evaluate(p, rng):
+            rng, key = jr.split(rng) if rng is not None else (None, None)
+            value, grads = value_grad(p, key)
+            return value, grads, rng
+
+    @functools.partial(jax.jit, donate_argnums=donate)
+    def step(p, opt_state, aux):
+        value, grads, aux = evaluate(p, aux)
+        updates, opt_state = tx.update(grads, opt_state, p)
+        return optax.apply_updates(p, updates), opt_state, aux, value
+
+    def run():
+        nonlocal aux_state
+        state[0], state[1], aux_state, value = step(*state, aux_state)
+        return value
+
+    return run
+
+
+def _tag_linears(model: eqx.Module) -> tuple[eqx.Module, int]:
+    """Track all three product roles for each planned projection."""
+    count = 0
+
+    def tag(module):
+        nonlocal count
+        if isinstance(module, ComputeLinear):
+            module = _ObservedLinear(module, count)
+            count += 1
+        return module
+
+    tagged = jtu.tree_map(tag, model, is_leaf=lambda m: isinstance(m, ComputeLinear))
+    if not count:
+        raise ValueError("No linears to observe")
+    return tagged, count
+
+
+def _run_fp8_gate(args: argparse.Namespace) -> list[dict[str, Any]]:
+    model = _build_vit(args.model, img_size=args.img_size, key=jr.PRNGKey(0))
+    batch_x = jr.normal(
+        jr.PRNGKey(1),
+        (args.batch_size, 3, args.img_size, args.img_size),
+        dtype=jnp.bfloat16,
+    )
+    batch_y = jnp.arange(args.batch_size, dtype=jnp.int32) % 1000
+    plan = mxq.compute_plan(model, lc.presets.fp8_tensorwise)
+    current = mxq.prepare_compute(model, plan, require_hardware=True)
+    leaves = jtu.tree_leaves(eqx.filter(model, eqx.is_inexact_array))
+    parameter_count = sum(x.size for x in leaves)
     tx = optax.adamw(1e-6)
-    shared_opt_state = tx.init(shared_leaves)
-    state_box: list[Any] = [shared_leaves, shared_opt_state]
-
-    runners: dict[str, Callable[[], Any]] = {}
-    for name, model in models.items():
-        params, static = eqx.partition(model, eqx.is_inexact_array)
-        leaves, treedef = jtu.tree_flatten(params)
-        if [a.shape for a in leaves] != [a.shape for a in shared_leaves]:
-            raise ValueError(
-                f"Model {name!r} trainable leaf shapes do not match baseline."
-            )
-
-        @functools.partial(jax.jit, donate_argnums=(0, 1))
-        def _step(
-            p_leaves,
-            s,
-            *,
-            _treedef=treedef,
-            _static=static,
-        ):
-            def _loss(pl):
-                p_tree = jtu.tree_unflatten(_treedef, pl)
-                m = eqx.combine(p_tree, _static)
-                logits = jax.vmap(lambda img: m(img, inference=True))(batch_x)
-                return optax.softmax_cross_entropy_with_integer_labels(
-                    logits.astype(jnp.float32), batch_y
-                ).mean()
-
-            loss, grads = jax.value_and_grad(_loss)(p_leaves)
-            updates, new_s = tx.update(grads, s, p_leaves)
-            new_p = optax.apply_updates(p_leaves, updates)
-            return new_p, new_s, loss
-
-        def _run(_fn=_step):
-            p, s, loss = _fn(state_box[0], state_box[1])
-            state_box[0] = p
-            state_box[1] = s
-            return loss
-
-        runners[name] = _run
-    return runners, state_box, tx
-
-
-def _run_fp8_amax_gate(args: argparse.Namespace) -> list[dict[str, Any]]:
-    key = jr.PRNGKey(0)
-    bf16_model = _build_vit(args.model, img_size=args.img_size, key=key)
-    batch_x = jr.normal(
-        jr.PRNGKey(1),
-        (args.batch_size, 3, args.img_size, args.img_size),
-        dtype=jnp.bfloat16,
+    train = functools.partial(
+        _train_runner,
+        batch_x=batch_x,
+        batch_y=batch_y,
+        shared=(tx, [leaves, tx.init(leaves)]),
     )
-    batch_y = jnp.arange(args.batch_size, dtype=jnp.int32) % 1000
+    runners = {"bf16": train(model)}
+    if args.gate == "fp8_amax":
+        runners["fp8_tensorwise_current"] = train(current)
+        variant = "fp8_tensorwise_fixed"
+        metric = "amax_overhead_pct"
+        fixed = mxq.prepare_compute(
+            model, _fixed_fp8_tensorwise_policy(), require_hardware=True
+        )
+        runners[variant] = train(fixed)
+    else:
+        variant = "fp8_delayed"
+        metric = "delayed_vs_current_pct"
+        current, n_layers = _tag_linears(current)
+        delayed, n_delayed = _tag_linears(mxq.prepare_compute(model, plan))
+        if n_layers != n_delayed or n_layers != len(plan.sites):
+            raise ValueError("Both FP8 arms must observe every planned projection")
+        runners["fp8_tensorwise_current"] = train(current, n_layers=n_layers)
+        runners[variant] = train(delayed, n_layers=n_layers, delayed=True)
 
-    curr_plan = mxq.compute_plan(bf16_model, lc.presets.fp8_tensorwise)
-    curr_model = mxq.prepare_compute(
-        bf16_model, curr_plan, backend="native", require_hardware=True
-    )
-    fixed_policy = _fixed_fp8_tensorwise_policy()
-    fixed_plan = mxq.compute_plan(bf16_model, fixed_policy)
-    fixed_model = mxq.prepare_compute(
-        bf16_model, fixed_plan, backend="native", require_hardware=True
-    )
-
-    runners, _, _ = _make_shared_train_runners(
+    stats = _interleaved_benchmark(runners, warmup=args.warmup, steps=args.steps)
+    baseline = stats["bf16"][0]
+    control = stats["fp8_tensorwise_current"][0]
+    candidate = stats[variant][0]
+    gain_pct = 100.0 * (control - candidate) / control
+    passed = gain_pct >= 5.0 and (args.gate == "fp8_amax" or candidate < baseline)
+    return [
         {
-            "bf16": bf16_model,
-            "fp8_tensorwise_current": curr_model,
-            "fp8_tensorwise_fixed": fixed_model,
-        },
-        batch_x,
-        batch_y,
-    )
-    stats = _interleaved_benchmark(runners, warmup=args.warmup, steps=args.steps)
-    t_bf16, _ = stats["bf16"]
-    t_curr, _ = stats["fp8_tensorwise_current"]
-    t_fixed, _ = stats["fp8_tensorwise_fixed"]
-    amax_delta_pct = ((t_curr - t_fixed) / t_curr) * 100.0
-    verdict = "PASS" if amax_delta_pct >= 5.0 else "FAIL"
-
-    records: list[dict[str, Any]] = []
-    for policy_name, (med, iqr) in stats.items():
-        records.append(
-            {
-                "model": f"{args.model}_{args.img_size}px_b{args.batch_size}",
-                "gate": "fp8_amax",
-                "policy": policy_name,
-                "median_ms": round(med, 3),
-                "iqr_ms": round(iqr, 3),
-                "speedup_vs_bf16": round(t_bf16 / med, 4),
-                "amax_overhead_pct": round(amax_delta_pct, 2),
-                "verdict": verdict,
-            }
-        )
-    return records
-
-
-def _replace_delayed_fp8(
-    model: eqx.Module, plan: mxq.ComputePlan
-) -> tuple[eqx.Module, int]:
-    """Replace planned linears with ``_BenchDelayedFp8Linear`` layers."""
-    from meristax.core.layers import ComputeLinear
-
-    prepared = mxq.prepare_compute(model, plan, backend="emulated")
-    slot_idx = 0
-
-    def _swap(node: Any) -> Any:
-        nonlocal slot_idx
-        if isinstance(node, ComputeLinear):
-            layer = _BenchDelayedFp8Linear(
-                weight=node.weight, bias=node.bias, slot=slot_idx
-            )
-            slot_idx += 1
-            return layer
-        return node
-
-    replaced = jtu.tree_map(
-        _swap, prepared, is_leaf=lambda n: isinstance(n, ComputeLinear)
-    )
-    return replaced, slot_idx
-
-
-def _make_delayed_train_runner(
-    delayed_model: eqx.Module,
-    n_layers: int,
-    shared_state_box: list[Any],
-    tx: optax.GradientTransformation,
-    batch_x: jax.Array,
-    batch_y: jax.Array,
-    *,
-    history_len: int = 16,
-) -> Callable[[], Any]:
-    """Build a 3-GEMM delayed-scaling train runner with amax harvesting + history."""
-    params, static = eqx.partition(delayed_model, eqx.is_inexact_array)
-    leaves, treedef = jtu.tree_flatten(params)
-    n_slots = 3 * n_layers
-    fp8_max_vec = jnp.array(
-        [_E4M3_MAX, _E4M3_MAX, _E5M2_MAX] * n_layers, dtype=jnp.float32
-    )
-    amax_history = jnp.ones((n_slots, history_len), dtype=jnp.float32)
-    scales = jnp.ones((n_slots,), dtype=jnp.float32)
-
-    def _raw_val_and_grad(p_leaves, cur_scales):
-        def _loss(pl):
-            p_tree = jtu.tree_unflatten(treedef, pl)
-            m = eqx.combine(p_tree, static)
-            _ACTIVE_DELAYED_SCALES.append(cur_scales)
-            try:
-                logits = jax.vmap(lambda img: m(img, inference=True))(batch_x)
-            finally:
-                _ACTIVE_DELAYED_SCALES.pop()
-            return optax.softmax_cross_entropy_with_integer_labels(
-                logits.astype(jnp.float32), batch_y
-            ).mean()
-
-        return jax.value_and_grad(_loss)(p_leaves)
-
-    # Trace once to harvest all forward + backward emitted amaxes into outputs.
-    closed_vg, out_tree = jax.make_jaxpr(_raw_val_and_grad, return_shape=True)(
-        leaves, scales
-    )
-    harvested_jaxpr = _harvest_emitted_amaxes(closed_vg, n_slots)
-    vg_out_treedef = jtu.tree_structure(out_tree)
-    n_orig_out = len(closed_vg.jaxpr.outvars)
-
-    @functools.partial(jax.jit, donate_argnums=(0, 1, 2, 3))
-    def _step(p_leaves, s, hist, cur_scales):
-        all_outs = jax.core.eval_jaxpr(
-            harvested_jaxpr.jaxpr,
-            harvested_jaxpr.consts,
-            *p_leaves,
-            cur_scales,
-        )
-        loss, grads = jtu.tree_unflatten(vg_out_treedef, all_outs[:n_orig_out])
-        amaxes = jnp.stack(all_outs[n_orig_out:], axis=0)
-        new_hist = jnp.concatenate([hist[:, 1:], amaxes[:, None]], axis=1)
-        new_scales = jnp.maximum(jnp.max(new_hist, axis=1), 1e-12) / fp8_max_vec
-        updates, new_s = tx.update(grads, s, p_leaves)
-        new_p = optax.apply_updates(p_leaves, updates)
-        return new_p, new_s, new_hist, new_scales, loss
-
-    delayed_box: list[Any] = [amax_history, scales]
-
-    def _run():
-        p, s, hist, sc, loss = _step(
-            shared_state_box[0],
-            shared_state_box[1],
-            delayed_box[0],
-            delayed_box[1],
-        )
-        shared_state_box[0] = p
-        shared_state_box[1] = s
-        delayed_box[0] = hist
-        delayed_box[1] = sc
-        return loss
-
-    return _run
-
-
-def _run_fp8_delayed_gate(args: argparse.Namespace) -> list[dict[str, Any]]:
-    key = jr.PRNGKey(0)
-    bf16_model = _build_vit(args.model, img_size=args.img_size, key=key)
-    batch_x = jr.normal(
-        jr.PRNGKey(1),
-        (args.batch_size, 3, args.img_size, args.img_size),
-        dtype=jnp.bfloat16,
-    )
-    batch_y = jnp.arange(args.batch_size, dtype=jnp.int32) % 1000
-
-    curr_plan = mxq.compute_plan(bf16_model, lc.presets.fp8_tensorwise)
-    curr_model = mxq.prepare_compute(
-        bf16_model, curr_plan, backend="native", require_hardware=True
-    )
-    delayed_model, n_layers = _replace_delayed_fp8(bf16_model, curr_plan)
-
-    runners, state_box, tx = _make_shared_train_runners(
-        {"bf16": bf16_model, "fp8_tensorwise_current": curr_model},
-        batch_x,
-        batch_y,
-    )
-    runners["fp8_delayed"] = _make_delayed_train_runner(
-        delayed_model, n_layers, state_box, tx, batch_x, batch_y
-    )
-
-    stats = _interleaved_benchmark(runners, warmup=args.warmup, steps=args.steps)
-    t_bf16, _ = stats["bf16"]
-    t_curr, _ = stats["fp8_tensorwise_current"]
-    t_del, _ = stats["fp8_delayed"]
-    delayed_gain_pct = ((t_curr - t_del) / t_curr) * 100.0
-    passed = delayed_gain_pct >= 5.0 and t_del < t_bf16
-    verdict = "PASS" if passed else "FAIL"
-
-    records: list[dict[str, Any]] = []
-    for policy_name, (med, iqr) in stats.items():
-        records.append(
-            {
-                "model": f"{args.model}_{args.img_size}px_b{args.batch_size}",
-                "gate": "fp8_delayed",
-                "policy": policy_name,
-                "median_ms": round(med, 3),
-                "iqr_ms": round(iqr, 3),
-                "speedup_vs_bf16": round(t_bf16 / med, 4),
-                "delayed_vs_current_pct": round(delayed_gain_pct, 2),
-                "verdict": verdict,
-            }
-        )
-    return records
+            "model": f"{args.model}_{args.img_size}px_b{args.batch_size}",
+            "gate": args.gate,
+            "parameter_count": parameter_count,
+            "planned_projections": len(plan.sites),
+            "fp8_shared_mapped_amax": args.gate == "fp8_delayed",
+            "policy": policy,
+            "median_ms": round(med, 3),
+            "iqr_ms": round(iqr, 3),
+            "speedup_vs_bf16": round(baseline / med, 4),
+            metric: round(gain_pct, 2),
+            "verdict": "PASS" if passed else "FAIL",
+        }
+        for policy, (med, iqr) in stats.items()
+    ]
 
 
 def _run_conv1x1_gate(args: argparse.Namespace) -> list[dict[str, Any]]:
@@ -833,6 +480,9 @@ def _run_conv1x1_gate(args: argparse.Namespace) -> list[dict[str, Any]]:
 
     key = jr.PRNGKey(0)
     bf16_model = _build_convnext(args.model, key=key)
+    parameter_count = sum(
+        x.size for x in jtu.tree_leaves(bf16_model) if eqx.is_inexact_array(x)
+    )
     batch_x = jr.normal(
         jr.PRNGKey(1),
         (args.batch_size, 3, args.img_size, args.img_size),
@@ -841,22 +491,25 @@ def _run_conv1x1_gate(args: argparse.Namespace) -> list[dict[str, Any]]:
     batch_y = jnp.arange(args.batch_size, dtype=jnp.int32) % 1000
 
     models: dict[str, eqx.Module] = {"bf16": bf16_model}
+    keys = {}
+    planned_projections = 0
     for pname in policy_names:
         pol = getattr(lc.presets, pname)
-        models[pname] = _replace_conv1x1(bf16_model, pol, require_hardware=True)
+        models[pname], planned_projections = _replace_conv1x1(bf16_model, pol)
+        if pol.requires_key:
+            keys[pname] = jr.key(2)
 
     records: list[dict[str, Any]] = []
     for mode in ("forward", "forward_backward"):
         if mode == "forward":
+            predict = eqx.filter_jit(_predict)
             runners = {
-                pname: jax.jit(
-                    lambda m=m: jax.vmap(lambda img: m(img, inference=True))(batch_x)
-                )
+                pname: functools.partial(predict, m, batch_x)
                 for pname, m in models.items()
             }
         else:
             runners = {
-                pname: _make_train_step(m, batch_x, batch_y)
+                pname: _train_runner(m, batch_x, batch_y, quant_key=keys.get(pname))
                 for pname, m in models.items()
             }
 
@@ -868,6 +521,8 @@ def _run_conv1x1_gate(args: argparse.Namespace) -> list[dict[str, Any]]:
                 {
                     "model": f"{args.model}_{args.img_size}px_b{args.batch_size}_{mode}",
                     "gate": "conv1x1",
+                    "parameter_count": parameter_count,
+                    "planned_projections": planned_projections,
                     "policy": pname,
                     "median_ms": round(med, 3),
                     "iqr_ms": round(iqr, 3),
@@ -921,12 +576,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.batch_size is None:
         args.batch_size = 16 if args.model == "vit_7b" else 64
 
-    if args.gate == "fp8_amax":
-        records = _run_fp8_amax_gate(args)
-    elif args.gate == "fp8_delayed":
-        records = _run_fp8_delayed_gate(args)
-    else:
+    if args.warmup < 1 or args.steps < 2:
+        parser.error("Use at least one warmup step and two timed steps.")
+    if min(args.img_size, args.batch_size) < 1:
+        parser.error("Use positive batch and image sizes.")
+    if args.gate == "conv1x1":
         records = _run_conv1x1_gate(args)
+    else:
+        records = _run_fp8_gate(args)
 
     _print_table(records)
     print("\nJSON:")

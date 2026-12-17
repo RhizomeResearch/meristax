@@ -6,7 +6,6 @@ from dataclasses import replace
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
 
 import meristax.finetune as mxft
@@ -229,34 +228,72 @@ def test_schema_and_update_identity_validation():
         )
 
 
-def test_eva_consumes_collected_covariance_and_svd(tiny_vision_transformer):
+def _assert_eva_projections(base, config, artifacts, ranks):
+    model = mxft.apply_eva_lora(
+        base,
+        config,
+        activation_artifacts=artifacts,
+        target=mxft.TargetSpec(tags_any=("attention.proj",)),
+        key=jax.random.key(0),
+    )
+    for block, rank in zip(model.blocks, ranks, strict=True):
+        a = block.attn.proj.lora_A
+        assert a.shape == (rank, 4)
+        assert jnp.allclose(a.T @ a, jnp.diag(jnp.arange(4) < rank), atol=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["raw", "activation_covariance", "activation_svd"])
+def test_eva_distributes_rank_by_fraction_of_total_layer_variance(
+    tiny_vision_transformer,
+    kind,
+):
     ids = ("blocks.0.attn.proj", "blocks.1.attn.proj")
+    # Layer 1's second direction explains 9/25 of its variance, more than
+    # either leading direction in layer 0. Truncating the denominator to the
+    # stored pair of directions would reverse the ranking.
     values = {
-        ids[0]: jnp.diag(jnp.asarray([4.0, 3.0, 2.0, 1.0])),
-        ids[1]: jnp.diag(jnp.asarray([4.0, 3.0, 2.0, 1.0])),
+        ids[0]: jnp.diag(jnp.asarray([1000.0, 900.0, 900.0, 900.0])),
+        ids[1]: jnp.diag(jnp.asarray([4.0, 3.0, 0.0, 0.0])),
     }
-    for kind, rank in (("activation_covariance", None), ("activation_svd", 4)):
-        state = mxft.initialize_calibration_collector(
+    artifacts = values
+    if kind != "raw":
+        state = _initialize(
             kind=kind,
-            logical_parameter_dims={logical_id: 4 for logical_id in ids},
-            base_checkpoint_hash="checkpoint",
-            data_fingerprint="dataset",
-            rank=rank,
+            logical_parameter_dims=dict.fromkeys(ids, 4),
+            rank=2 if kind == "activation_svd" else None,
         )
         state = mxft.update_calibration_collector(
-            state, values, sample_count={logical_id: 4 for logical_id in ids}
+            state, values, sample_count=dict.fromkeys(ids, 4)
         )
         artifacts = mxft.finalize_calibration_collector(state)
-        model = mxft.apply_eva_lora(
-            tiny_vision_transformer,
-            mxft.EVAInitializerConfig(rank_budget=2),
-            activation_artifacts=artifacts,
-            target=mxft.TargetSpec(tags_any=("attention.proj",)),
-            key=jax.random.PRNGKey(0),
-        )
-        rows = np.asarray(model.blocks[0].attn.proj.lora_A)
-        assert rows.shape == (1, 4)
-        assert np.argmax(np.abs(rows[0])) == 0
+        if kind == "activation_svd":
+            assert (
+                artifacts[ids[0]].statistics["total_variance"]
+                == (1000**2 + 3 * 900**2) / 4
+            )
+    _assert_eva_projections(
+        tiny_vision_transformer,
+        mxft.EVAInitializerConfig(rank_budget=3, per_layer_max_rank=2),
+        artifacts,
+        (1, 2),
+    )
+
+
+@pytest.mark.parametrize("centered", [False, True])
+def test_eva_only_uses_directions_supported_by_observations(
+    tiny_vision_transformer, centered
+):
+    ids = ("blocks.0.attn.proj", "blocks.1.attn.proj")
+    # Two observations span e0 and e1. Centering removes the constant e1.
+    inputs = dict.fromkeys(ids, jnp.array([[2.0, 1, 0, 0], [-2.0, 1, 0, 0]]))
+    state = _initialize(centered=centered, logical_parameter_dims=dict.fromkeys(ids, 4))
+    state = mxft.update_calibration_collector(
+        state, inputs, sample_count=dict.fromkeys(ids, 2)
+    )
+    rank = 1 if centered else 2
+    config = mxft.EVAInitializerConfig(rank_budget=8, activation_centering=centered)
+    for source in (inputs, mxft.finalize_calibration_collector(state)):
+        _assert_eva_projections(tiny_vision_transformer, config, source, (rank, rank))
 
 
 def _artifacts():
@@ -304,6 +341,9 @@ def test_calibration_artifact_codec_roundtrip(tmp_path):
         assert jnp.array_equal(
             actual.statistics["singular_values"],
             expected.statistics["singular_values"],
+        )
+        assert (
+            actual.statistics["total_variance"] == expected.statistics["total_variance"]
         )
 
 
@@ -367,6 +407,16 @@ def test_calibration_reader_enforces_array_limit(tmp_path, monkeypatch):
                 ),
             },
             "incompatible SVD shapes",
+        ),
+        (
+            lambda artifacts: {
+                **artifacts,
+                "b": replace(
+                    artifacts["b"],
+                    statistics={**artifacts["b"].statistics, "total_variance": 0.0},
+                ),
+            },
+            "total_variance",
         ),
     ),
 )

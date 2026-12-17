@@ -154,7 +154,9 @@ def _mark_batcher(
 batching.fancy_primitive_batchers[_mark_p] = _mark_batcher
 
 
-class _MarkedModule(ModuleProxy):
+class MarkedModule(ModuleProxy):
+    """Mark one module's calls so the graph can index them by path."""
+
     path: str = eqx.field(static=True)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -426,10 +428,22 @@ class Graph:
             for axis, size in enumerate(target)
         )
 
+    def unmarked(self, node: int) -> int:
+        """Return the same array before any enclosing module markers."""
+        while node in self.producers:
+            op, output = self.producers[node]
+            if op.name != _mark_p.name:
+                break
+            node = op.inputs[output]
+        return node
+
     def origin(self, node: int, axis: int) -> tuple[int, int]:
         """Follow *axis* of *node* back to the first value it is a view of."""
         while node in self.producers:
             op, output = self.producers[node]
+            # A cast preserves channel order but can change the observed values.
+            if op.name in ("convert_element_type", "reduce_precision"):
+                break
             view = self.rearranged_axes(op, output)
             if view is None or (source_axis := view[1][axis]) is None:
                 break
@@ -500,13 +514,22 @@ class MarkedTrace:
 
 
 def trace_marked(
-    model: eqx.Module, fn: Callable[..., Any], batch: Any, *, paths: Collection[str]
+    model: eqx.Module,
+    fn: Callable[..., Any],
+    batch: Any,
+    *,
+    paths: Collection[str],
+    decorate: Callable[[MarkedModule], eqx.Module] | None = None,
 ) -> MarkedTrace:
     """Trace ``fn(model, *batch)`` abstractly, marking the calls of the modules at *paths*."""
-    marked = wrap_modules(
-        model,
-        lambda path, node: _MarkedModule(node, path) if path in paths else node,
-    )
+
+    def mark(path: str, node: eqx.Module) -> eqx.Module:
+        if path not in paths:
+            return node
+        marked = MarkedModule(node, path)
+        return marked if decorate is None else decorate(marked)
+
+    marked = wrap_modules(model, mark)
     try:
         jaxpr, _, _ = eqx.filter_make_jaxpr(fn)(marked, *batch_args(batch))
     except jax.errors.ConcretizationTypeError as exc:
@@ -526,6 +549,7 @@ def trace_marked(
 
 __all__ = [
     "Graph",
+    "MarkedModule",
     "MarkedTrace",
     "ModuleCall",
     "ModuleProxy",

@@ -92,7 +92,7 @@ Users wanting multimodal embeddings, fine-tuning, weight quantization, multi-GPU
     `clip_tokenizer_reference.json` and `sam31_image_reference.npz`.
   - Migrate `SentencePieceTokenizer` onto a shared JAX-free Rust `tokenizers` JSON loader (with conversion tooling to
     publish `text/tokenizer.json` to `RhizomeResearch/tips-vitb14-hr` without altering weight files), retire
-    `[language]` TensorFlow in favor of `[tokenizers]` (`tokenizers>=0.22.2`) and `[multimodal]`
+    `[language]` TensorFlow in favor of `[tokenizers]` (`tokenizers>=0.22.2,<1`) and `[multimodal]`
     (`meristax[tokenizers]`, `pillow>=11.1.0`), make `src/meristax/language/__init__.py` lazy and JAX-free, and add the
     six `tips_*_text` factories.
 - **Acyclic multimodal package tier (`meristax.multimodal`):** Establish an acyclic package graph with a lazy, JAX-free
@@ -159,7 +159,10 @@ Empirical feasibility probes against live `google/embeddinggemma-2` (`f9972ac22e
   (`vision_encoder.onnx`, `audio_encoder.onnx`, `text_fusion.onnx`, `text_model.onnx`) stay under protobuf's 2 GiB
   limit, pass `onnx.checker.check_model`, emit zero `remat2` ops, and match JAX on ORT CPU within `max_abs <= 2.84e-5`.
   Upstream `jax2onnx 0.19.0` symbolic-`"B"` bugs on `lax.rem` and `lax.pad` are tracked in
-  [Risks & Mitigations](#risks--mitigations).
+  [Risks & Mitigations](#risks--mitigations). The [dynamic-batch tests](../../tests/interop/test_onnx_export.py) with
+  the PyPI 0.20.0 wheel, JAX 0.11.2 and ORT 1.32.0 still fail on four padding paths and the video loop. All six
+  miniature cases pass with the [local 0.20.0 build](04-activation-quantization-and-onnx.md#65-cpu-qualification). Use a
+  fixed batch with the published wheels.
 - **Question 3 (Resolved — TIPS `SentencePieceTokenizer` migration):** Live `RhizomeResearch/tips-vitb14-hr`
   `text/sentencepiece.model` is SentencePiece BPE (`model_type = 2`, `byte_fallback = True`, `nmt_nfkc`), whereas
   `tests/data/tiny_sentencepiece.json` originated from Unigram (`model_type = 1`). Standardizing on Rust `tokenizers`
@@ -244,6 +247,31 @@ Empirical feasibility probes against live `google/embeddinggemma-2` (`f9972ac22e
   digests.
 
 ## Technical Plan (Architecture)
+
+### Calibration validity and retrieval
+
+Text uses positive token validity for both projection probes and query/key operands. Probability observers intersect
+query validity with the actual attention band and key validity. Local windows index the padded mask with the same
+offsets as the context. Full attention slices only the query rows for each chunk. This leaves the forward softmax
+unchanged.
+
+Vision starts with non-sentinel patch positions and observes a pooled token only if its spatial cell has a valid patch.
+Audio follows stride-two subsampling twice, then the blocked query and context indices. Relative-position projections
+have their own geometry. The [tiny tower checks](../../tests/multimodal/test_embeddinggemma2.py) include a masked frame
+inside an otherwise valid clip and a partially padded spatial grid. Verify the tower counts before evaluating soft-token
+insertion.
+
+For retrieval truncate to a supported dimension before FP32 normalization. Archive corpus encoder and index digests and
+break ties deterministically. Keep frozen-index and rebuilt-index evaluations separate. In a frozen index, compare
+coordinates against the teacher or use teacher documents and negatives. Within-student similarities alone cannot detect
+an orthogonal rotation. The
+[small retrieval control](../finetuning/quantized-recovery.md#check-a-frozen-retrieval-index) exercises repeated IDs,
+padding and alternative lookup formats. The [five-language benchmark](../../benchmarks/multilingual_retrieval.py) uses
+the text tower on held-out translations at 128, 256, 512 and 768 dimensions. It measures nDCG@10 and Recall@10 by
+language and for queries containing a rare token, before and after restoring BF16 adapters. It pairs per-query outcomes
+with the same teacher and separates frozen and rebuilt index reports. Check the
+[recovery protocol](../finetuning/quantized-recovery.md#multilingual-text-retrieval) and
+[paired evaluation](08-recipe-comparison.md).
 
 ### Implementation Contracts
 
@@ -333,7 +361,7 @@ Unbatched EmbeddingGemma2 Execution & Modular ONNX Seams
   roots so importing host tokenizers or preprocessing helpers never imports JAX, Equinox, or `models/`.
   `meristax.multimodal.preprocessing` sits as a sibling of `models/` so importing it never triggers eager model imports.
 - **Consolidated extras (`pyproject.toml`):** `ml-dtypes>=0.5.0` moves to `[project.dependencies]`; `[tokenizers]`
-  (`tokenizers>=0.22.2`) and `[multimodal]` (`meristax[tokenizers]`, `pillow>=11.1.0`) replace the retired `[audio]`,
+  (`tokenizers>=0.22.2,<1`) and `[multimodal]` (`meristax[tokenizers]`, `pillow>=11.1.0`) replace the retired `[audio]`,
   `[clip]`, and `[language]` extras across Python 3.12–3.14. `[dependency-groups].reference` requires
   `transformers>=5.18.0`.
 - **Unified helpers:** `meristax.audio.io` implements pure-NumPy polyphase Hann-sinc resampling and Kaldi log-power
@@ -369,6 +397,9 @@ Unbatched EmbeddingGemma2 Execution & Modular ONNX Seams
   depthwise `Conv1d`, and `projector`). All modules reject `jnp.float16`, honor call-time `checkpoint: bool = False`,
   and compact/splice multi-item soft tokens via pure-JAX `O(M)` sentinel scatter and clamped prefix-sum
   `Gather`/`Where`. See [embeddinggemma2/EGM.md](../../src/meristax/multimodal/models/embeddinggemma2/EGM.md).
+- **Masked text pooling.** Select valid token rows before reducing in FP32. A padded row with a nonfinite feature
+  contributes exactly zero to the output and the derivative. Divide by the valid count, clamped to at least one. Check
+  the normalized embedding and its gradient, and exercise the dynamic-batch ONNX seams.
 - **Per-component Hub subfolders (`RhizomeResearch/embeddinggemma-2`, Apache 2.0, native `bfloat16`):**
 
 | Subfolder | Manifest Variant               | Registered Architecture                       | Params | `bfloat16` Size                        | Subset Downloads                         |

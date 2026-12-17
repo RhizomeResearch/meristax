@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Callable
 from typing import Any, ClassVar
 
@@ -19,6 +18,7 @@ from meristax.core._quantize import (
     has_unwrapped_quantized_weights,
     is_activation_quantizer,
     is_compute_layer,
+    is_qarray,
     is_quantized_weight,
     is_resolution_wrapper,
     require_unpacked_qarray,
@@ -26,9 +26,8 @@ from meristax.core._quantize import (
 )
 from meristax.core.implicit import DEQBlock, DEQCell
 from meristax.core.layers._apply import (
-    _apply_linear,
-    _apply_module_last_dim,
-    _unwrap_layer,
+    _apply_vectors,
+    _static_layer_attr,
 )
 
 from ._plan import PROJECTION_TYPES
@@ -45,6 +44,29 @@ class _SelectedSlot:
         self.index = index
 
 
+class _ResolvedEmbedding(eqx.Module):
+    """Keep the original table opaque to the full-weight resolver."""
+
+    layer: Any
+    _is_resolution_wrapper: ClassVar[bool] = True
+
+    def __getattr__(self, name: str) -> Any:
+        return _static_layer_attr(self, name)
+
+    def __call__(self, x: jax.Array, *, key: Any = None) -> jax.Array:
+        import lignax
+
+        if jax.numpy.ndim(x) != 0:
+            raise ValueError("Embedding expects a scalar ID. Batch with jax.vmap.")
+        return lignax.gather(self.layer.weight, x)
+
+
+def _packed_embedding(node: Any) -> bool:
+    return (
+        type(node) is eqx.nn.Embedding and is_qarray(node.weight) and node.weight.packed
+    )
+
+
 class _ResolvedLayer(eqx.Module):
     """Ephemeral per-layer weight-rematerialization wrapper installed by ``call_resolved``."""
 
@@ -59,23 +81,9 @@ class _ResolvedLayer(eqx.Module):
         return bool(getattr(self.layer, "_needs_key", False))
 
     def __getattr__(self, name: str) -> Any:
-        if name.startswith("__") and name.endswith("__"):
-            raise AttributeError(name)
-        inner = _unwrap_layer(object.__getattribute__(self, "layer"))
-        if dataclasses.is_dataclass(inner):
-            for field in dataclasses.fields(inner):
-                if field.name != name:
-                    continue
-                if field.metadata.get("static", False):
-                    return getattr(inner, name)
-                raise AttributeError(
-                    f"The model reads {name!r} of the quantized layer {self.prefix!r} "
-                    "directly. Its weight is only dequantized while the layer runs, so "
-                    "call the layer, or keep its weight in float."
-                )
-        raise AttributeError(
-            f"{type(self).__name__!r} object has no attribute {name!r}"
-        )
+        return _static_layer_attr(self, name, path=self.prefix)
+
+    _accepts_valid_mask: ClassVar[bool] = True
 
     def _call_batched(
         self,
@@ -85,24 +93,29 @@ class _ResolvedLayer(eqx.Module):
         inference: bool | None = None,
         site: int | None = 0,
         flatten_leading: bool = False,
+        valid_mask: jax.Array | None = None,
     ) -> jax.Array:
-        dyn, stat = eqx.partition((self.layer, self.quant_key, x, key), eqx.is_array)
+        dyn, stat = eqx.partition(
+            (self.layer, self.quant_key, x, key, valid_mask), eqx.is_array
+        )
 
         def _run(d: Any) -> jax.Array:
             d = jax.lax.optimization_barrier(d)
-            lyr, qk, cx, ckey = eqx.combine(d, stat)
+            lyr, qk, cx, ckey, valid = eqx.combine(d, stat)
             resolved_lyr = resolve_unwrapped(
                 lyr,
                 key=qk,
                 partition_axes=self.partition_axes,
                 prefix=self.prefix,
             )
-            if flatten_leading:
-                return _apply_module_last_dim(
-                    resolved_lyr, cx, key=ckey, inference=inference, site=site
-                )
-            return _apply_linear(
-                resolved_lyr, cx, key=ckey, inference=inference, site=site
+            return _apply_vectors(
+                resolved_lyr,
+                cx,
+                key=ckey,
+                inference=inference,
+                site=site,
+                flatten_leading=flatten_leading,
+                valid_mask=valid,
             )
 
         return jax.checkpoint(
@@ -202,13 +215,18 @@ def call_resolved[M: eqx.Module, R](
     recomputing base matrix multiplications on QLoRA/QDoRA.
 
     Raises:
-        ValueError: If *model* holds any already-packed ``QArray(packed=True)``.
+        ValueError: If *model* holds packed codes outside supported lookup tables.
     """
 
     if not has_quantized_nodes(model):
         return fn(model)
 
-    require_unpacked_qarray(model)
+    if require_unpacked_qarray(model, allow_embeddings=True):
+        model = jtu.tree_map(
+            lambda node: _ResolvedEmbedding(node) if _packed_embedding(node) else node,
+            model,
+            is_leaf=lambda node: is_resolution_wrapper(node) or _packed_embedding(node),
+        )
     if has_compute_layers(model) and key is not None:
         if partition_axes is not None and any(
             is_compute_layer(leaf)

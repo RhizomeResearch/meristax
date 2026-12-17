@@ -6,7 +6,7 @@ import dataclasses
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
 import equinox as eqx
 import jax
@@ -35,6 +35,7 @@ from meristax.core.paths import (
     get_at_path,
     is_path_prefix,
     path_to_str,
+    replace_at_paths,
     str_to_path,
 )
 from meristax.core.tags import (
@@ -176,6 +177,14 @@ def _projection_candidates(
     """
     module_path = key_path_to_path(key_path)
     is_conv = isinstance(inner, CONV_TYPES)
+    if is_conv:
+        in_features = int(inner.in_channels)
+    elif inner.in_features == "scalar":
+        # Equinox adds the feature axis inside the layer, after the input site.
+        in_features = None
+        pre_skip_reason = pre_skip_reason or "scalar_input"
+    else:
+        in_features = int(inner.in_features)
     input_site = _Candidate(
         key_path=key_path,
         module_path=module_path,
@@ -185,7 +194,7 @@ def _projection_candidates(
         inner=inner,
         is_conv=is_conv,
         conv_ndim=(int(inner.num_spatial_dims) + 1) if is_conv else None,
-        in_features=int(inner.in_channels) if is_conv else int(inner.in_features),
+        in_features=in_features,
         one_sided=one_sided,
         pre_skip_reason=pre_skip_reason,
     )
@@ -416,16 +425,12 @@ def _collect_candidates(model: eqx.Module) -> tuple[_Candidate, ...]:
 def _rewrite_range_for_symmetry(range_est: Any, *, target_symmetric: bool) -> Any:
     if isinstance(range_est, lignax.Fixed):
         return range_est
-    if isinstance(range_est, lignax.AbsMax):
-        return range_est if target_symmetric else lignax.MinMax()
-    if isinstance(range_est, lignax.MinMax):
-        return lignax.AbsMax() if target_symmetric else range_est
+    if isinstance(range_est, (lignax.AbsMax, lignax.MinMax)):
+        return lignax.absmax if target_symmetric else lignax.minmax
     if isinstance(range_est, lignax.Learned):
-        if target_symmetric and range_est.init in (None, "minmax"):
-            return dataclasses.replace(range_est, init="absmax")
-        if not target_symmetric and range_est.init in (None, "absmax"):
-            return dataclasses.replace(range_est, init="minmax")
-        return range_est
+        return dataclasses.replace(
+            range_est, init="absmax" if target_symmetric else "minmax"
+        )
     raise ValueError(
         f"Cannot automatically flip symmetry on custom range estimator "
         f"{type(range_est).__name__}; pass asymmetry='from_spec' instead."
@@ -446,51 +451,31 @@ def _apply_asymmetry(
     if not isinstance(fmt, lignax.IntFormat):
         return spec, "non_integer_format"
 
-    first_scale = spec.encoding.scales[0]
-
-    if asymmetry == "symmetric_only":
-        if first_scale.symmetric and fmt.signed:
-            return spec, "symmetric_only"
-        new_fmt = dataclasses.replace(fmt, signed=True)
-        new_scale0 = dataclasses.replace(first_scale, symmetric=True)
-        new_enc = dataclasses.replace(
-            spec.encoding,
-            format=new_fmt,
-            scales=(new_scale0, *spec.encoding.scales[1:]),
-        )
-        new_range = (
-            spec.range
-            if first_scale.symmetric
-            else _rewrite_range_for_symmetry(spec.range, target_symmetric=True)
-        )
-        return (
-            dataclasses.replace(spec, encoding=new_enc, range=new_range),
-            "symmetric_only",
-        )
-
-    # asymmetry == "auto"
-    if kind == "probs" or one_sided:
+    level = spec.encoding.scales[0]
+    symmetric = asymmetry == "symmetric_only"
+    if symmetric:
+        reason = "symmetric_only"
+    elif kind != "probs" and not one_sided:
+        return spec, "two_sided"
+    elif level.scale_dtype != "float32":
+        # Microscaled integer grids have no zero point.
+        return spec, "symmetric_scale"
+    else:
         reason = "attention_probs" if kind == "probs" else "one_sided_activation"
-        if not first_scale.symmetric and not fmt.signed and not fmt.narrow:
-            return spec, reason
-        new_fmt = dataclasses.replace(fmt, signed=False, narrow=False)
-        new_scale0 = dataclasses.replace(first_scale, symmetric=False)
-        new_enc = dataclasses.replace(
-            spec.encoding,
-            format=new_fmt,
-            scales=(new_scale0, *spec.encoding.scales[1:]),
-        )
-        new_range = (
-            spec.range
-            if not first_scale.symmetric
-            else _rewrite_range_for_symmetry(spec.range, target_symmetric=False)
-        )
-        return (
-            dataclasses.replace(spec, encoding=new_enc, range=new_range),
-            reason,
-        )
 
-    return spec, "two_sided"
+    if level.symmetric == symmetric and fmt.signed == symmetric:
+        return spec, reason
+    encoding = dataclasses.replace(
+        spec.encoding,
+        format=dataclasses.replace(
+            fmt, signed=symmetric, narrow=symmetric and fmt.narrow
+        ),
+        scales=(dataclasses.replace(level, symmetric=symmetric),),
+    )
+    range_est = spec.range
+    if level.symmetric != symmetric:
+        range_est = _rewrite_range_for_symmetry(range_est, target_symmetric=symmetric)
+    return dataclasses.replace(spec, encoding=encoding, range=range_est), reason
 
 
 def _adapt_conv_activation_spec(
@@ -591,7 +576,8 @@ def activation_plan(
     """Build a modality-agnostic :class:`ActivationPlan` for an Equinox model.
 
     ``include_conv_outputs=True`` also quantizes the result of every convolution
-    whose input is selected. ONNX Runtime runs a convolution on its integer
+    whose input is selected. Automatic asymmetry only changes integer grids
+    with float32 scales. ONNX Runtime runs a convolution on its integer
     kernel only when both sides are quantized. ``include_qkv_inputs=True``
     quantizes the operands of attention products: the ``q``, ``k`` and ``v``
     slots, and the result of a projection that its parent names in
@@ -797,58 +783,37 @@ def install_activation_quantizers[M: eqx.Module](
     site_quantizers: tuple[tuple[ActivationSite, Any], ...],
 ) -> M:
     """Install quantizers or probes at all sites in *site_quantizers*."""
-    updated: Any = model
     projection_groups: dict[Path, dict[str, Any]] = {}
     attention_groups: dict[Path, dict[str, Any]] = {}
-
     for site, quantizer in site_quantizers:
         path, module = locate_site(model, site)
         if site.kind in PROJECTION_SLOTS:
             slots = projection_groups.setdefault(path, {})
-            slots[PROJECTION_SLOTS[site.kind]] = quantizer
+            slot = PROJECTION_SLOTS[site.kind]
         elif _has_act_quant_field(module):
-            attention_groups.setdefault(path, {})[site.kind] = quantizer
+            slots = attention_groups.setdefault((*path, "act_quant"), {})
+            slot = site.kind
         else:
             raise ValueError(
                 f"Module at {path_to_str(path)!r} ({type(module).__name__}) does not "
                 "declare an act_quant slot."
             )
+        if slot in slots:
+            raise ValueError(f"Duplicate activation site {site.path!r}.")
+        slots[slot] = quantizer
 
-    def _wrap(path: Path) -> ActQuantized:
-        slots = projection_groups[path]
-        return ActQuantized(
+    replacements: dict[Path, Any] = {
+        path: ActQuantized(
             get_at_path(model, path),
             slots.get("quantizer"),
             slots.get("output_quantizer"),
         )
-
-    if () in projection_groups:
-        updated = _wrap(())
-    elif projection_groups:
-        wrapped_paths = list(projection_groups)
-        updated = eqx.tree_at(
-            lambda tree: [get_at_path(tree, p) for p in wrapped_paths],
-            updated,
-            [_wrap(path) for path in wrapped_paths],
-        )
-
-    if attention_groups:
-        updated = eqx.tree_at(
-            lambda tree: [get_at_path(tree, p).act_quant for p in attention_groups],
-            updated,
-            [
-                AttentionActQuant(
-                    q=slots.get("q"),
-                    k=slots.get("k"),
-                    v=slots.get("v"),
-                    probs=slots.get("probs"),
-                )
-                for slots in attention_groups.values()
-            ],
-            is_leaf=lambda x: x is None,
-        )
-
-    return cast(M, updated)
+        for path, slots in projection_groups.items()
+    }
+    replacements.update(
+        (path, AttentionActQuant(**slots)) for path, slots in attention_groups.items()
+    )
+    return replace_at_paths(model, replacements)
 
 
 def prepare_activations[M: eqx.Module](model: M, plan: ActivationPlan) -> M:

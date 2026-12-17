@@ -60,6 +60,37 @@ def test_dora_preserves_zero_rows_and_large_finite_projections(norm_impl):
     )
 
 
+@pytest.mark.parametrize("norm_impl", ["dense", "factored"])
+def test_dora_norm_and_its_gradient_across_the_float32_exponent_range(
+    norm_impl, monkeypatch
+):
+    monkeypatch.setattr("meristax.finetune.peft.dora._DIRECT_NORM_BYTES", 512)
+    # Exercise the partial final tile too. Every nonzero row has the same direction.
+    exponents = np.arange(-120, 121, 3)
+    units = np.exp2(exponents).astype(np.float32)
+    weights = units[:, None] * np.array([[3, 4]], np.float32)
+    base = eqx.nn.Linear(2, len(units), use_bias=False, key=jr.key(3))
+    base = eqx.tree_at(lambda m: m.weight, base, jnp.asarray(weights))
+    module = mxft.apply_dora(
+        base,
+        mxft.DoRAConfig(
+            rank=1, norm_impl=norm_impl, target=mxft.TargetSpec(include=("weight",))
+        ),
+        key=jr.key(1),
+    )
+
+    def row_norms(w):
+        return eqx.tree_at(lambda m: m.base.weight, module, w)._direction_norm()
+
+    expected = 5 * units
+    np.testing.assert_allclose(module.magnitude, expected, rtol=1e-6, atol=0)
+    np.testing.assert_allclose(
+        jax.jit(row_norms)(base.weight), expected, rtol=1e-6, atol=0
+    )
+    gradient = jax.jit(jax.grad(lambda w: jnp.sum(row_norms(w))))(base.weight)
+    np.testing.assert_allclose(gradient, weights / expected[:, None], rtol=1e-6, atol=0)
+
+
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
 def test_zero_adapter_retains_base_projection_rounding_before_bias(dtype):
     base = eqx.nn.Linear(32, 64, key=jr.key(42), dtype=dtype)

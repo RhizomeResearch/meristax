@@ -18,6 +18,8 @@ import meristax.quantize as mxq
 from meristax.core.layers import ComputeLinear
 from meristax.core.layers._apply import _apply_linear, _apply_module_last_dim
 
+from ._compute_sharding import assert_fp8_sharding_parity, assert_weight_gradient_close
+
 
 def _cuda_devices() -> list[jax.Device]:
     try:
@@ -114,6 +116,21 @@ def _stack_val_and_grad(model: _MLPStack, x: jax.Array):
     return eqx.filter_value_and_grad(_loss)(model)
 
 
+def _assert_weight_gradients_close(
+    native: _MLPStack, emulated: _MLPStack, *, rtol: float
+) -> None:
+    for i, (actual, reference) in enumerate(
+        zip(native.blocks, emulated.blocks, strict=True)
+    ):
+        for name in ("fc1", "fc2"):
+            assert_weight_gradient_close(
+                getattr(actual, name).weight,
+                getattr(reference, name).weight,
+                path=f"blocks.{i}.{name}.weight",
+                rtol=rtol,
+            )
+
+
 @pytest.mark.parametrize("policy_name", ["fp8_rowwise", "fp8_tensorwise"])
 def test_gpu_fp8_native_vs_emulated_parity_and_one_row_accuracy(
     policy_name: str,
@@ -134,12 +151,7 @@ def test_gpu_fp8_native_vs_emulated_parity_and_one_row_accuracy(
     val_nat, g_nat = _stack_val_and_grad(m_nat, x_batch)
     val_emu, g_emu = _stack_val_and_grad(m_emu, x_batch)
     np.testing.assert_allclose(float(val_nat), float(val_emu), rtol=2e-2, atol=2e-2)
-    np.testing.assert_allclose(
-        np.asarray(g_nat.blocks[0].fc1.weight, dtype=np.float32),
-        np.asarray(g_emu.blocks[0].fc1.weight, dtype=np.float32),
-        rtol=5e-2,
-        atol=5e-2,
-    )
+    _assert_weight_gradients_close(g_nat, g_emu, rtol=5e-2)
 
     # 1-row FP8 accuracy check (exercises lignax 1-row xla_fp8 barrier on jax==0.11.2+)
     x_one_row = jr.normal(jr.PRNGKey(12), (1, 256), dtype=jnp.bfloat16)
@@ -157,6 +169,7 @@ def test_gpu_fp8_native_vs_emulated_parity_and_one_row_accuracy(
     ("policy_name", "cap_attr"),
     [
         ("mxfp8", "native_scaled_matmul_mxfp8"),
+        ("mxfp8_hybrid", "native_scaled_matmul_mxfp8"),
         ("nvfp4", "native_scaled_matmul_nvfp4"),
         ("mxfp4", "native_scaled_matmul_mxfp4"),
         ("nvfp4_four_over_six", "native_scaled_matmul_nvfp4"),
@@ -187,17 +200,9 @@ def test_gpu_blackwell_block_scaled_native_vs_emulated_parity(
     val_emu, g_emu = _stack_val_and_grad(m_emu, x_batch)
     assert jnp.isfinite(val_nat) and jnp.isfinite(val_emu)
     # Tighter tolerance for deterministic mxfp8; looser for stochastic 4-bit formats
-    tol = 5e-2 if policy_name == "mxfp8" else 1.5e-1
+    tol = 5e-2 if policy_name.startswith("mxfp8") else 1.5e-1
     np.testing.assert_allclose(float(val_nat), float(val_emu), rtol=tol, atol=tol)
-    assert bool(jnp.all(jnp.isfinite(g_nat.blocks[0].fc1.weight)))
-    assert bool(jnp.all(jnp.isfinite(g_emu.blocks[0].fc1.weight)))
-    if policy_name == "mxfp8":
-        np.testing.assert_allclose(
-            np.asarray(g_nat.blocks[0].fc1.weight, dtype=np.float32),
-            np.asarray(g_emu.blocks[0].fc1.weight, dtype=np.float32),
-            rtol=1e-1,
-            atol=5e-2,
-        )
+    _assert_weight_gradients_close(g_nat, g_emu, rtol=tol)
 
 
 def test_gpu_blackwell_qarray_qdora_and_explicit_auto_axes_scaled_matmul() -> None:
@@ -253,9 +258,10 @@ def test_gpu_blackwell_qarray_qdora_and_explicit_auto_axes_scaled_matmul() -> No
 
     val, grads = _step(diff)
     assert jnp.isfinite(val)
-    assert bool(jnp.all(jnp.isfinite(grads.lora_A)))
-    assert bool(jnp.all(jnp.isfinite(grads.lora_B)))
-    assert bool(jnp.all(jnp.isfinite(grads.magnitude)))
+    # The zero-initialized B blocks the first gradient to A.
+    np.testing.assert_array_equal(grads.lora_A, 0)
+    for grad in (grads.lora_B, grads.magnitude):
+        assert jnp.all(jnp.isfinite(grad)) and jnp.any(grad != 0)
 
     # 2) AxisType.Explicit + auto_axes + scaled_matmul on Blackwell (Open Question 1)
     mesh = Mesh(
@@ -341,12 +347,9 @@ def test_gpu_compiled_memory_analysis_coalesced_wgrad_and_qdora_remat() -> None:
     # (matching eqx.filter_jit) and using native hardware compute on the active GPU tier.
     q_dim = 1024
     use_nvfp4_native = bool(caps.native_scaled_matmul_nvfp4)
-    q_spec = (
-        lignax.presets.nvfp4_2d
-        if use_nvfp4_native
-        else lc.presets.fp8_tensorwise.fprop.rhs.spec
-    )
     q_policy = lc.presets.nvfp4 if use_nvfp4_native else lc.presets.fp8_tensorwise
+    assert isinstance(q_policy.fprop, lc.GemmSpec)
+    q_spec = q_policy.fprop.rhs.spec
 
     def _qdora_temp_bytes(n_blocks: int) -> int:
         q_blocks = []
@@ -440,141 +443,10 @@ def test_gpu_multidevice_gspmd_and_shard_map_parity() -> None:
     if not caps.native_fp8:
         pytest.skip(f"Device {caps.device_kind} lacks native FP8 support")
 
-    n_dev = len(_GPU_DEVICES)
-    dp_size = 2 if n_dev >= 4 else 1
-    tp_size = n_dev // dp_size
-    devs = np.array(_GPU_DEVICES[: dp_size * tp_size]).reshape(dp_size, tp_size)
-
     dim = 256
-    blk = _MLPBlock(
+    block = _MLPBlock(
         fc1=_make_bf16_linear(dim, dim, use_bias=False, seed=80),
         fc2=_make_bf16_linear(dim, dim, use_bias=False, seed=81),
     )
-    plan = mxq.compute_plan(
-        blk, lc.presets.fp8_rowwise, min_in_features=64, min_out_features=64
-    )
-    ref_blk = mxq.prepare_compute(blk, plan, backend="native", require_hardware=True)
-    x_host = jr.normal(jr.PRNGKey(82), (4, 32, dim), dtype=jnp.bfloat16)
-
-    def _loss(m: _MLPBlock, inp: jax.Array) -> jax.Array:
-        ys = jax.vmap(lambda xi: m(xi, inference=True))(inp)
-        return jnp.mean(ys.astype(jnp.float32) ** 2)
-
-    val_ref, g_ref = eqx.filter_jit(eqx.filter_value_and_grad(_loss))(ref_blk, x_host)
-
-    def _shard_inputs(
-        mesh: Mesh, template: _MLPBlock
-    ) -> tuple[_MLPBlock, jax.Array, jax.Array, jax.Array]:
-        w1 = jax.device_put(
-            blk.fc1.weight, NamedSharding(mesh, PartitionSpec("tp", None))
-        )
-        w2 = jax.device_put(
-            blk.fc2.weight, NamedSharding(mesh, PartitionSpec(None, "tp"))
-        )
-        sharded_blk = eqx.tree_at(
-            lambda m: (m.fc1.weight, m.fc2.weight), template, (w1, w2)
-        )
-        x_sh = jax.device_put(
-            x_host, NamedSharding(mesh, PartitionSpec("dp", None, None))
-        )
-        return sharded_blk, w1, w2, x_sh
-
-    # 1) GSPMD AxisType.Auto
-    mesh_auto = Mesh(devs, ("dp", "tp"), axis_types=(AxisType.Auto, AxisType.Auto))
-    with jax.set_mesh(mesh_auto):
-        m_auto, _, _, x_auto = _shard_inputs(mesh_auto, ref_blk)
-        val_auto, g_auto = eqx.filter_jit(eqx.filter_value_and_grad(_loss))(
-            m_auto, x_auto
-        )
-        np.testing.assert_allclose(
-            float(val_auto), float(val_ref), rtol=2e-2, atol=2e-2
-        )
-        np.testing.assert_allclose(
-            np.asarray(g_auto.fc1.weight, dtype=np.float32),
-            np.asarray(g_ref.fc1.weight, dtype=np.float32),
-            rtol=5e-2,
-            atol=5e-2,
-        )
-
-    # 2) GSPMD AxisType.Explicit (column-parallel fc1 out_feature_axis="tp", row-parallel fc2 out_feature_axis=())
-    mesh_exp = Mesh(
-        devs, ("dp", "tp"), axis_types=(AxisType.Explicit, AxisType.Explicit)
-    )
-    m_exp_base = mxq.prepare_compute(
-        blk,
-        plan,
-        backend="native",
-        require_hardware=True,
-        out_feature_axis=lambda p, _l: "tp" if p == "fc1" else (),
-    )
-    with jax.set_mesh(mesh_exp):
-        m_exp, _, _, x_exp = _shard_inputs(mesh_exp, m_exp_base)
-        val_exp, g_exp = eqx.filter_jit(eqx.filter_value_and_grad(_loss))(m_exp, x_exp)
-        np.testing.assert_allclose(float(val_exp), float(val_ref), rtol=2e-2, atol=2e-2)
-        np.testing.assert_allclose(
-            np.asarray(g_exp.fc1.weight, dtype=np.float32),
-            np.asarray(g_ref.fc1.weight, dtype=np.float32),
-            rtol=5e-2,
-            atol=5e-2,
-        )
-
-    # 3) Explicit 2D shard_map with ShardAxes.column_parallel / row_parallel
-    m_sm_base = mxq.prepare_compute(
-        blk,
-        plan,
-        backend="native",
-        require_hardware=True,
-        shard_axes=lambda p, _l: (
-            lc.ShardAxes.column_parallel(tp=("tp",))
-            if p == "fc1"
-            else lc.ShardAxes.row_parallel(tp=("tp",))
-        ),
-    )
-    with jax.set_mesh(mesh_auto):
-        _, w1, w2, x_sm = _shard_inputs(mesh_auto, m_sm_base)
-
-        @jax.jit
-        def _run_shard_map(w1_arr, w2_arr, x_arr):
-            def _body(w1_s, w2_s, x_s):
-                def _local_loss(w1_l, w2_l):
-                    ml = eqx.tree_at(
-                        lambda m: (m.fc1.weight, m.fc2.weight), m_sm_base, (w1_l, w2_l)
-                    )
-                    h = jax.vmap(lambda xi: _apply_linear(ml.fc1, xi, inference=True))(
-                        x_s
-                    )
-                    h = jax.nn.gelu(h)
-                    y = jax.vmap(lambda xi: _apply_linear(ml.fc2, xi, inference=True))(
-                        h
-                    )
-                    y = jax.lax.psum(y, "tp")
-                    return jax.lax.pmean(jnp.mean(y.astype(jnp.float32) ** 2), "dp")
-
-                l_val, (gw1, gw2) = jax.value_and_grad(_local_loss, argnums=(0, 1))(
-                    w1_s, w2_s
-                )
-                return l_val, gw1, gw2
-
-            return jax.shard_map(
-                _body,
-                mesh=mesh_auto,
-                in_specs=(
-                    PartitionSpec("tp", None),
-                    PartitionSpec(None, "tp"),
-                    PartitionSpec("dp", None, None),
-                ),
-                out_specs=(
-                    PartitionSpec(),
-                    PartitionSpec("tp", None),
-                    PartitionSpec(None, "tp"),
-                ),
-            )(w1_arr, w2_arr, x_arr)
-
-        val_sm, gw1_sm, _ = _run_shard_map(w1, w2, x_sm)
-        np.testing.assert_allclose(float(val_sm), float(val_ref), rtol=2e-2, atol=2e-2)
-        np.testing.assert_allclose(
-            np.asarray(gw1_sm, dtype=np.float32),
-            np.asarray(g_ref.fc1.weight, dtype=np.float32),
-            rtol=5e-2,
-            atol=5e-2,
-        )
+    x = jr.normal(jr.PRNGKey(82), (4, 32, dim), dtype=jnp.bfloat16)
+    assert_fp8_sharding_parity(block, x, _GPU_DEVICES, backend="native")

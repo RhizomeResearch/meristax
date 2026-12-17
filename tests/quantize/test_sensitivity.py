@@ -14,7 +14,13 @@ import jax.numpy as jnp
 import lignax
 import numpy as np
 import pytest
-from lignax.allocate import SensitivityTable, allocate_lp_hull, allocate_milp
+from lignax.allocate import (
+    CandidateScore,
+    GroupSensitivity,
+    SensitivityTable,
+    allocate_lp_hull,
+    allocate_milp,
+)
 
 import meristax.quantize as mxq
 from meristax.core.layers import ActQuantized
@@ -175,6 +181,20 @@ def test_sse_scores_and_storage_need_no_data(model: _Model):
         assert group.candidates[2].costs == {"storage_bits": 32 * weight.size}
 
 
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
+def test_sse_includes_the_rounding_of_the_deployed_weights(dtype: Any):
+    linear = eqx.nn.Linear(64, 2, use_bias=False, key=jax.random.key(3))
+    weight = jnp.arange(1, 65, dtype=dtype) / 64
+    linear = eqx.tree_at(lambda m: m.weight, linear, jnp.stack([weight, -weight]))
+    table = _score(linear, metric="sse")
+    rows = _rows(linear.weight)
+    for candidate, levels in zip(table.groups[0].candidates[:2], (7, 127), strict=True):
+        scale = np.float32(1 / levels)
+        decoded = (np.rint(rows.astype(np.float32) / scale) * scale).astype(dtype)
+        expected = np.sum((rows - decoded.astype(np.float64)) ** 2)
+        np.testing.assert_allclose(candidate.damage, expected, rtol=2e-6)
+
+
 @pytest.mark.parametrize("source", ["batches", "block_stream", "full", "diagonal"])
 def test_hessian_trace_is_the_output_error_of_each_layer(
     source: str, model: _Model, batches: list[Any], diagonal_stats: InputStatsBundle
@@ -207,6 +227,70 @@ def test_hessian_trace_is_the_output_error_of_each_layer(
         assert bitops == [bits * _MACS[group.group_id] for bits in (4, 8, 32)]
 
 
+@pytest.mark.parametrize("held_out", [False, True])
+def test_scores_use_each_projections_actual_inputs_on_a_short_batch(held_out: bool):
+    model = random_module(_Block)
+
+    def forward(net, x):
+        other = x if len(x) == _DIM else 4 * x
+        return jax.vmap(net.q)(x) + jax.vmap(net.k)(other) + jax.vmap(net.proj)(x)
+
+    def batch(prefix, x):
+        return mxq.PTQBatch([f"{prefix}-{i}" for i in range(len(x))], x)
+
+    # A diagonal second moment leaves GPTQ with no off-diagonal feedback.
+    basis = jnp.eye(_DIM)
+    rows = [batch("full", basis), batch("tail", basis[:3])]
+    fitted = mxq.score_fitted(
+        model,
+        {"w4": _W4},
+        forward,
+        [batch("fit", basis)] if held_out else rows,
+        score_batches=rows if held_out else None,
+        min_in_features=1,
+    )
+    proxy = _score(model, {"w4": _W4}, fn=forward, batches=[r.inputs for r in rows])
+    for path in ("q.weight", "k.weight", "proj.weight"):
+        inputs = np.concatenate([basis, basis[:3] * (4 if path == "k.weight" else 1)])
+        error = inputs @ _rounding_error(node_at(model, path), "w4").T
+        expected = np.sum(error**2) / len(inputs)
+        for table in (fitted, proxy):
+            np.testing.assert_allclose(_damages(table)[path, "w4"], expected, rtol=2e-4)
+
+
+def test_fitted_windows_keep_fit_and_scoring_rows_separate(
+    model: _Model, batches: list[Any]
+):
+    # Every fitting input is zero, so the Hessian is dead and GPTQ must
+    # fall back to rounding. Only the independent inputs determine damage.
+    fit = mxq.PTQBatch(("a", "b", "c"), jax.tree.map(jnp.zeros_like, batches[0]))
+    held = mxq.PTQBatch(("d", "e"), batches[1])
+    with jax.default_matmul_precision("highest"):
+        table = mxq.score_fitted(
+            model,
+            {"w4": _W4},
+            _forward,
+            [fit],
+            score_batches=[held],
+            min_in_features=1,
+            device=jax.devices()[0],
+            max_stats_device_bytes=1,
+        )
+    expected = _hessians(model, batches[1:])
+    sites = {g.group_id for g in table.groups}
+    assert sites == set(_MACS) - {"stem.weight"}
+    for group in table.groups:
+        path = group.group_id
+        rows = 1 if path == "readout.weight" else 4
+        assert table.metadata["fit_count"][path] == 3 * rows
+        assert group.sample_count == 2 * rows
+        assert table.metadata["rtn_fallbacks"][path] == ["w4"]
+        err = _rounding_error(node_at(model, path), "w4")
+        damage = np.trace(err @ expected[path] @ err.T)
+        np.testing.assert_allclose(group.candidates[0].damage, damage, rtol=2e-4)
+
+
+@jax.default_matmul_precision("highest")
 def test_fisher_is_the_mean_squared_gradient_of_single_examples(
     model: _Model, batches: list[Any]
 ):
@@ -463,6 +547,17 @@ def test_allocated_formats_quantize_convolutions_and_linear_layers(model: _Model
     assert quantized.blocks[1].proj.weight.encoding == _W8.encoding
     assert isinstance(quantized.readout.weight, jax.Array)
 
+    # Reusing a name can invalidate either the budget or the score at equal bytes.
+    full_range = dataclasses.replace(
+        _W4,
+        encoding=dataclasses.replace(_W4.encoding, format=lignax.formats.get("int4")),
+    )
+    for replacement in (_W8, full_range, dataclasses.replace(_W4, eps=0.1)):
+        with pytest.raises(ValueError, match=r"stem\.weight.*w4"):
+            allocation_to_quant_plan(
+                model, alloc, table, _CANDIDATES | {"w4": replacement}
+            )
+
     with pytest.raises(ValueError, match=r"holds no weight at readout\.weight"):
         allocation_to_quant_plan(
             eqx.tree_at(lambda m: m.readout, model, eqx.nn.Identity()),
@@ -470,6 +565,23 @@ def test_allocated_formats_quantize_convolutions_and_linear_layers(model: _Model
             table,
             _CANDIDATES,
         )
+
+
+def test_external_group_budget_covers_every_member_including_float(model: _Model):
+    # The external solver has no Meristax layout metadata. Charge two 8 x 8
+    # W4 matrices with one FP32 scale per output channel.
+    bits = 2 * (_DIM * _DIM * 4 + _DIM * 32)
+    group = GroupSensitivity(
+        "attention",
+        ("blocks.0.q.weight", "blocks.0.k.weight"),
+        (CandidateScore("selected", 1.0, {"storage_bits": bits}),),
+    )
+    table = SensitivityTable(groups=(group,), metric="external")
+    choice = allocate_lp_hull(table, budget=bits)
+    allocation_to_quant_plan(model, choice, table, {"selected": _W4})
+    for replacement in (_W8, None):
+        with pytest.raises(ValueError, match="attention.*selected.*bits"):
+            allocation_to_quant_plan(model, choice, table, {"selected": replacement})
 
 
 def test_milp_allocation_is_optimal_under_two_budgets(

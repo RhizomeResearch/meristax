@@ -7,6 +7,7 @@ from typing import Any
 import equinox as eqx
 import jax.numpy as jnp
 import jax.tree_util as jtu
+import lignax
 import numpy as np
 
 from meristax.core._quantize import is_qarray, is_static_quantizer
@@ -26,28 +27,33 @@ def _aligned_bias(node: ActQuantized) -> Any:
     bias, weight = layer.bias, layer.weight
     if bias is None or bias.dtype != jnp.float32:
         return None
-    if not is_qarray(weight) or weight.global_scale is not None:
+    if not is_qarray(weight) or not is_static_quantizer(node.quantizer):
         return None
-    if not is_static_quantizer(node.quantizer):
+    if not (
+        isinstance(weight.encoding.format, lignax.IntFormat)
+        and isinstance(node.quantizer.spec.encoding.format, lignax.IntFormat)
+        and weight.scale.dtype == node.quantizer.scale.dtype == jnp.float32
+        and node.quantizer.scale.size == 1
+        and (weight.scale.size == 1 or weight.scale.shape == (*bias.shape, 1))
+    ):
         return None
     # NumPy cannot read an array of which other processes hold a shard.
     bias_values, weight_scale, input_scale = (
         np.asarray(array, dtype=np.float32)
         for array in replicate((bias, weight.scale, node.quantizer.scale))
     )
-    per_output = weight_scale.size == weight_scale.shape[0] == bias.shape[0]
-    if input_scale.size != 1 or not (weight_scale.size == 1 or per_output):
-        return None
-    # float32 throughout, the precision in which the runtime derives the same grid.
-    step = input_scale.reshape(()) * weight_scale.reshape(
-        (-1,) + (1,) * (bias.ndim - 1)
-    )
-    with np.errstate(divide="ignore", invalid="ignore"):
+    # Compute in float32 like the runtime, including ties-to-even rounding.
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        step = input_scale.reshape(()) * weight_scale.reshape(
+            bias.shape if weight_scale.size > 1 else ()
+        )
         codes = np.rint(bias_values / step)
-    # A zero scale gives no grid, and the runtime stores these codes as int32.
-    if not np.all(np.abs(codes) < _INT32_CODES):
+        if not np.all((codes >= -_INT32_CODES) & (codes < _INT32_CODES)):
+            return None
+        rounded = codes * step
+    if not np.all(np.isfinite(rounded)) or np.any(step < np.finfo(np.float32).tiny):
         return None
-    return place_like(jnp.asarray(codes * step, dtype=bias.dtype), bias)
+    return place_like(jnp.asarray(rounded), bias)
 
 
 def align_biases[M: eqx.Module](model: M) -> M:
@@ -60,12 +66,11 @@ def align_biases[M: eqx.Module](model: M) -> M:
     quantizer, which is enough to move a value across a rounding boundary. A
     bias that already is such a multiple is the same number in both.
 
-    The bias moves by at most half an accumulator step, far below the step of
-    the activation quantizers around the layer. A layer is aligned when it is an
-    ``ActQuantized`` ``Linear``, ``Conv`` or ``ConvTranspose`` with a static
-    per-tensor input quantizer, a converted ``QArray`` weight with one scale per
-    tensor or per output channel, and a ``float32`` bias. Every other layer is
-    returned as it is.
+    This applies to ``ActQuantized`` linear layers and convolutions with
+    integer weights, static integer inputs and FP32 bias and scales. The
+    input needs a single scale and the weight a single scale or one per
+    output. Leave the bias alone if its int32 codes or FP32 accumulator
+    steps cannot be represented.
 
     ``calibrate_activations(mode="static")`` calls this on its result. Call it
     yourself when the weights are converted after the activations are

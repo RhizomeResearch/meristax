@@ -25,11 +25,12 @@ The subpackages layer as follows:
 - `quantize` integrates with `lignax` (`>=0.3.0,<0.4.0`): Equinox-aware `weight_plan`, `activation_plan`,
   `explain_activations`, `prepare_activations`, `strip_activations`, streaming `calibrate_activations`, post-training
   quantization (`quantize_ptq`, or its stages `collect_input_stats`, `migrate_scales`, `score_sensitivity`,
-  `quantize_weights`, `reconstruct_blocks`), per-layer rematerialized `call_resolved`, fixed-code tuning with
-  `prepare_fixed_codes` and `freeze_codes`, QLoRA initialization with `apply_loftq` and `apply_cloq`, and low-precision
-  hardware compute (`ComputeLinear`, `compute_plan`, `explain_compute`, `prepare_compute`, `strip_compute`,
-  `with_compute_backend`, `bind_compute_keys`). Imported explicitly as `meristax.quantize` (`mxq`); `import meristax`
-  and pure-float paths never import `lignax`.
+  `quantize_weights`, `reconstruct_blocks`), local fitted-weight scoring (`score_fitted`), reloaded checkpoint
+  comparisons (`compare_ptq`), per-layer rematerialized `call_resolved`, fixed-code tuning with `prepare_fixed_codes`
+  and `freeze_codes`, QLoRA initialization with `apply_loftq` and `apply_cloq`, and low-precision hardware compute
+  (`ComputeLinear`, `compute_plan`, `explain_compute`, `prepare_compute`, `strip_compute`, `with_compute_backend`,
+  `bind_compute_keys`). Imported explicitly as `meristax.quantize` (`mxq`); `import meristax` and pure-float paths never
+  import `lignax`.
 - `onnx` is a lazy leaf subpackage (`meristax.onnx`, `mxonnx`) behind the `meristax[onnx]` extra providing offline
   profile validation (`validate_onnx_profile`), float and quantized ONNX export with >2 GiB external-data staging
   (`export_onnx`), and dual-pass ONNX Runtime verification with `Q/DQ` fusion telemetry (`verify_onnx`). Never imported
@@ -157,9 +158,10 @@ only writer of `_hub_manifest.json`.
     optional `"quantization"` object
     (`{"schema_version": 1, "weights": ..., "activations": ..., "compute": ..., "fingerprint": ...}`, with at least one
     of `"weights"`, `"activations"`, or `"compute"`, omitted on float checkpoints and rejecting explicit `null` or
-    unknown keys); weight-only checkpoints keep `fingerprint == weights_manifest.fingerprint()`, while checkpoints with
-    `"activations"` or `"compute"` hash `canonical_json(sorted_section_pairs)` over the section fingerprints;
-    `has_state` is true exactly when `state.safetensors` exists and the model has `StateIndex` leaves;
+    unknown keys). For weights alone without `resident_packed`, `fingerprint == weights_manifest.fingerprint()`.
+    Otherwise `[serialization.py:_quantization_fingerprint]` hashes the canonical JSON list of `[section, fingerprint]`
+    pairs plus `["resident_packed", *paths]` when present, sorted by section. `has_state` is true exactly when
+    `state.safetensors` exists and the model has `StateIndex` leaves.
   - compute manifests (`[_compute_serialization.py]`) persist deduplicated hardware-agnostic
     `{"schema_version": 1, "lignax_version": ..., "policies": {...}, "entries": {path: {"kind": "linear", "policy": pid}}}`
     (omitting machine-local `backend`, `require_hardware`, `shard_axes`, `out_feature_axis`, `vmap_axes`, and ephemeral
@@ -168,19 +170,25 @@ only writer of `_hub_manifest.json`.
     `OperandQuantizer`s (`TypeError` directing callers to `meristax.quantize.strip_compute`). Untrusted headers enforce
     `1 <= len(entries) <= limits.max_tensor_count`, `1 <= len(policies) <= len(entries)`, no dangling policies, 2-D
     weight presence at `<P>.weight` (with dtype in `{bfloat16, float16, float32}` on bare float weights), and no
-    `"activations"`/`"compute"` path collision—all in pure stdlib with zero `lignax` import when `compute=False` (or
-    `inspect_checkpoint` on float models). `Policy.from_dict()` runs only when `"compute"` is present and
-    `load_compute=True`, before reading tensor shards;
+    `"activations"`/`"compute"` path collision. For compute-only checkpoints, `compute=False` or `inspect_checkpoint`
+    without a compute template avoids importing `lignax`. `Policy.from_dict()` runs only when `"compute"` is present and
+    `load_compute=True`, before checking the fingerprint and shard headers.
+  - `[serialization.py:_prepare_quantized_save]` records sorted `resident_packed` lookup paths in the authenticated
+    quantization manifest. An absent list preserves unpacked restore. Validate logical allocation limits independently
+    of the payload layout. OIHW row packing still restores an unpacked kernel. Check table aliases in the original
+    template before substituting a QArray. `from_pretrained` checks inside the traced constructor, before abstract
+    outputs can lose shared identity. Check the effective compute dtype of every retained packed embedding before
+    reading payloads, including under `strict=False`.
   - quantized checkpoints pack sub-byte (`bits <= 4`) `QArray.values` into `uint8` lanes and widen sub-byte
     `QArray.zero_point` and `StaticQuantizer.zero_point` to `int8`/`uint8` one leaf at a time on host
     (`_PackedValuesProxy`, `_WidenedZeroPointProxy`) after checking concreteness and aliasing on the original arrays
     (`[serialization.py:_require_concrete_unaliased]`), verifying exact Meristax-to-Lignax key-path bijection, and
-    rejecting active fixed-code tuning weights, `FakeQuantized`, `LearnedQuantizer`, `QArray(packed=True)`, 0-D sub-byte
-    `QArray`, and any quantized model (`has_quantized_nodes`) holding `_is_peft_wrapper` submodules (`ValueError`). On
-    inspect and load, `[serialization.py:_validate_quantization_headers]` validates weight, activation, and compute
-    headers (including zero-tensor `DynamicQuantizer` entries), rejects stray headers under quantized paths, and
-    enforces unpacked `CheckpointLimits` before reading tensor payloads; template reconstruction runs Pass A1
-    (`ActQuantized`) -> Pass A2 (`AttentionActQuant`) -> Pass A3
+    rejecting active fixed-code tuning weights, `FakeQuantized`, `LearnedQuantizer`, packed arrays outside eligible
+    embedding tables, 0-D sub-byte `QArray`, and any quantized model (`has_quantized_nodes`) holding `_is_peft_wrapper`
+    submodules (`ValueError`). On inspect and load, `[serialization.py:_validate_quantization_headers]` validates
+    weight, activation, and compute headers (including zero-tensor `DynamicQuantizer` entries), rejects stray headers
+    under quantized paths, and enforces unpacked `CheckpointLimits` before reading tensor payloads; template
+    reconstruction runs Pass A1 (`ActQuantized`) -> Pass A2 (`AttentionActQuant`) -> Pass A3
     (`ComputeLinear(backend="native", require_hardware=False)` reconstruction or per-path `Policy` validation on
     pre-prepared compute templates when `load_compute=True`, executing before the `bundle.weights is None` early return)
     -> Pass B (`QArray` weights) -> post-Pass B `validate_compute_qarray_compatibility` (whenever
@@ -311,8 +319,9 @@ only writer of `_hub_manifest.json`.
   `compute_plan`, `explain_compute`, `prepare_compute`, `strip_compute`, `with_compute_backend`, `bind_compute_keys`),
   streaming calibration (`calibrate_activations`), post-training quantization in one call (`quantize_ptq`,
   `explain_ptq`) or by stage (`collect_input_stats`, `migrate_scales`, `score_sensitivity`, `quantize_weights`,
-  `reconstruct_blocks`), per-layer weight-rematerialized forward resolution (`call_resolved`), fixed-code tuning
-  (`prepare_fixed_codes`, `freeze_codes`), and QLoRA initialization (`apply_loftq`, `apply_cloq`).
+  `reconstruct_blocks`), local fitted-weight scoring (`score_fitted`) and checkpoint comparison (`compare_ptq`),
+  per-layer weight-rematerialized forward resolution (`call_resolved`), fixed-code tuning (`prepare_fixed_codes`,
+  `freeze_codes`), and QLoRA initialization (`apply_loftq`, `apply_cloq`).
 - onnx: [./onnx/EGM.md](./onnx/EGM.md) - lazy ONNX deployment profile validation (`validate_onnx_profile`), float and
   quantized ONNX export with >2 GiB external-data staging (`export_onnx`), and dual-pass ORT verification with `Q/DQ`
   fusion telemetry (`verify_onnx`).
@@ -365,7 +374,7 @@ only writer of `_hub_manifest.json`.
   nothing and keep host preprocessing/tokenizers free of JAX and Equinox.
 - Optional dependencies are imported lazily and raise `ImportError` that names the extra: `tokenizers` (`tokenizers`),
   `multimodal` (`meristax[tokenizers]`, Pillow), `extras` (Pillow, scikit-learn, matplotlib), `onnx` (`jax2onnx`,
-  `onnx`, `onnx-ir`; plus `onnxruntime` / `onnxruntime-gpu` for `verify_onnx`), and `torch` (torch, timm).
+  `onnx`, `onnx-ir` with CPU `onnxruntime` via jax2onnx), and `torch` (torch, timm).
 - Cross-device collectives: `vision/query_training` (`psum`, `pmin`) when an `axis_name` is given
   (`[vision/query_training/_loss.py:reduce_query_losses]`), and PMT's `ReferenceBatchNorm` (`psum`) on every
   non-inference call, over its `axis_name`, which defaults to `pmt_batch`

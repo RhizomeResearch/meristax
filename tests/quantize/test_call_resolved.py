@@ -122,8 +122,10 @@ def _compile_step_analysis(
         return jax.value_and_grad(loss_fn)(tr)
 
     compiled = step.lower(trainable, frozen_arrs, x).compile()
-    temp_bytes = int(compiled.memory_analysis().temp_size_in_bytes)
+    memory = compiled.memory_analysis()
     cost = compiled.cost_analysis()
+    assert memory is not None and cost is not None
+    temp_bytes = int(memory.temp_size_in_bytes)
     if isinstance(cost, list):
         flops = float(sum(entry.get("flops", 0.0) for entry in cost))
     else:
@@ -346,6 +348,82 @@ def test_call_resolved_equivalence_across_non_vision_modalities():
     )
     assert float(jnp.linalg.norm(ts_f)) > 0.0
     assert jnp.allclose(ts_f, ts_t, atol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
+def test_checkpointed_qdora_norm_uses_the_deployed_weight(monkeypatch, dtype):
+    # Exercise the tiled path without a large projection.
+    monkeypatch.setattr("meristax.finetune.peft.dora._DIRECT_NORM_BYTES", 8192)
+    base = _LinearStack(1, 128, dtype=dtype, key=jr.PRNGKey(31))
+    quantized = lignax.with_compute_dtype(
+        _quantize_converted(base, lignax.presets.make_nf4(block_size=64)), dtype
+    )
+    model = apply_dora(
+        quantized,
+        DoRAConfig(rank=8, target=TargetSpec(include=("blocks.*.weight",))),
+        key=jr.PRNGKey(2),
+    )
+    # Coordinate vectors pick exact columns. At B=0 the scale must be one,
+    # and its magnitude derivative is the reciprocal of the row norm.
+    x = jnp.eye(128, dtype=dtype)[:32]
+    w = quantized.blocks[0].weight.dequantize().astype(jnp.float32)
+    expected_grad = 2 * jnp.sum(w[:, :32] ** 2, axis=1) / jnp.linalg.norm(w, axis=1)
+
+    @eqx.filter_jit
+    @eqx.filter_value_and_grad(has_aux=True)
+    def loss(magnitude, model, x, checkpoint):
+        layer = eqx.tree_at(lambda m: m.blocks[0].magnitude, model, magnitude)
+        y = mxq.call_resolved(
+            layer, lambda m: jax.vmap(m.blocks[0])(x), checkpoint=checkpoint
+        )
+        return jnp.sum(y.astype(jnp.float32) ** 2), y
+
+    for checkpoint in (False, True):
+        (_, result), grad = loss(model.blocks[0].magnitude, model, x, checkpoint)
+        assert jnp.array_equal(result, w.T[:32])
+        assert jnp.allclose(
+            grad.astype(jnp.float32), expected_grad, rtol=jnp.finfo(dtype).eps / 2
+        )
+
+
+@pytest.mark.parametrize("strength", [0.75, 0.95], ids=["factored", "cancellation"])
+@jax.default_matmul_precision("default")
+def test_qdora_norm_uses_unrounded_adapter_on_a_bfloat16_base(monkeypatch, strength):
+    # Exercise the mixed-dtype cross term and the direct fallback with the
+    # same sign and direction. Include partial tiles in the backward pass.
+    monkeypatch.setattr("meristax.finetune.peft.dora._DIRECT_NORM_BYTES", 1024)
+    monkeypatch.setattr("meristax.finetune.peft.dora._MIXED_CROSS_BYTES", 1536)
+    unit = jnp.eye(1, 16, dtype=jnp.bfloat16)
+    width, rank = 32, 16
+    weights = jnp.broadcast_to(unit, (width, 16))
+    base = eqx.nn.Linear(16, width, use_bias=False, key=jr.key(1))
+    base = eqx.tree_at(lambda m: m.weight, base, weights)
+    quantized = lignax.with_compute_dtype(
+        _quantize_converted(base, lignax.presets.make_nf4(block_size=16)), jnp.bfloat16
+    )
+    module = apply_dora(
+        quantized,
+        DoRAConfig(rank=rank, alpha=rank, target=TargetSpec(include=("weight",))),
+        key=jr.key(2),
+    )
+    a = weights[:rank].astype(jnp.float32) * (1 + 2**-9)
+    b = jnp.full((width, rank), -strength / rank, dtype=jnp.float32)
+    module = eqx.tree_at(lambda m: (m.lora_A, m.lora_B), module, (a, b))
+
+    def norm(a, b):
+        layer = eqx.tree_at(lambda m: (m.lora_A, m.lora_B), module, (a, b))
+        return layer._direction_norm().mean()
+
+    value, (da, db) = jax.jit(jax.value_and_grad(norm, argnums=(0, 1)))(a, b)
+    # The direction has one positive component, so its norm is 1 + rank * b * a.
+    assert jnp.allclose(value, 1 + rank * b[0, 0] * a[0, 0], rtol=5e-5)
+    assert jnp.allclose(da, b[0, 0] * unit, rtol=5e-5)
+    assert jnp.allclose(db, a[0, 0] / width, rtol=5e-5)
+    for checkpoint in (False, True):
+        output = eqx.filter_jit(mxq.call_resolved)(
+            module, lambda m: jax.vmap(m)(weights), checkpoint=checkpoint
+        )
+        assert jnp.array_equal(output, jnp.ones_like(output))
 
 
 def test_call_resolved_peft_wrappers_masked_attention_and_sam3_dtype():
@@ -640,6 +718,15 @@ def test_call_resolved_nested_preserves_outer_wrappers_and_rng_parity():
         )
     )
 
+    def _mixed_outputs(inner_pair, outer_qkv):
+        inner_qkv = inner_pair[0].blocks[0].blocks[0].attn.qkv
+        assert inner_qkv is outer_qkv
+        assert is_resolution_wrapper(inner_qkv)
+        assert isinstance(inner_qkv.layer.weight, lignax.FakeQuantized)
+        assert not is_resolution_wrapper(inner_pair[1])
+        assert isinstance(inner_pair[1].weight, jax.Array)
+        return inner_pair[0](img, inference=True), inner_pair[1](probe_vec)
+
     # 4. Mixed tree under inner checkpoint=False (deterministic unwrapped QArray, key=None)
     expected_q_extra = mxq.call_resolved(
         q_extra, lambda m: m(probe_vec), checkpoint=False
@@ -649,16 +736,9 @@ def test_call_resolved_nested_preserves_outer_wrappers_and_rng_parity():
         outer_qkv = outer_wrapped.blocks[0].blocks[0].attn.qkv
         pair = (outer_wrapped, q_extra)
 
-        def _inner_pair(inner_pair):
-            inner_qkv = inner_pair[0].blocks[0].blocks[0].attn.qkv
-            assert inner_qkv is outer_qkv
-            assert is_resolution_wrapper(inner_qkv)
-            assert isinstance(inner_qkv.layer.weight, lignax.FakeQuantized)
-            assert not is_resolution_wrapper(inner_pair[1])
-            assert isinstance(inner_pair[1].weight, jax.Array)
-            return inner_pair[0](img, inference=True), inner_pair[1](probe_vec)
-
-        return mxq.call_resolved(pair, _inner_pair, key=None, checkpoint=False)
+        return mxq.call_resolved(
+            pair, lambda p: _mixed_outputs(p, outer_qkv), key=None, checkpoint=False
+        )
 
     mixed_vit_out, mixed_extra_out = mxq.call_resolved(
         stoch_fq, _check_mixed_nockpt_det, key=q_key, checkpoint=True
@@ -680,18 +760,9 @@ def test_call_resolved_nested_preserves_outer_wrappers_and_rng_parity():
         pair = (outer_wrapped, stoch_extra)
         seen_paths: list[str] = []
 
-        def _inner_pair(inner_pair):
-            inner_qkv = inner_pair[0].blocks[0].blocks[0].attn.qkv
-            assert inner_qkv is outer_qkv
-            assert is_resolution_wrapper(inner_qkv)
-            assert isinstance(inner_qkv.layer.weight, lignax.FakeQuantized)
-            assert not is_resolution_wrapper(inner_pair[1])
-            assert isinstance(inner_pair[1].weight, jax.Array)
-            return inner_pair[0](img, inference=True), inner_pair[1](probe_vec)
-
         out_vit, out_extra = mxq.call_resolved(
             pair,
-            _inner_pair,
+            lambda p: _mixed_outputs(p, outer_qkv),
             key=inner_key,
             partition_axes=lambda path, _leaf: seen_paths.append(path) or (),
             checkpoint=False,

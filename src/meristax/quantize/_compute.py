@@ -34,10 +34,11 @@ from meristax.core.layers._compute import (
     ComputeLinear,
     OutFeatureAxis,
     VmapAxesMode,
+    _linear_conversion_error,
     _validate_runtime_options,
 )
 from meristax.core.parameters import _module_tags
-from meristax.core.paths import get_at_path, path_to_str, str_to_path
+from meristax.core.paths import get_at_path, path_to_str, replace_at_paths, str_to_path
 from meristax.core.tags import (
     Path,
     Tagger,
@@ -54,6 +55,8 @@ from ._plan import (
 from ._report import Report, to_finite_json
 
 if TYPE_CHECKING:
+    from lignax.compute import PolicyExplanation
+
     from meristax.finetune.config import TargetSpec
 
 type ComputeSiteKind = Literal["linear"]
@@ -180,7 +183,7 @@ class ComputePlan:
                     )
                 merged[site.path] = site
 
-        return cls(sites=tuple(merged[path] for path in sorted(merged)))
+        return cls(sites=tuple(merged.values()))
 
 
 @dataclass(frozen=True)
@@ -223,28 +226,23 @@ class ComputePlanReport(Report):
         if self.skipped:
             lines.append(f"  skipped reasons: {count_reasons(self.skipped.values())}")
         for site in self.matched:
+            line = (
+                f"  {site.path or '<root>'}: {site.weight_storage} "
+                f"({site.in_features}->{site.out_features})"
+            )
             exp = self.explanations.get(site.path)
             if exp is not None:
-                fprop = exp.get("fprop", {})
-                dgrad = exp.get("grad_lhs", {})
-                wgrad = exp.get("grad_rhs", {})
-                pads = (
-                    fprop.get("contracting_pad", 0),
-                    dgrad.get("contracting_pad", 0),
-                    wgrad.get("contracting_pad", 0),
-                )
-                pad_note = f", pad_k={pads}" if any(pads) else ""
-                lines.append(
-                    f"  {site.path or '<root>'}: {site.weight_storage} "
-                    f"({site.in_features}->{site.out_features}) "
-                    f"[{fprop.get('lowering')}/{dgrad.get('lowering')}/{wgrad.get('lowering')}]"
-                    f"{pad_note}"
-                )
-            else:
-                lines.append(
-                    f"  {site.path or '<root>'}: {site.weight_storage} "
-                    f"({site.in_features}->{site.out_features})"
-                )
+                products = [
+                    exp.get(role, {}) for role in ("fprop", "grad_lhs", "grad_rhs")
+                ]
+                lowerings = "/".join(p.get("lowering", "?") for p in products)
+                line += f" [{lowerings}]"
+                pads = tuple(p.get("contracting_pad", 0) for p in products)
+                if any(pads):
+                    line += f", pad_k={pads}"
+                if errors := exp.get("errors"):
+                    line += f", incompatible ({' | '.join(errors)})"
+            lines.append(line)
         return "\n".join(lines)
 
 
@@ -315,7 +313,7 @@ def _has_matrix_weight(node: Any) -> bool:
 
 
 def _map_explain_incompatibility(
-    explanation: Any,
+    explanation: PolicyExplanation,
     *,
     is_qarray_weight: bool,
 ) -> str:
@@ -327,32 +325,27 @@ def _map_explain_incompatibility(
             else "unsupported_native_policy"
         )
 
-    fprop = explanation.fprop
-    if fprop.error:
-        if fprop.hardware_native is False:
-            return "unsupported_native_policy"
-        if "contracting dim" in fprop.error:
-            return "in_features_not_divisible"
-        if not fprop.free_axis_aligned:
-            return (
-                "incompatible_qarray_encoding"
-                if is_qarray_weight
-                else "out_features_not_divisible_for_dgrad"
-            )
-        if is_qarray_weight:
-            return "incompatible_qarray_encoding"
-        return "in_features_not_divisible"
-
-    grad_lhs = explanation.grad_lhs
-    if grad_lhs.error:
-        if grad_lhs.hardware_native is False:
-            return "unsupported_native_policy"
-        if "contracting dim" in grad_lhs.error or not grad_lhs.free_axis_aligned:
-            return "out_features_not_divisible_for_dgrad"
-        if is_qarray_weight:
-            return "incompatible_qarray_encoding"
-        return "unsupported_native_policy"
-
+    # Each product sees a different permutation of tokens, input and output.
+    # A tiled dgrad RHS constrains the original input even after K padding.
+    incoming = "in_features_not_divisible"
+    outgoing = "out_features_not_divisible_for_dgrad"
+    tokens = "sample_tokens_not_divisible"
+    for product, contracting, lhs_free, rhs_free in (
+        (explanation.fprop, incoming, tokens, outgoing),
+        (explanation.grad_lhs, outgoing, tokens, incoming),
+        (explanation.grad_rhs, tokens, outgoing, incoming),
+    ):
+        if not product.error:
+            continue
+        if explanation.backend == "native" and product.hardware_native is False:
+            break
+        if "contracting" in product.misaligned_axes:
+            return contracting
+        if "lhs_free" in product.misaligned_axes:
+            return lhs_free
+        if "rhs_free" in product.misaligned_axes:
+            return rhs_free
+        break
     return "unsupported_native_policy"
 
 
@@ -521,6 +514,7 @@ def _evaluate_compute_plan(
     tagger: Tagger | None,
     sample_tokens: int,
     capabilities: Any,
+    include_explanations: bool = True,
 ) -> tuple[list[ComputeSite], dict[str, str], dict[str, dict[str, Any]]]:
     import lignax.compute as lc
 
@@ -536,6 +530,7 @@ def _evaluate_compute_plan(
     skipped: dict[str, str] = {}
     explanations: dict[str, dict[str, Any]] = {}
 
+    by_shape: dict[tuple[int, int, Any], lc.PolicyExplanation] = {}
     for cand in _walk_candidates(model):
         # 1. Non-.base PEFT wrapper parameter (evaluated before tag filtering).
         if cand.in_peft_adapter:
@@ -576,6 +571,9 @@ def _evaluate_compute_plan(
             continue
         if cand.inside_unsupported_reads_base:
             skipped[cand.path_str] = "reads_base_weight_unsupported"
+            continue
+        if _linear_conversion_error(cand.node):
+            skipped[cand.path_str] = "unsupported_linear"
             continue
 
         # 4. Unsupported weight container.
@@ -618,16 +616,23 @@ def _evaluate_compute_plan(
             skipped[cand.path_str] = "below_min_out_features"
             continue
 
-        # 6. Static lignax.compute.explain_policy validation.
-        lhs_sds = jax.ShapeDtypeStruct((sample_tokens, in_features), w_dtype)
-        explanation = lc.explain_policy(
-            policy,
-            lhs_sds,
-            weight_leaf,
-            backend=backend,
-            capabilities=capabilities,
-        )
-        explanations[cand.path_str] = explanation.to_dict()
+        # Repeated transformer blocks have identical floating-point signatures.
+        # Frozen weights carry their own encodings and must be checked individually.
+        signature = (in_features, out_features, w_dtype)
+        explanation = None if weight_is_qarray else by_shape.get(signature)
+        if explanation is None:
+            lhs_sds = jax.ShapeDtypeStruct((sample_tokens, in_features), w_dtype)
+            explanation = lc.explain_policy(
+                policy,
+                lhs_sds,
+                weight_leaf,
+                backend=backend,
+                capabilities=capabilities,
+            )
+            if not weight_is_qarray:
+                by_shape[signature] = explanation
+        if include_explanations:
+            explanations[cand.path_str] = explanation.to_dict()
         if not explanation.compatible:
             skipped[cand.path_str] = _map_explain_incompatibility(
                 explanation, is_qarray_weight=weight_is_qarray
@@ -645,7 +650,8 @@ def _evaluate_compute_plan(
             )
         )
 
-    matched.sort(key=lambda s: s.path)
+    if include_explanations:
+        matched.sort(key=lambda s: s.path)
     return matched, skipped, explanations
 
 
@@ -692,6 +698,7 @@ def compute_plan(
         tagger=tagger,
         sample_tokens=_DEFAULT_SAMPLE_TOKENS,
         capabilities=None,
+        include_explanations=False,
     )
     if not matched:
         summary = count_reasons(skipped.values()) or "no eligible linear layers found"
@@ -700,7 +707,7 @@ def compute_plan(
 
 
 def _resolve_site_linear(model: Any, site: ComputeSite) -> eqx.nn.Linear:
-    path_tuple = str_to_path(site.path) if site.path != "" else ()
+    path_tuple = str_to_path(site.path)
     node: Any = model
     for depth, part in enumerate(path_tuple):
         if is_act_quant_wrapper(node):
@@ -728,6 +735,8 @@ def _resolve_site_linear(model: Any, site: ComputeSite) -> eqx.nn.Linear:
         raise ValueError(
             f"Layer at {site.path!r} must be eqx.nn.Linear, got {type(node).__name__}."
         )
+    if error := _linear_conversion_error(node):
+        raise ValueError(f"Layer at {site.path!r}: {error}")
 
     weight = node.weight
     if is_fake_quantized(weight) or is_fixed_code_weight(weight):
@@ -870,7 +879,7 @@ def prepare_compute[M: eqx.Module](
     if not plan.sites:
         raise ValueError("ComputePlan has no sites.")
 
-    replacements: list[tuple[Path, ComputeLinear]] = []
+    replacements: dict[Path, ComputeLinear] = {}
     for site in plan.sites:
         layer = _resolve_site_linear(model, site)
         site_shard_axes = _resolve_site_option(shard_axes, None, site.path, layer)
@@ -887,19 +896,9 @@ def prepare_compute[M: eqx.Module](
             out_feature_axis=site_out_axis,
             vmap_axes=vmap_axes,
         )
-        path_tuple = str_to_path(site.path) if site.path != "" else ()
-        replacements.append((path_tuple, comp))
+        replacements[str_to_path(site.path)] = comp
 
-    if len(replacements) == 1 and replacements[0][0] == ():
-        return cast(M, replacements[0][1])
-
-    paths = [path for path, _ in replacements]
-    modules = [comp for _, comp in replacements]
-    return eqx.tree_at(
-        lambda tree: [get_at_path(tree, path) for path in paths],
-        model,
-        modules,
-    )
+    return replace_at_paths(model, replacements)
 
 
 def strip_compute[M: eqx.Module](model: M) -> M:

@@ -40,6 +40,13 @@ _DROPOUT_WRAPPERS = {
         ),
         key=jr.PRNGKey(1),
     ),
+    "lora_fa": lambda m, rate: mxft.apply_lora_fa(
+        m,
+        mxft.LoRAFAConfig(
+            rank=2, dropout=rate, target=mxft.TargetSpec(predicate=mxft.is_linear)
+        ),
+        key=jr.PRNGKey(1),
+    ),
     "dora": lambda m, rate: mxft.apply_dora(
         m,
         mxft.DoRAConfig(

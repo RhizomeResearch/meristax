@@ -54,7 +54,13 @@ from ._plan import (
     select_weights,
     weight_leaves,
 )
-from ._ptq import WeightPTQReport, check_weights, solve_weights
+from ._ptq import (
+    WeightPTQReport,
+    check_weights,
+    lookup_paths,
+    pack_lookups,
+    solve_weights,
+)
 from ._reconstruct import (
     ReconstructionReport,
     check_reconstructable,
@@ -63,7 +69,7 @@ from ._reconstruct import (
     outside_blocks,
     plan_reconstruction,
 )
-from ._report import Report, audit_health
+from ._report import Report, audit_health, to_finite_json
 from ._resolve import call_resolved
 from ._sensitivity import Choices
 from ._topology import (
@@ -114,10 +120,19 @@ class PTQPipelineReport(Report):
     health_summary: Mapping[str, Any]
     stage_drift: Mapping[str, float] | None
 
-    def to_provenance_dict(self) -> dict[str, Any]:
-        """Return what to store with a checkpoint, as ``provenance`` of ``save_model``."""
+    def to_provenance_dict(
+        self, *, context: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Build checkpoint provenance. Add JSON data and runtime metadata via context.
+
+        Record the input revision and order, preprocessing, valid lengths, random
+        seeds and attention implementation here when they are known to the caller.
+        Keep the digest of the final artifact outside the artifact itself.
+        """
         provenance = self.to_dict()
         del provenance["topology"]
+        if context is not None:
+            provenance["context"] = to_finite_json(context)
         return {"schema_version": 1, **provenance}
 
     def summary(self) -> str:
@@ -301,11 +316,12 @@ class _WeightStage:
     unselected: Mapping[str, str]
     solver: WeightPTQConfig
     allocation: MixedPrecisionConfig | None
+    embedding_methods: Mapping[str, tuple[str, str]]
 
     @property
     def reads_inputs(self) -> bool:
         """Whether the solver runs the model."""
-        return (
+        return len(self.embedding_methods) < len(self.specs) and (
             self.solver.method == "gptq"
             or self.solver.magr
             or self.solver.bias_correction is not False
@@ -353,7 +369,13 @@ def _plan_weights(
     if config.bias_correction == "auto" and not corrects_bias:
         changes["bias_correction"] = False
     solver = dataclasses.replace(config, spec=None, **changes)
-    return _WeightStage(specs, unselected, solver, allocation)
+    lookups = lookup_paths(clean_model, specs, solver)
+    methods = {
+        p: (solver.method, solver.packed_embeddings)
+        for p in lookups
+        if solver.packed_embeddings is not None
+    }
+    return _WeightStage(specs, unselected, solver, allocation, methods)
 
 
 def _plan_activations(
@@ -615,6 +637,9 @@ def explain_ptq(
         bridges = mark_unusable_bridges(topology.bridges, migration.method)
         topology = dataclasses.replace(topology, bridges=bridges)
     return topology.report(
+        embedding_methods=weight_stage.embedding_methods
+        if weight_options is not None
+        else None,
         weight_site_count=len(weight_paths),
         activation_site_count=len(sites),
         unselected_weights=unselected,
@@ -710,6 +735,12 @@ def quantize_ptq[M: eqx.Module](
             model, weight_options, corrects_bias=corrects_bias, **selection
         )
         weight_paths, allocation = weight_stage.specs, weight_stage.allocation
+        if weight_stage.embedding_methods and (
+            reconstruct is not None or allocation is not None
+        ):
+            raise ValueError(
+                "Use an explicit weight plan without reconstruction or allocation for packed_embeddings."
+            )
         if allocation is not None:
             choices = plan_choices(clean_model, weight_paths, allocation)
     if activation_options is not None:
@@ -889,9 +920,12 @@ def quantize_ptq[M: eqx.Module](
     else:
         health = audit_health(q_model)
     num_sites = 0 if activation_stage is None else len(activation_stage.plan.sites)
+    if weight_report is not None:
+        q_model = pack_lookups(q_model, weight_report)
     return q_model, PTQPipelineReport(
         stages_executed=tuple(stages),
         topology=topology.report(
+            embedding_methods=weight_stage.embedding_methods if weight_stage else None,
             weight_site_count=0 if weight_stage is None else len(weight_paths),
             activation_site_count=num_sites,
             unselected_weights={} if weight_stage is None else weight_stage.unselected,

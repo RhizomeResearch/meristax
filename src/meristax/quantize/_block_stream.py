@@ -7,7 +7,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Callable, Generator, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,7 +22,7 @@ from loguru import logger
 
 from meristax._safetensors import _host_array
 
-from ._collector_rt import Batches, emit, harvest, iter_batches, run_batches
+from ._collector_rt import Batches, emit, harvest, iter_batches, run_model_batches
 from ._configs import DEFAULT_HOST_CACHE_BYTES
 from ._dataflow import ModuleProxy, is_array
 from ._paths import logical_path, node_at, to_raw
@@ -313,6 +313,11 @@ class BlockStream:
     def num_batches(self) -> int:
         return len(self._trunks)
 
+    @property
+    def reserved_bytes(self) -> int:
+        """Bytes reserved for inputs across all batches of this trunk."""
+        return self._cache._reserved
+
     def _add_batch(self, trunk: Trunk, shared: dict[int, np.ndarray]) -> None:
         batch = self.num_batches
         for index, array in shared.items():
@@ -324,28 +329,52 @@ class BlockStream:
         """Return block *k* of the original model, on the staging device."""
         return place_tree(self._blocks[k], self._device)
 
+    def input_arrays(self, k: int, i: int) -> list[np.ndarray]:
+        """Borrow raw host arrays in call order, until the batch advances."""
+        self._require_position(k, i)
+        return [
+            self._cache.load(
+                ("carried" if source.carried else "shared", i, source.index)
+            )
+            for source in self._trunks[i].calls[k].sources
+        ]
+
     def inputs(self, k: int, i: int) -> BlockInputs:
         """Return the inputs of block *k* for batch *i*, on the staging device."""
-        self._require_position(k, i)
+        cached = self.input_arrays(k, i)
         call = self._trunks[i].calls[k]
         arrays, config = eqx.partition(call.inputs, is_array)
         structs, treedef = jax.tree.flatten(arrays)
         target = self._device or single_device(self._blocks[k])
 
-        def _load(source: Any, struct: jax.ShapeDtypeStruct) -> jax.Array:
-            kind = "carried" if source.carried else "shared"
-            raw = jax.device_put(self._cache.load((kind, i, source.index)), target)
-            return _with_dtype_of(raw, struct)
-
-        leaves = [_load(*pair) for pair in zip(call.sources, structs, strict=True)]
+        leaves = [
+            _with_dtype_of(jax.device_put(raw, target), struct)
+            for raw, struct in zip(cached, structs, strict=True)
+        ]
         args, kwargs = eqx.combine(treedef.unflatten(leaves), config)
         return BlockInputs(args, kwargs, call.in_axes, call.out_axes, call.overrides)
+
+    def _carried_outputs(self, k: int, i: int) -> frozenset[int]:
+        calls = self._trunks[i].calls
+        return calls[k + 1].carried if k + 1 < len(calls) else frozenset()
+
+    def cached_targets(self, k: int, i: int) -> list[np.ndarray | None]:
+        """Borrow inexact outputs of block *k* kept for the next block, in leaf order."""
+        self._require_position(k + 1, i)
+        carried = self._carried_outputs(k, i)
+        output = self._trunks[i].calls[k].outputs
+        leaves = jax.tree.leaves(eqx.filter(output, is_array))
+        return [
+            self._cache.load(("carried", i, index)) if index in carried else None
+            for index, leaf in enumerate(leaves)
+            if jnp.issubdtype(leaf.dtype, jnp.inexact)
+        ]
 
     def advance(self, k: int, i: int, output: Any) -> None:
         """Store what block *k* returned for batch *i*, as input of the next block."""
         self._require_position(k, i)
         calls = self._trunks[i].calls
-        needed = calls[k + 1].carried if k + 1 < len(calls) else frozenset()
+        needed = self._carried_outputs(k, i)
         for index in calls[k].carried - needed:
             self._cache.discard(("carried", i, index))
         leaves = jax.tree.leaves(eqx.filter(output, eqx.is_array))
@@ -378,9 +407,49 @@ def single_device(tree: Any) -> jax.Device | None:
     return devices.pop() if len(devices) == 1 else None
 
 
-@contextmanager
-def open_block_stream(
+def _capture_model(
     model: eqx.Module,
+    fn: Callable[..., Any],
+    trunk: Trunk,
+    streams: list[BlockStream],
+) -> Callable[[Any], Iterator[tuple[eqx.Module, Any]]]:
+    """Capture a model's shared inputs once for all streams starting from it."""
+    capture = _Capture()
+    capturing_model = eqx.tree_at(
+        lambda tree: list(node_at(tree, trunk.path)),
+        model,
+        [
+            _CapturingBlock(block, capture, k)
+            for k, block in enumerate(streams[0]._blocks)
+        ],
+    )
+    layouts = {trunk.signature: trunk}
+    dtypes = array_dtypes(model)
+
+    def read(batch: Any) -> Iterator[tuple[eqx.Module, Any]]:
+        # The shapes of a batch may change how the blocks are connected.
+        signature = trace_signature(dtypes, batch)
+        if signature not in layouts:
+            try:
+                layouts[signature] = trace_trunk(model, fn, batch, trunk.path)
+            except ValueError as exc:
+                raise BlockStreamUnavailable(str(exc)) from exc
+        layout = layouts[signature]
+        for stream in streams:
+            stream._cache.reserve(layout.shared_bytes + layout.carried_bytes)
+        capture.start(layout)
+        yield capturing_model, batch
+        jax.effects_barrier()
+        shared = capture.finish()
+        for stream in streams:
+            stream._add_batch(layout, shared)
+
+    return read
+
+
+@contextmanager
+def open_block_streams(
+    models: tuple[eqx.Module, ...],
     fn: Callable[..., Any],
     batches: Batches,
     trunk: Trunk,
@@ -388,54 +457,41 @@ def open_block_stream(
     device: Placement | None = None,
     max_host_cache_bytes: int = DEFAULT_HOST_CACHE_BYTES,
     memmap_dir: str | Path | None = None,
-) -> Generator[BlockStream]:
-    """Cache what the blocks of *trunk* receive for each batch, to run them one by one.
+) -> Generator[tuple[BlockStream, ...]]:
+    """Capture the same raw batches for every model, with the blocks disabled.
 
-    Runs ``fn`` once per batch with the blocks disabled. *trunk* may come from another
-    batch, or from a *model* with other values: it is traced again where the shapes or
-    dtypes differ. Blocks and inputs are staged on *device*, or where the block is by
-    default; the model is not moved. With *memmap_dir*, the cache is in a temporary
-    directory there that is removed on exit, and *max_host_cache_bytes* does not apply.
+    Earlier trunks can differ between a teacher and a student. Capture both
+    before advancing the loader so that corresponding rows always match.
+    Identical models share the initial capture but advance independently.
+    Each stream can use an equal share of the host budget, or its own temporary
+    directory inside *memmap_dir*. Blocks are staged on *device* on demand.
 
     Raises:
-        HostCacheExceeded: If the cache needs more than *max_host_cache_bytes*.
+        HostCacheExceeded: If a cache would exceed its share of the budget.
         BlockStreamUnavailable: If the blocks cannot run one by one on some batch.
         ValueError: If *memmap_dir* is unusable or too small, or *batches* is empty.
     """
-    blocks = tuple(node_at(model, trunk.path))
-    capture = _Capture()
-    capturing_model = eqx.tree_at(
-        lambda tree: list(node_at(tree, trunk.path)),
-        model,
-        [_CapturingBlock(block, capture, k) for k, block in enumerate(blocks)],
-    )
+    with ExitStack() as stack:
+        streams = []
+        sources: dict[int, tuple[eqx.Module, list[BlockStream]]] = {}
+        for model in models:
+            directory = stack.enter_context(_open_memmap_dir(memmap_dir))
+            cache = _HostCache(directory, max_host_cache_bytes // len(models))
+            stream = BlockStream(tuple(node_at(model, trunk.path)), device, cache)
+            streams.append(stream)
+            sources.setdefault(id(model), (model, []))[1].append(stream)
+        readers = [
+            _capture_model(model, fn, trunk, group) for model, group in sources.values()
+        ]
 
-    with _open_memmap_dir(memmap_dir) as directory:
-        cache = _HostCache(directory, max_host_cache_bytes)
-        stream = BlockStream(blocks, device, cache)
-
-        def _capture_each() -> Iterator[Any]:
-            layouts = {trunk.signature: trunk}
-            dtypes = array_dtypes(model)
+        def jobs() -> Iterator[tuple[eqx.Module, Any]]:
             for batch in iter_batches(batches):
-                # The shapes of a batch may change how the blocks are connected.
-                signature = trace_signature(dtypes, batch)
-                if signature not in layouts:
-                    try:
-                        layouts[signature] = trace_trunk(model, fn, batch, trunk.path)
-                    except ValueError as exc:
-                        raise BlockStreamUnavailable(str(exc)) from exc
-                layout = layouts[signature]
-                cache.reserve(layout.shared_bytes + layout.carried_bytes)
-                capture.start(layout)
-                yield batch
-                jax.effects_barrier()
-                stream._add_batch(layout, capture.finish())
+                for read in readers:
+                    yield from read(batch)
 
-        run_batches(fn, capturing_model, _capture_each())
-        if stream.num_batches == 0:
+        if not run_model_batches(fn, jobs()):
             raise ValueError("batches is empty.")
-        yield stream
+        yield tuple(streams)
 
 
 __all__ = [
@@ -445,7 +501,7 @@ __all__ = [
     "HostCacheExceeded",
     "KeepExamples",
     "observe_jitted",
-    "open_block_stream",
+    "open_block_streams",
     "replay_block",
     "replay_jitted",
     "single_device",

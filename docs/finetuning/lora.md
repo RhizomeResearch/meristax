@@ -52,9 +52,9 @@ trains in full (they stay frozen with `train_head=False`).
 
 ## Choosing target modules
 
-`LoRAConfig.target` is a [`TargetSpec`](selectors.md); every linear module owning a selected leaf is wrapped. Fused QKV
-projections can be restricted to some of their output rows with `target_kind="projection_segment"`, which reproduces the
-paper's Q,V-only setting:
+`LoRAConfig.target` is a [`TargetSpec`](selectors.md). By default the unit of adaptation is a whole linear module. To
+update just Q and V in a fused projection, choose `target_kind="projection_segment"` and name the rows with tags. The
+fused output must contain three equal, contiguous blocks in Q, K, V order.
 
 ```python
 all_linear = mxft.LoRAConfig(rank=4, target=mxft.TargetSpec(predicate=mxft.is_linear, exclude=("head.*",)))
@@ -65,6 +65,11 @@ q_and_v = mxft.LoRAConfig(
 qv_model = mxft.apply_lora(model, q_and_v, key=jr.PRNGKey(4))
 print([segment.name for segment in qv_model.blocks[0].blocks[0].attn.qkv.projection_segments])  # ['q', 'v']
 ```
+
+LoRA (including PiSSA and EVA) and RandLoRA can select these rows. LoRA-FA, AdaLoRA and FourierFT reject a request for
+individual rows in a matched fused layer. For these methods, target `attention.qkv` as a whole, or use separate Q, K and
+V modules. If a model mixes both layouts, exclude the fused layers with `TargetSpec.exclude` to keep only the separate
+projections.
 
 ## Training
 
@@ -96,10 +101,10 @@ rate (LoRA+); see [Auxinax integration](with_auxinax.md) and the script
 
 ## Merging for inference
 
-`merge_lora` folds `B A` into the base weight and keeps the wrappers, so `unmerge_lora` can undo it. Pass `unwrap=True`
-to replace each wrapper by its base linear carrying the merged weight. `merge_peft` folds every mergeable PEFT method at
-once, including wrappers of different methods stacked on one layer, and returns the structure the model had before PEFT
-was applied. `strip_lora` drops the wrappers and their update:
+`merge_lora` folds `B A` into the base weight and keeps the wrappers for `unmerge_lora`. Pass `unwrap=True` to replace
+each wrapper by its base linear carrying the merged weight. `merge_peft` folds every mergeable PEFT method at once,
+including wrappers of different methods stacked on one layer, and returns the structure the model had before PEFT was
+applied. `strip_lora` drops the wrappers and their update:
 
 ```python
 merged = mxft.merge_lora(tuned)
@@ -116,7 +121,9 @@ base_again = mxft.strip_lora(tuned)  # base linears, trained head kept
 
 `merge_lora`, `unmerge_lora`, and `strip_lora` also handle LoRA-family wrappers (LoRA, LoRA-FA, RandLoRA, FourierFT,
 AdaLoRA) stacked on one layer, innermost first. A per-method merge over a wrapper of another method raises `ValueError`;
-use `merge_peft` for such stacks. Compare merged and unmerged outputs before exporting.
+use `merge_peft` for such stacks. A merge adds the dense delta before casting the sum to the base dtype. Unmerging
+subtracts it from the stored sum. Keep the original checkpoint if you need an exact copy of the base. Compare logits
+inside `jax.default_matmul_precision("highest")` for FP32 and check task quality at deployment precision.
 
 ## Dropout and keys
 
@@ -145,7 +152,11 @@ plain_eval = mxft.merge_peft(dropout_model)  # or fold every wrapper into its ba
 adapters, prefix and prompt tuning, heads) along with `eqx.nn.Dropout` layers, so a rate above 0 also turns dropout on
 in modules built without it.
 
-Wrappers return the dtype of their input, so float32 parameters can run under float16 or bfloat16 activations.
+The wrapper returns the input dtype. Float32 factors can therefore run under float16 or bfloat16 activations. LoRA,
+LoRA-FA, AdaLoRA, RandLoRA and VeRA keep the rank projection and its gradient in FP32 when the input and first factor
+are FP16. This also protects zero-initialized adapters from overflow in the first projection. `delta_weight()` returns
+the standalone update in the adapter dtype. Merging keeps the update wide until after adding the base weight, so a large
+update can cancel against the base. The final activation and merged weight still need to fit their destination dtypes.
 
 ## Saving and loading the delta
 

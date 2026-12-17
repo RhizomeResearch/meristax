@@ -21,6 +21,7 @@ from ..tags import Tagger
 from . import _common
 from ._compat import linear_weight_dtype
 from .base import get_path, iter_wrappers, map_wrappers
+from .lora import _low_rank_update
 
 
 @dataclass(frozen=True)
@@ -141,22 +142,25 @@ class VeRALinear(_common._BatchedPEFTMixin, eqx.Module):
     ) -> jax.Array:
         vera_A = jax.lax.stop_gradient(self.vera_A)
         vera_B = jax.lax.stop_gradient(self.vera_B)
-        if x.ndim == 1:
-            hidden = (vera_A @ x) * self.vera_input_scale
-            update = (vera_B @ hidden) * self.vera_output_scale
-        else:
-            hidden = (x @ vera_A.T) * self.vera_input_scale
-            update = (hidden @ vera_B.T) * self.vera_output_scale
+        update = _low_rank_update(x, vera_A, vera_B, rank_scale=self.vera_input_scale)
         y = _common.call_base(self.base, x, key=key, inference=inference)
-        return _common.as_activation(y + update, x)
+        return _common.as_activation(y + update * self.vera_output_scale, x)
 
     def delta_weight(self) -> jax.Array:
         """Return the dense VeRA delta in base weight layout."""
 
+        dtype = jnp.result_type(
+            self.vera_A, self.vera_B, self.vera_input_scale, self.vera_output_scale
+        )
+        return self._merge_delta().astype(dtype)
+
+    def _merge_delta(self) -> jax.Array:
         vera_A = jax.lax.stop_gradient(self.vera_A)
         vera_B = jax.lax.stop_gradient(self.vera_B)
-        return (vera_B * self.vera_output_scale[:, None]) @ (
-            vera_A * self.vera_input_scale[:, None]
+        return jnp.matmul(
+            _common.scale_adapter_factor(vera_B, self.vera_output_scale[:, None]),
+            _common.scale_adapter_factor(vera_A, self.vera_input_scale[:, None]),
+            precision="highest",
         )
 
 
@@ -233,10 +237,11 @@ def _fold_vera(module: VeRALinear) -> eqx.Module:
     if not module.mergeable:
         raise ValueError("This VeRA module is not mergeable.")
     _common.require_linear_base(module.base, "VeRA")
+    weight = module.base.weight
     return eqx.tree_at(
         lambda linear: linear.weight,
         module.base,
-        module.base.weight + module.delta_weight().astype(module.base.weight.dtype),
+        (weight + module._merge_delta()).astype(weight.dtype),
     )
 
 

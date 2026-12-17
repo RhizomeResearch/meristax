@@ -9,6 +9,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from lignax.ptq import rectified_sigmoid
 
 _WARMUP_FRACTION = 0.2
 _FIRST_BETA, _LAST_BETA = 20.0, 2.0
@@ -18,26 +19,19 @@ _ADAM_B1, _ADAM_B2, _ADAM_EPS = 0.9, 0.999, 1e-8
 # --- Rounding variables -----------------------------------------------------------
 
 
-def rectified_sigmoid(variable: jax.Array) -> jax.Array:
-    """Return how far each weight is from its lower grid neighbor, in ``[0, 1]``.
-
-    This is the ``h(V)`` that ``lignax.ptq.soft_round`` interpolates with by default.
-    """
-    return jnp.clip(1.2 * jax.nn.sigmoid(variable) - 0.1, 0.0, 1.0)
-
-
 def regularizer_schedule(
     step: jax.Array, num_steps: jax.Array, reg_weight: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
     """Return the weight and the exponent of the regularizer at *step*, counted from 0.
 
-    It is off during the first fifth of the steps. The exponent then falls linearly, so
-    that variables near the middle are pushed to a neighbor last.
+    BRECQ counts iterations from one. The penalty starts at the warmup boundary,
+    then its exponent falls linearly to 2 on the last update.
     """
+    iteration = step + 1
     warmup = _WARMUP_FRACTION * num_steps
-    progress = jnp.maximum(step - warmup, 0.0) / (num_steps - warmup)
-    beta = _FIRST_BETA + (_LAST_BETA - _FIRST_BETA) * progress
-    return jnp.where(step < warmup, 0.0, reg_weight), beta
+    remaining = jnp.minimum((num_steps - iteration) / (num_steps - warmup), 1.0)
+    beta = _LAST_BETA + (_FIRST_BETA - _LAST_BETA) * remaining
+    return jnp.where(iteration < warmup, 0.0, reg_weight), beta
 
 
 def rounding_regularizer(variables: Any, beta: jax.Array) -> jax.Array:
@@ -110,27 +104,41 @@ def channels_last(output: jax.Array, *, channels_first: bool) -> jax.Array:
 
 
 def output_error(
-    outputs: list[jax.Array], targets: list[jax.Array], fisher: OutputFisher | None
+    outputs: list[jax.Array],
+    targets: list[jax.Array],
+    fisher: OutputFisher | None,
+    valid_mask: jax.Array | None = None,
 ) -> jax.Array:
     """Return the ``float32`` error of the outputs of a block for one example.
 
     Without *fisher*, it is the mean squared error over all outputs. Otherwise, it is the
     mean over the vectors of the first output of ``d.T @ F @ d / len(d)``, where ``d`` is
     the error of a vector, which equals the mean squared error for an identity ``F``.
+    Masked values contribute zero. The caller corrects the denominator across the
+    whole calibration group so that a short example does not outweigh a long one.
     """
-    deltas = [
-        output.astype(jnp.float32) - target.astype(jnp.float32)
-        for output, target in zip(outputs, targets, strict=True)
-    ]
-    if fisher is None:
-        totals = jnp.stack([jnp.sum(jnp.square(delta)) for delta in deltas])
-        return jnp.sum(totals) / sum(delta.size for delta in deltas)
-    delta = channels_last(deltas[0], channels_first=fisher.channels_first)
-    projected = jnp.matmul(delta, fisher.factor, precision=jax.lax.Precision.HIGHEST)
-    total = jnp.sum(fisher.diagonal * jnp.square(delta)) + jnp.sum(
-        jnp.square(projected)
-    )
-    return total / delta.size
+
+    def _delta(output: jax.Array, target: jax.Array) -> jax.Array:
+        if valid_mask is not None:
+            output = jnp.where(valid_mask, output, 0)
+            target = jnp.where(valid_mask, target, 0)
+        return output.astype(jnp.float32) - target.astype(jnp.float32)
+
+    if fisher is not None:
+        delta = channels_last(
+            _delta(outputs[0], targets[0]), channels_first=fisher.channels_first
+        )
+        projected = jnp.matmul(
+            delta, fisher.factor, precision=jax.lax.Precision.HIGHEST
+        )
+        total = jnp.sum(fisher.diagonal * jnp.square(delta)) + jnp.sum(
+            jnp.square(projected)
+        )
+        return total / delta.size
+
+    deltas = [_delta(out, target) for out, target in zip(outputs, targets, strict=True)]
+    totals = jnp.stack([jnp.sum(jnp.square(delta)) for delta in deltas])
+    return jnp.sum(totals) / sum(delta.size for delta in deltas)
 
 
 class FisherSketch:
@@ -142,29 +150,45 @@ class FisherSketch:
 
     def __init__(self, dim: int, rank: int) -> None:
         self._rank = min(rank, dim)
-        self._rows = np.zeros((0, dim), np.float32)
+        self._rows = np.zeros((0, dim), np.float64)
         self._squares = np.zeros(dim, np.float64)
         # Callbacks of several devices may run at the same time.
         self._lock = threading.Lock()
 
     def update(self, gradients: Any) -> None:
         """Add gradients of shape ``(..., dim)``."""
-        # Callback operands may alias buffers that the runtime reuses.
-        rows = np.array(gradients, np.float32).reshape(-1, len(self._squares))
+        # The callback owns these rows only until it returns. The persistent
+        # sketch gets its own storage in _absorb.
+        rows = np.asarray(gradients, np.float32).reshape(-1, len(self._squares))
+        # Padding must not move nonzero rows across sketch shrinkage boundaries.
+        nonzero = rows.any(axis=1)
+        if not nonzero.all():
+            rows = rows[nonzero]
         with self._lock:
-            self._squares += np.sum(np.square(rows, dtype=np.float64), axis=0)
+            self._squares += np.einsum("ij,ij->j", rows, rows, dtype=np.float64)
             if not np.all(np.isfinite(self._squares)):
                 return
             for start in range(0, len(rows), self._rank):
                 self._absorb(rows[start : start + self._rank])
 
     def _absorb(self, rows: np.ndarray) -> None:
-        _, sigma, directions = np.linalg.svd(
-            np.concatenate([self._rows, rows]), full_matrices=False
+        stacked = np.concatenate([self._rows, rows])
+        if len(stacked) <= self._rank:
+            self._rows = stacked
+            return
+        # For B = U Σ Vᵀ, Uᵀ B already equals Σ Vᵀ. Diagonalize the
+        # small row Gram matrix (at most 2r rows) and shrink those rows.
+        # FP64 keeps squared singular values of tiny or large FP32 gradients.
+        squares, left = np.linalg.eigh(stacked @ stacked.T)
+        removed = max(squares[-self._rank - 1], 0.0)
+        kept = squares[-self._rank :]
+        ratios = np.divide(
+            np.maximum(kept - removed, 0.0),
+            kept,
+            out=np.zeros_like(kept),
+            where=kept > 0.0,
         )
-        removed = sigma[self._rank] ** 2 if len(sigma) > self._rank else 0.0
-        kept = np.sqrt(np.maximum(sigma[: self._rank] ** 2 - removed, 0.0))
-        self._rows = kept[:, None] * directions[: self._rank]
+        self._rows = (left[:, -self._rank :] * np.sqrt(ratios)).T @ stacked
 
     def fisher(self, *, channels_first: bool) -> OutputFisher:
         """Return the summary, scaled so that the diagonal of the whole has mean 1.

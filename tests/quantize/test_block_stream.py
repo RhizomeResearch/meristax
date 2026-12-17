@@ -5,8 +5,8 @@ from __future__ import annotations
 import gc
 import shutil
 import weakref
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -27,7 +27,7 @@ from meristax.quantize._block_stream import (
     BlockStreamUnavailable,
     HostCacheExceeded,
     _HostCache,
-    open_block_stream,
+    open_block_streams,
     replay_block,
     replay_jitted,
 )
@@ -79,6 +79,7 @@ def _inference(model: _Model, x: jax.Array, **kwargs: Any) -> jax.Array:
     return jax.vmap(partial(eqx.nn.inference_mode(model), **kwargs))(x)
 
 
+@contextmanager
 def _open_stream(
     model: eqx.Module,
     fn: Callable[..., Any],
@@ -87,10 +88,11 @@ def _open_stream(
     *,
     traced: Any = None,
     **options: Any,
-) -> AbstractContextManager[BlockStream]:
+) -> Generator[BlockStream]:
     """Stream the blocks at *path*, described with the batch *traced* or the first one."""
     trunk = trace_trunk(model, fn, batches[0] if traced is None else traced, path)
-    return open_block_stream(model, fn, batches, trunk, **options)
+    with open_block_streams((model,), fn, batches, trunk, **options) as (stream,):
+        yield stream
 
 
 @pytest.fixture(scope="module")
@@ -329,7 +331,7 @@ def test_stacks_that_are_not_plain_sequences_are_rejected(
     with (
         pytest.raises(BlockStreamUnavailable, match=message),
         # A layout found for other shapes does not hold for these batches.
-        open_block_stream(model, fn, batches, other),
+        open_block_streams((model,), fn, batches, other),
     ):
         pass
 

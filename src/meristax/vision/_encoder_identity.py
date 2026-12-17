@@ -6,17 +6,15 @@ import hashlib
 import json
 
 import equinox as eqx
-import jax
 import jax.tree_util as jtu
-import numpy as np
 
+from meristax._safetensors import iter_host_bytes
 from meristax.core._quantize import (
     canonical_compute_descriptor,
-    canonical_quantized_bytes,
     clear_compute_keys,
-    is_activation_quantizer,
     is_compute_layer,
-    is_quantized_weight,
+    is_quantized_leaf,
+    iter_quantized_bytes,
 )
 from meristax.core.paths import computed_value_settings
 
@@ -37,19 +35,17 @@ def encoder_array_digest(encoder: eqx.Module) -> str:
         digest.update(len(encoded).to_bytes(8, "big"))
         digest.update(encoded)
 
-    def is_quant_leaf(node: object) -> bool:
-        return is_quantized_weight(node) or is_activation_quantizer(node)
-
-    for path, leaf in jtu.tree_leaves_with_path(encoder, is_leaf=is_quant_leaf):
-        if is_quant_leaf(leaf):
+    for path, leaf in jtu.tree_leaves_with_path(encoder, is_leaf=is_quantized_leaf):
+        if is_quantized_leaf(leaf):
             update([jtu.keystr(path), "quantized"])
-            digest.update(canonical_quantized_bytes(leaf, include_values=True))
+            for chunk in iter_quantized_bytes(leaf, include_values=True):
+                digest.update(chunk)
             continue
         if not eqx.is_array(leaf):
             continue
-        value = np.asarray(jax.device_get(leaf))
-        update([jtu.keystr(path), value.shape, str(value.dtype)])
-        digest.update(np.ascontiguousarray(value))
+        update([jtu.keystr(path), leaf.shape, str(leaf.dtype)])
+        for chunk in iter_host_bytes(leaf):
+            digest.update(chunk)
     for path, name, setting in computed_value_settings(encoder):
         update([jtu.keystr(path), name, setting])
     # Only a nonzero count is hashed, so digests recorded for encoders without

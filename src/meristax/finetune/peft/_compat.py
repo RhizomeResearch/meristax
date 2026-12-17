@@ -12,12 +12,12 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import jax.tree_util as jtu
-import numpy as np
 
+from meristax._safetensors import iter_host_bytes
 from meristax.core._quantize import (
-    canonical_quantized_bytes,
-    is_activation_quantizer,
+    is_quantized_leaf,
     is_quantized_weight,
+    iter_quantized_bytes,
     logical_weight_dtype,
     logical_weight_shape,
     require_unpacked_qarray,
@@ -69,6 +69,9 @@ def is_linear_like(module: Any) -> bool:
     if weight is None:
         return False
     if is_quantized_weight(weight):
+        if isinstance(module, eqx.nn.Embedding):
+            return False
+        require_unpacked_qarray(weight)
         return len(logical_weight_shape(weight)) == 2
     return eqx.is_inexact_array(weight) and weight.ndim == 2
 
@@ -78,6 +81,7 @@ def _validated_linear_weight(module: Any) -> tuple[Any, tuple[int, int]]:
     if weight is None:
         raise TypeError(f"{type(module).__name__} is not a linear-like module.")
     if is_quantized_weight(weight):
+        require_unpacked_qarray(weight)
         shape = logical_weight_shape(weight)
         if len(shape) != 2:
             raise TypeError(f"{type(module).__name__} is not a linear-like module.")
@@ -172,17 +176,18 @@ def hash_inexact_pytree(
     those values are not leaves.
     """
 
-    def _is_quant_leaf(node: Any) -> bool:
-        return is_quantized_weight(node) or is_activation_quantizer(node)
-
     digest = hashlib.sha256()
-    for key_path, leaf in jtu.tree_leaves_with_path(model, is_leaf=_is_quant_leaf):
-        if is_quantized_weight(leaf):
-            require_unpacked_qarray(leaf)
+    require_unpacked_qarray(model, allow_embeddings=True)
+    for key_path, leaf in jtu.tree_leaves_with_path(model, is_leaf=is_quantized_leaf):
+        if is_quantized_leaf(leaf):
             path = key_path_to_path(key_path)
             if not include_head:
-                proxy = jax.ShapeDtypeStruct(
-                    logical_weight_shape(leaf), logical_weight_dtype(leaf)
+                proxy = (
+                    jax.ShapeDtypeStruct(
+                        logical_weight_shape(leaf), logical_weight_dtype(leaf)
+                    )
+                    if is_quantized_weight(leaf)
+                    else None
                 )
                 if is_head_leaf(path, proxy, tagger):
                     continue
@@ -190,21 +195,8 @@ def hash_inexact_pytree(
             if logical_ids_only:
                 digest.update(b"\0")
                 continue
-            digest.update(
-                canonical_quantized_bytes(leaf, include_values=include_values)
-            )
-            continue
-        if is_activation_quantizer(leaf):
-            path = key_path_to_path(key_path)
-            if not include_head and is_head_leaf(path, None, tagger):
-                continue
-            digest.update(path_to_str(path).encode())
-            if logical_ids_only:
-                digest.update(b"\0")
-                continue
-            digest.update(
-                canonical_quantized_bytes(leaf, include_values=include_values)
-            )
+            for chunk in iter_quantized_bytes(leaf, include_values=include_values):
+                digest.update(chunk)
             continue
         if not eqx.is_inexact_array(leaf):
             continue
@@ -218,8 +210,8 @@ def hash_inexact_pytree(
         digest.update(str(tuple(leaf.shape)).encode())
         digest.update(str(leaf.dtype).encode())
         if include_values:
-            # A byte view of the host copy, so hashing makes no second copy.
-            digest.update(np.ascontiguousarray(leaf).reshape(-1).view(np.uint8))
+            for chunk in iter_host_bytes(leaf):
+                digest.update(chunk)
     if include_values:
         for key_path, name, setting in computed_value_settings(model):
             path = key_path_to_path(key_path)

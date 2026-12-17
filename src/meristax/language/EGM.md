@@ -24,8 +24,8 @@ tokenizers never initializes JAX or mutates `_MODEL_REGISTRY`.
   `tips_vitb14_hr_text`, `tips_vitl14_hr_text`, `tips_vitso400m14_hr_text`, `tips_vitg14_hr_text`, `tips_vitg14_lr_text`
   [models.py:\_TIPS_TEXT_REGISTRY].
 - `TransformerEncoderStack(dim, depth, num_heads, mlp_ratio, *, key, act_layer=jax.nn.gelu, weight_init="default")`
-  called as `(x, key=None, inference=None, mask=None, *, attn_mask=None, ffn_mask=None)`, plus `intermediate_features`;
-  a tuple of core `AttentionBlock`s [models.py:TransformerEncoderStack].
+  called as `(x, key=None, inference=None, mask=None, *, attn_mask=None, ffn_mask=None, valid_mask=None)`, plus
+  `intermediate_features`; a tuple of core `AttentionBlock`s [models.py:TransformerEncoderStack].
 - `CausalTextTransformer(dim, mlp_ratio, depth, num_heads, vocab_size, context_length, *, key, out_dim=None, act_layer=jax.nn.gelu, weight_init="torch_mha")`
   \[models.py:CausalTextTransformer\]: registered as model `"causal_text_transformer"` with `modality="language"`. Both
   `__call__` and `features` take `(token_ids, padding_mask, key=None, inference=True)` of length `context_length` and
@@ -53,7 +53,8 @@ tokenizers never initializes JAX or mutates `_MODEL_REGISTRY`.
   computed strictly from `len(encoding.ids)` so `<unk>` id `0` stays valid and empty input `[]` returns shape
   `(0, max_length)` `int32` arrays [tokenizers.py:SentencePieceTokenizer.encode]. `max_length <= 0` raises `ValueError`.
 - `CausalTextTransformer` lets each token attend only to itself and earlier tokens; `padding_mask` uses `True` for
-  padding and only tells callers which output rows to ignore [models.py:CausalTextTransformer.\_attention_mask].
+  padding. It marks rows for projection and attention observers independently of causal visibility
+  [models.py:CausalTextTransformer.\_attention_mask].
 - `ClipBpeTokenizer` cleans text with stdlib `html.unescape` (twice), `unicodedata.normalize("NFC")`, whitespace
   collapse, and lowercasing, then runs Rust `tokenizers` BPE (`end_of_word_suffix="</w>"`) with registered special start
   and end tokens; `encode` raises `TypeError` for a single `str` [tokenizers.py:ClipBpeTokenizer.encode].
@@ -63,6 +64,8 @@ tokenizers never initializes JAX or mutates `_MODEL_REGISTRY`.
   [models.py:global_avg_pooling].
 - Block keys are split with `split_for_mode`, so a missing key is allowed only under `inference=True`
   \[models.py:TransformerEncoderStack.__call__\].
+- Keep the optional `tokenizers` dependency below 1 until the shared loader and CLIP pipeline support the new API. They
+  rely on `Tokenizer.from_buffer`, `pre_tokenizers.ByteLevel` and the 0.x `TemplateProcessing` constructor.
 - `load_tokenizer_json` requires exactly one of `identifier`, `url`, or `path`, validates `expected_sha256` before
   checking the `tokenizers` extra, checks `_require_tokenizers()` before any Hub or HTTP download, enforces
   `http://`/`https://`, `_MAX_TOKENIZER_BYTES` (64 MiB), and mandatory SHA-256 verification, and raises an actionable

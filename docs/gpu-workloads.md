@@ -161,31 +161,61 @@ low-precision output, including fused bias rounding.
 
 ## Low-precision hardware compute (Ada, Hopper, Blackwell)
 
-`tests/quantize/test_compute_gpu.py` and `benchmarks/low_precision_compute.py` qualified native `ComputeLinear`
-execution across Ada (`RTX 4080`, `sm_89`), Hopper (`H100 80GB HBM3`, `sm_90`), and Blackwell (`B200 183GB`, `sm_100`)
-on `jax==0.11.2` and `jax==0.12.1` (`nvidia-cublas==13.11.0.59`, `with_attention_implementation(model, "cudnn")`). On
-Blackwell GPUs, require cuBLAS `>= 13.2` to avoid silent concurrent-kernel corruption on FP8 and block-scaled GEMMs, and
-bucket dynamic / `NaFlexImage` sequence shapes to fixed sizes so XLA does not re-autotune kernels per step.
+Start with `fp8_rowwise` and a BF16 control on Ada, Hopper or Blackwell. On Blackwell also compare `mxfp8` and `nvfp4`.
+Use the same shapes and inspect the optimized HLO for the expected cuBLASLt FP8 or cuDNN block-scaled call.
+`require_hardware=True` checks a representative kernel. It cannot certify every shape, speed or library version. Bucket
+variable-length inputs such as `NaFlexImage` to bound compilation and autotuning.
+
+Use a patched cuBLAS version.
+[NVIDIA's release notes](https://docs.nvidia.com/cuda/archive/13.4.3/cublas-patch-release-notes/index.html) list a
+concurrent Tensor Memory bug for algorithm 66 on compute capability 10.x and 11.x, fixed in cuBLAS 13.2.2, and separate
+later fixes. The H100 and B200 runs below used `nvidia-cublas==13.11.0.59`. Check the installed CUDA libraries
+separately from JAX's device capability.
 
 ### Empirical FP8 scaling overhead and delayed-scaling ViT benchmarks
 
-Medians over 50 interleaved synchronized training steps (`10` warmup, `jax==0.12.1`, AdamW) comparing BF16,
-current-scaling `fp8_tensorwise`, fixed-scale `fp8_tensorwise` (`--gate fp8_amax`), and full 3-GEMM coalesced
-delayed-scaling FP8 with forward+backward `amax` harvesting (`--gate fp8_delayed`):
+Run [the benchmark](../benchmarks/low_precision_compute.py) from a Meristax checkout with a GPU-enabled JAX environment
+and a matching sibling Lignax checkout. The delayed experiment imports the sibling benchmark helper. Use one GPU per
+run.
 
-| GPU (`sm`)   | Model & shape                    | BF16 (ms) | Current FP8 (ms, vs BF16) | Fixed-scale FP8 (ms, vs BF16) | Delayed FP8 (ms, vs BF16) |
-| ------------ | -------------------------------- | --------: | ------------------------: | ----------------------------: | ------------------------: |
-| H100 (`90`)  | `vit_l14` `224px` (`B=64`)       |     99.20 |         114.22 (`0.868x`) |              92.11 (`1.077x`) |         100.18 (`0.995x`) |
-| H100 (`90`)  | `vit_l14` `518px` (`B=32`)       |    273.89 |         295.61 (`0.927x`) |                             — |         262.23 (`1.045x`) |
-| H100 (`90`)  | `vit_7b` `224px` (`B=16`, remat) |    488.22 |         444.39 (`1.099x`) |             370.97 (`1.316x`) |                         — |
-| B200 (`100`) | `vit_l14` `224px` (`B=64`)       |     59.65 |          68.79 (`0.867x`) |              49.66 (`1.201x`) |          56.21 (`1.070x`) |
-| B200 (`100`) | `vit_l14` `518px` (`B=64`)       |    305.91 |         327.57 (`0.934x`) |             254.49 (`1.202x`) |         287.14 (`1.069x`) |
-| B200 (`100`) | `vit_7b` `224px` (`B=16`, remat) |    254.65 |         241.34 (`1.055x`) |             175.33 (`1.452x`) |                         — |
+```bash
+export PYTHONPATH="src:../lignax/src:../lignax/benchmarks${PYTHONPATH:+:$PYTHONPATH}"
+python benchmarks/low_precision_compute.py --gate fp8_amax --model vit_l14 --img-size 224 --batch-size 64
+python benchmarks/low_precision_compute.py --gate fp8_delayed --model vit_l14 --img-size 224 --batch-size 64
+```
+
+Both runs use synthetic inputs, BF16 parameters, cuDNN attention, 10 warmups and 50 synchronized steps per arm. Each run
+interleaves BF16, current `fp8_tensorwise` and one candidate on a shared donated AdamW trajectory. Read the median,
+interquartile range and BF16 ratio within each run. `--json-out FILE` also records parameter and selected projection
+counts. These timings do not measure convergence, cold JIT time or peak GPU memory.
+
+- `fp8_amax` fixes scales at one. This changes rounding and isolates a timing control for dynamic scaling.
+- `fp8_delayed` compares both FP8 arms with one scale per operand across the mapped batch
+  (`fp8_shared_mapped_amax: true` in the records). This control changes ordinary `vmap` scaling for the forward and dX
+  products. Only the delayed arm maintains a 16-observation history with margin 1. Missing observations, out-of-range
+  values and nonfinite results invalidate a comparison. The
+  [separate recovery control](designs/06-low-precision-compute.md#delayed-fp8-observation-experiment) exercises
+  accumulated updates and retries. Delayed scaling has no public policy or checkpoint format.
+- `vit_l14` is a fresh `dinov2_vitl14_reg` with 96 selected projections and 261 tokens at 224 px. The CLI's `vit_7b`
+  selects a separate 40-block, width-4096 ViT with **8.06 billion** parameters and 160 projections at 224 px. It
+  rematerializes each block and defaults to batch 16.
+
+[Earlier JAX 0.12.1 measurements](designs/06-low-precision-compute.md#8-empirical-hardware-benchmark-gates-and-measured-outcomes)
+on `vit_l14` found the earlier delayed prototype at 1.070× and 1.069× BF16 throughput on B200 (224 and 518 px, batch
+64). H100 reached 0.995× at 224 px, batch 64, and 1.044× at 518 px, batch 32. Those comparisons used different scale
+granularities in the two FP8 arms. Repeat with the current harness before attributing a speedup to delayed scaling.
 
 ### Why channels-first `1x1` convolutions remain on BF16 cuDNN
 
-Benchmarking `moveaxis + lignax.compute.linear + moveaxis` against BF16 cuDNN `Conv2d` (`--gate conv1x1`, `224px`,
-`convnext_base` / `convnext_large`) showed layout transposes and `1x1` quantization overhead outweigh Tensor Core
-savings on every tested tier: `0.652x–0.874x` on RTX 4080 (`B=32`), `0.502x–0.695x` on H100 (`B=64`), and
-`0.336x–0.716x` across `fp8_rowwise`, `mxfp8`, and `nvfp4` on B200 (`B=64`). `ComputeLinear` therefore targets linear
-projections only.
+```bash
+python benchmarks/low_precision_compute.py --gate conv1x1 --model convnext_base --batch-size 32 --policies fp8_rowwise
+```
+
+This experiment replaces 72 eligible pointwise convolutions in `convnext_base` or `convnext_large` with a channels-last
+linear product and two axis moves. It measures inference and training with independent optimizer states per model.
+Stochastic training uses a fresh key per update and projection. Omit `--policies` to also try MXFP8 and NVFP4 when the
+active device probes support.
+
+Earlier RTX 4080, H100 and B200 measurements ranged from 0.336× to 0.874× BF16 throughput. Those runs predate the
+current key handling and forward checks. Their MXFP8 backward recipe corresponds to `mxfp8_hybrid` today. The supported
+`ComputeLinear` path targets linear projections. Keep these convolutions on cuDNN.

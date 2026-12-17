@@ -29,6 +29,7 @@ type CandidateFilter = Callable[[str, eqx.Module, lignax.QSpec | None], bool]
 WEIGHT_FILTERS = (
     "allow_conv",
     "min_in_features",
+    "min_filter_fan_in",
     "include_head",
     "include_embeddings",
 )
@@ -220,7 +221,9 @@ class WeightPTQConfig:
     ``bias_correction="auto"`` corrects biases for ``"rtn"`` and ``"mse"`` when
     input statistics are available, and not for plain GPTQ, whose objective includes the
     mean error. ``True`` can still improve GPTQ clearly, at no extra cost, if layers with
-    biases get inputs with large means. The remaining fields filter layers when
+    biases get inputs with large means. With an explicit plan, ``packed_embeddings``
+    rounds selected untied embedding tables by RTN or MSE and keeps them packed
+    during lookup. No calibration data is needed for these tables. Other fields filter layers when
     ``spec`` is a ``lignax.QSpec``, as in :func:`meristax.quantize.weight_plan`.
     """
 
@@ -238,6 +241,8 @@ class WeightPTQConfig:
     min_in_features: int = 64
     include_head: bool = False
     include_embeddings: bool = False
+    min_filter_fan_in: int | None = None
+    packed_embeddings: Literal["rtn", "mse"] | None = None
 
     def __post_init__(self) -> None:
         _require(
@@ -248,6 +253,17 @@ class WeightPTQConfig:
             "a lignax.QSpec, a lignax.QuantPlan, or None",
         )
         _require_choice(self, "method", WeightPTQMethod)
+        if self.packed_embeddings is not None:
+            _require(
+                self,
+                "packed_embeddings",
+                self.packed_embeddings in ("rtn", "mse"),
+                "'rtn', 'mse' or None",
+            )
+            if self.spec is not None and not isinstance(self.spec, lignax.QuantPlan):
+                raise ValueError(
+                    "packed_embeddings requires an explicit QuantPlan selecting the lookup weights."
+                )
         _require_number(
             self, "error_prop_alpha", lambda v: 0 <= v <= 1, "a number in [0, 1]"
         )
@@ -269,6 +285,8 @@ class WeightPTQConfig:
         )
         _require_choice(self, "unobserved_weights", UnobservedWeights)
         _require_int(self, "min_in_features", 1)
+        if self.min_filter_fan_in is not None:
+            _require_int(self, "min_filter_fan_in", 1)
         _require_bools(
             self, "actorder", "magr", "allow_conv", "include_head", "include_embeddings"
         )
@@ -374,7 +392,7 @@ class MixedPrecisionConfig:
         if self.max_bytes is not None:
             return {"storage_bits": budget_from_bytes(self.max_bytes)}
         assert self.budgets is not None
-        budgets = {name: float(value) for name, value in self.budgets.items()}
+        budgets = dict(self.budgets)
         if "bytes" in budgets:
             budgets["storage_bits"] = budget_from_bytes(budgets.pop("bytes"))
         return budgets
@@ -390,7 +408,9 @@ class ReconstructionConfig:
     (experimental) weights output errors by a rank-``fim_rank`` Fisher
     approximation. ``activation_aware`` randomly drops activation quantization
     while rounding is learned. ``non_sequential`` handles projections outside
-    streamable blocks. Cached block inputs stay under ``max_host_cache_bytes``
+    streamable blocks. Up to ``replay_chunk_size`` examples are joined on the device.
+    Larger sets use host replay with the same sample order and optimizer steps.
+    Cached block inputs and replay targets stay under ``max_host_cache_bytes``
     of host memory, or go to files under ``memmap_dir``. Neither applies to the weight
     quantization that :func:`meristax.quantize.quantize_ptq` starts from.
     """
@@ -399,14 +419,15 @@ class ReconstructionConfig:
     num_steps: int = 1000
     micro_batch_size: int = 16
     scan_chunk: int = 50
-    lr: float = 1e-2
-    reg_weight: float = 1e-2
+    lr: float = 2e-2
+    reg_weight: float = 5e-2
     fim_rank: int = 16
     activation_aware: bool = False
     non_sequential: NonSequentialPolicy = "skip"
     allow_empty: bool = False
     max_host_cache_bytes: int = DEFAULT_HOST_CACHE_BYTES
     memmap_dir: str | Path | None = None
+    replay_chunk_size: int = 256
 
     def __post_init__(self) -> None:
         _require_choice(self, "loss", ReconstructionLoss)
@@ -418,6 +439,7 @@ class ReconstructionConfig:
             "max_host_cache_bytes",
         ):
             _require_int(self, name, 1)
+        _require_int(self, "replay_chunk_size", self.micro_batch_size)
         _require_number(self, "lr", lambda v: v > 0, "a positive finite number")
         _require_number(
             self, "reg_weight", lambda v: v >= 0, "a non-negative finite number"

@@ -17,7 +17,7 @@ import hashlib
 import json
 import os
 import tempfile
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import partial
 from math import prod
@@ -61,7 +61,7 @@ from meristax._safetensors import (
     DEFAULT_MAX_SHARD_BYTES,
     SafetensorsHeader,
     TensorEntry,
-    _host_array,
+    _host_chunks,
     plan_shards,
     read_safetensors_header,
     read_tensors,
@@ -74,6 +74,7 @@ from meristax.core._quantize import (
     clear_compute_keys,
     has_compute_layers,
     has_peft_wrappers,
+    has_quantized_activations,
     has_quantized_nodes,
     has_quantized_weights,
     is_act_quant_wrapper,
@@ -91,6 +92,7 @@ from meristax.core._quantize import (
     iter_qarray_children,
     logical_weight_dtype,
     logical_weight_shape,
+    require_lookup_dtype,
     require_unpacked_qarray,
     strip_act_quant_layer_path,
 )
@@ -99,9 +101,11 @@ from meristax.core.layers._compute import ALLOWED_COMPUTE_DTYPES, ComputeLinear
 from meristax.core.layers._quantize import ActQuantized, AttentionActQuant
 from meristax.core.paths import (
     bind_state,
+    get_at_path,
     is_state_index,
     named_arrays,
     path_to_str,
+    replace_at_paths,
     require_state,
     state_arrays,
     state_index_paths,
@@ -1274,6 +1278,26 @@ def _load_built[M: eqx.Module](
     )
 
 
+def _check_lookup_aliases(checkpoint: _Checkpoint, model: Any) -> None:
+    """Check ties before shape tracing or QArray substitution erases array identity."""
+    bundle = checkpoint.quant_manifest
+    if bundle is None or not bundle.resident_packed:
+        return
+    arrays = named_arrays(model)
+    tables: dict[int, str] = {}
+    for path in bundle.resident_packed:
+        name = path if path in arrays else f"{path}.values"
+        if name in arrays:
+            tables[id(arrays[name])] = name
+    for name, array in arrays.items():
+        table = tables.get(id(array))
+        if table is not None and table != name:
+            raise ValueError(
+                f"Cannot load a shared packed embedding at {table!r}. "
+                f"The same array is used at {name!r}."
+            )
+
+
 def _restore_built(
     checkpoint: _Checkpoint,
     make: Callable[[], Any],
@@ -1281,7 +1305,12 @@ def _restore_built(
     *,
     with_state: bool,
 ) -> tuple[Any, eqx.nn.State | None]:
-    build = eqx.nn.make_with_state(make) if with_state else make
+    def checked_make() -> Any:
+        model = make()
+        _check_lookup_aliases(checkpoint, model)
+        return model
+
+    build = eqx.nn.make_with_state(checked_make) if with_state else checked_make
     template = eqx.filter_eval_shape(build)
     model, state = template if with_state else (template, None)
     return _restore(
@@ -1334,7 +1363,9 @@ def _restore(
             "or float32."
         )
 
-    kept_quant_names = _quant_protected_leaf_names(template)
+    kept_quant_names = _quant_protected_leaf_names(
+        template, compute_dtype=options.placement.dtype
+    )
     load_placement = (
         options.placement.with_quantization(codecs, kept_quant_names)
         if codecs or kept_quant_names
@@ -1681,6 +1712,7 @@ class _QuantChildCodec:
     kind: str
     fmt: Any
     pad_last: int = 0
+    layout: Any = None
 
 
 @dataclass(frozen=True)
@@ -1689,19 +1721,34 @@ class _PackedValuesProxy:
 
     array: Any
     fmt: Any
-    shape: tuple[int, ...]
+    layout: Any
+    resident: bool = False
     dtype: np.dtype[Any] = field(default_factory=lambda: np.dtype(np.uint8))
 
-    def to_host_array(self) -> np.ndarray:
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self.layout.values.shape
+
+    def to_host_chunks(self) -> Iterator[np.ndarray]:
         import lignax.packing
 
-        raw = _host_array(self.array)
-        packed, did_pack, _ = lignax.packing.pack_values_host(raw, self.fmt)
-        if not did_pack:
-            raise ValueError(
-                f"Expected sub-byte packing for format {self.fmt.name!r}, got unpacked array."
-            )
-        return packed
+        # A packed convolution row may span several logical axes.
+        row_ndim = 1 if self.resident else len(self.layout.unpacked_tail_shape) or 1
+        for raw in _host_chunks(self.array, self.array.size, row_ndim=row_ndim):
+            layout = self.layout
+            if raw.shape != self.array.shape:
+                shape = (raw.shape[0], *self.shape[1:])
+                layout = replace(layout, values=jax.ShapeDtypeStruct(shape, self.dtype))
+            if self.resident:
+                lignax.packing.validate_packed_values_host(
+                    raw, self.fmt, layout.pad_last, layout=layout
+                )
+                yield raw
+            else:
+                packed, _, _ = lignax.packing.pack_values_host(
+                    raw, self.fmt, layout=layout
+                )
+                yield packed
 
 
 @dataclass(frozen=True)
@@ -1712,10 +1759,9 @@ class _WidenedZeroPointProxy:
     shape: tuple[int, ...]
     dtype: np.dtype[Any]
 
-    def to_host_array(self) -> np.ndarray:
-        raw = _host_array(self.array)
-        widened = raw.astype(self.dtype)
-        return widened if widened.ndim == 0 else np.ascontiguousarray(widened)
+    def to_host_chunks(self) -> Iterator[np.ndarray]:
+        for raw in _host_chunks(self.array, self.array.size):
+            yield raw.astype(self.dtype)
 
 
 def _zero_point_wire_dtype(fmt: Any) -> np.dtype[Any]:
@@ -1752,11 +1798,17 @@ def _decode_quant_host(
         return array
     import lignax.packing
 
+    if codec.kind == "resident_values":
+        lignax.packing.validate_packed_values_host(
+            array, codec.fmt, codec.pad_last, layout=codec.layout
+        )
+        return array
     if codec.kind == "packed_values":
         return lignax.packing.unpack_values_host(
             packed_values=array,
             fmt=codec.fmt,
             pad_last=codec.pad_last,
+            layout=codec.layout,
             align_bytes=64,
         )
     if codec.kind == "widened_zero_point":
@@ -1826,17 +1878,21 @@ class _QuantizationBundle:
     weights: Any | None = None
     activations: _ActivationManifest | None = None
     compute: _ComputeManifest | None = None
+    resident_packed: tuple[str, ...] = ()
 
 
 def _quantization_fingerprint(
     weights: Any | None,
     activations: _ActivationManifest | None,
     compute: _ComputeManifest | None = None,
+    resident_packed: tuple[str, ...] = (),
 ) -> str:
-    if activations is None and compute is None:
+    if activations is None and compute is None and not resident_packed:
         assert weights is not None
         return str(weights.fingerprint())
     pairs: list[list[str]] = []
+    if resident_packed:
+        pairs.append(["resident_packed", *resident_packed])
     if weights is not None:
         pairs.append(["weights", str(weights.fingerprint())])
     if activations is not None:
@@ -1871,14 +1927,12 @@ def _parse_activation_entry_path(
     )
 
 
-def _get_tree_path(tree: Any, path: tuple[str | int, ...]) -> Any:
-    current = tree
-    for part in path:
-        if isinstance(part, int) or (isinstance(current, dict) and part in current):
-            current = current[part]
-        else:
-            current = getattr(current, part)
-    return current
+def _template_module(tree: Any, path: tuple[str | int, ...]) -> Any:
+    """An optional layer set to None is absent from the model."""
+    module = get_at_path(tree, path)
+    if module is None:
+        raise KeyError(path)
+    return module
 
 
 def _has_act_quant_slot(node: Any) -> bool:
@@ -1925,7 +1979,7 @@ def _validate_quantized_model_for_save(model: Any) -> None:
     import lignax.paths
 
     _reject_training_weights(model, context="saving a checkpoint")
-    require_unpacked_qarray(model)
+    require_unpacked_qarray(model, allow_embeddings=True)
     if has_peft_wrappers(model):
         raise ValueError(
             "Cannot save a quantized model holding PEFT wrappers via save_model; "
@@ -1969,6 +2023,13 @@ def _prepare_quantized_save(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     import lignax
 
+    resident = tuple(
+        sorted(
+            tensor_name(k)
+            for k, v in jtu.tree_leaves_with_path(model, is_leaf=is_qarray)
+            if is_qarray(v) and v.packed
+        )
+    )
     weights_manifest = lignax.extract_manifest(model)
     if not weights_manifest.entries:
         weights_manifest = None
@@ -1985,7 +2046,8 @@ def _prepare_quantized_save(
                 wire_tensors[val_name] = _PackedValuesProxy(
                     array=tensors[val_name],
                     fmt=fmt,
-                    shape=tuple(packed_layout.values.shape),
+                    layout=packed_layout,
+                    resident=path in resident,
                 )
                 if packed_layout.zero_point is not None:
                     zp_name = f"{path}.zero_point"
@@ -2049,8 +2111,10 @@ def _prepare_quantized_save(
         quant_config["activations"] = act_manifest.to_dict()
     if compute_manifest is not None:
         quant_config["compute"] = compute_manifest.to_dict()
+    if resident:
+        quant_config["resident_packed"] = list(resident)
     quant_config["fingerprint"] = _quantization_fingerprint(
-        weights_manifest, act_manifest, compute_manifest
+        weights_manifest, act_manifest, compute_manifest, resident
     )
     return wire_tensors, quant_config
 
@@ -2160,7 +2224,14 @@ def _validate_quantization_config(
         raise ValueError(
             f"{label} field 'quantization' must be a JSON object, got {type(payload).__name__}."
         )
-    allowed = {"schema_version", "weights", "activations", "compute", "fingerprint"}
+    allowed = {
+        "schema_version",
+        "weights",
+        "activations",
+        "compute",
+        "fingerprint",
+        "resident_packed",
+    }
     unknown = sorted(set(payload) - allowed)
     if unknown:
         raise ValueError(
@@ -2215,8 +2286,33 @@ def _validate_quantization_config(
             label=label,
         )
 
+    resident = payload.get("resident_packed", [])
+    if (
+        not isinstance(resident, list)
+        or not all(isinstance(p, str) for p in resident)
+        or sorted(set(resident)) != resident
+        or ("resident_packed" in payload and not resident)
+    ):
+        raise ValueError(
+            f"{label} resident_packed must be a nonempty sorted list of unique weight paths."
+        )
+    for path in resident:
+        if weights_manifest is None or path not in weights_manifest.entries:
+            raise ValueError(
+                f"{label} resident_packed contains unknown weight {path!r}."
+            )
+        item = weights_manifest.entries[path]
+        if (
+            len(item.logical_shape) != 2
+            or item.encoding.row_ndim != 1
+            or item.encoding.format.bits > 4
+        ):
+            raise ValueError(
+                f"{label} resident_packed requires a rank-two sub-byte lookup at {path!r}."
+            )
+        require_lookup_dtype(item.compute_dtype, path)
     expected_fp = _quantization_fingerprint(
-        weights_manifest, act_manifest, compute_manifest
+        weights_manifest, act_manifest, compute_manifest, tuple(resident)
     )
     if fingerprint != expected_fp:
         raise ValueError(
@@ -2227,6 +2323,7 @@ def _validate_quantization_config(
         weights=weights_manifest,
         activations=act_manifest,
         compute=compute_manifest,
+        resident_packed=tuple(resident),
     )
 
 
@@ -2262,7 +2359,9 @@ def _entry_child_specs(
     }
     codecs: dict[str, _QuantChildCodec] = {
         f"{path}.values": (
-            _QuantChildCodec("packed_values", fmt, pad_last=packed.pad_last)
+            _QuantChildCodec(
+                "packed_values", fmt, pad_last=packed.pad_last, layout=packed
+            )
             if fmt.bits <= 4
             else _QuantChildCodec("validated_codes", fmt)
         ),
@@ -2487,6 +2586,7 @@ def _match_model_template(
 ]:
     """Prepare *template* for *checkpoint*, check unpacked limits, and match tensor headers."""
 
+    _check_lookup_aliases(checkpoint, template)
     template = clear_compute_keys(template)
     tagger = resolve_tagger(template)
     (
@@ -2523,7 +2623,10 @@ def _match_model_template(
     return prepared, expected, codecs, names_to_load, names_to_keep
 
 
-def _quant_protected_leaf_names(tree: Any) -> frozenset[str]:
+def _quant_protected_leaf_names(
+    tree: Any, *, compute_dtype: DTypeLike | None = None
+) -> frozenset[str]:
+    """Validate the compute override and identify leaves protected from casts."""
     if not has_quantized_nodes(tree):
         return frozenset()
     names: set[str] = set()
@@ -2532,6 +2635,9 @@ def _quant_protected_leaf_names(tree: Any) -> frozenset[str]:
     ):
         if is_qarray(leaf):
             base = tensor_name(key_path)
+            if leaf.packed and compute_dtype is not None:
+                # The override also applies to tables kept by a non-strict load.
+                require_lookup_dtype(compute_dtype, base)
             for child_name, _ in iter_qarray_children(leaf):
                 names.add(f"{base}.{child_name}")
         elif is_static_quantizer(leaf):
@@ -2629,12 +2735,6 @@ def _is_head_projection_mismatched(
     return False
 
 
-def _replace_tree_path(tree: Any, path: tuple[str | int, ...], value: Any) -> Any:
-    if not path:
-        return value
-    return eqx.tree_at(lambda m: _get_tree_path(m, path), tree, value)
-
-
 def _head_weight_candidates(
     layer_prefix: str,
     weight_leaf: Any,
@@ -2695,6 +2795,29 @@ def _quantizer_child_names(act_path: str, quantizer: Any) -> tuple[str, ...]:
     if getattr(quantizer, "zero_point", None) is not None:
         names.append(f"{act_path}.zero_point")
     return tuple(names)
+
+
+type _ActivationSlots = dict[str, tuple[str, _ActivationEntry]]
+
+
+def _activation_mismatch(
+    path: str,
+    wrapper: str,
+    existing: Mapping[str, Any],
+    expected: _ActivationSlots,
+) -> str | None:
+    if existing.keys() != expected.keys():
+        return (
+            f"Pre-wrapped {wrapper} at {path!r} has slots "
+            f"{sorted(existing)}, expected {sorted(expected)}."
+        )
+    for slot, (act_path, entry) in expected.items():
+        if not _activation_quantizer_matches(existing[slot], entry):
+            return (
+                f"Pre-wrapped {wrapper} at {act_path!r} does not match "
+                f"checkpoint activation manifest ({entry.kind}, {entry.spec})."
+            )
+    return None
 
 
 def _collect_existing_activation_wrappers(
@@ -2765,13 +2888,27 @@ def _prepare_activation_template(
             name == prefix or name.startswith(dotted) for name in checkpoint.tensors
         )
 
+    def _keep_head_slots(
+        path: str,
+        parent: str,
+        candidates: tuple[Any, ...],
+        existing: Mapping[str, Any],
+        expected: _ActivationSlots,
+    ) -> None:
+        # Keep the whole quantizer, even if part of the tensor layout matches.
+        children: set[str] = set()
+        for act_path, entry in expected.values():
+            children.update(_activation_entry_child_specs(act_path, entry)[1])
+        for slot, quantizer in existing.items():
+            slot_path = f"{path}.{slot}" if path else slot
+            children.update(_quantizer_child_names(slot_path, quantizer))
+        for child in children:
+            logical_parents.setdefault(child, (parent, candidates))
+        forced_mismatches.update(children)
+
     existing_act, existing_attn = _collect_existing_activation_wrappers(template)
-    proj_entries: dict[
-        tuple[str | int, ...], dict[str, tuple[str, _ActivationEntry]]
-    ] = {}
-    attn_entries: dict[
-        tuple[str | int, ...], dict[str, tuple[str, _ActivationEntry]]
-    ] = {}
+    proj_entries: dict[tuple[str | int, ...], _ActivationSlots] = {}
+    attn_entries: dict[tuple[str | int, ...], _ActivationSlots] = {}
     if act_manifest is not None:
         for act_path, entry in act_manifest.entries.items():
             kind, target_path, site = _parse_activation_entry_path(act_path)
@@ -2791,7 +2928,7 @@ def _prepare_activation_template(
             bundle.weights,
         )
         if ignore_mismatched_head and _is_path_head(w_path, w_candidates):
-            template = _replace_tree_path(template, w_path, wrapper.layer)
+            template = replace_at_paths(template, {w_path: wrapper.layer})
             bias_name = f"{w_str}.bias" if w_str else "bias"
             if (
                 bias_name in checkpoint.tensors
@@ -2812,7 +2949,7 @@ def _prepare_activation_template(
         a_str = path_to_str(a_path)
         if ignore_mismatched_head and _is_path_head(a_path):
             template = eqx.tree_at(
-                lambda m, p=a_path: _get_tree_path(m, p).act_quant,
+                lambda m, p=a_path: get_at_path(m, p).act_quant,
                 template,
                 None,
                 is_leaf=lambda x: x is None or is_attention_act_quant(x),
@@ -2830,7 +2967,7 @@ def _prepare_activation_template(
 
     active_entries: dict[str, _ActivationEntry] = {}
 
-    # Pass A1: projection ActQuantized wrappers (innermost-first so nested paths stay valid)
+    projections: dict[tuple[str | int, ...], ActQuantized] = {}
     for proj_path in sorted(
         proj_entries, key=lambda p: (len(p), path_to_str(p)), reverse=True
     ):
@@ -2839,7 +2976,7 @@ def _prepare_activation_template(
         proj_str = path_to_str(proj_path)
         layer_prefix = f"{proj_str}.layer" if proj_str else "layer"
         try:
-            node = _get_tree_path(template, proj_path)
+            node = _template_module(template, proj_path)
         except (AttributeError, IndexError, KeyError, TypeError) as exc:
             ckpt_candidates = _head_weight_candidates(
                 layer_prefix, None, checkpoint, bundle.weights
@@ -2861,21 +2998,25 @@ def _prepare_activation_template(
             ) from exc
 
         inner_node = node.layer if is_act_quant_wrapper(node) else node
-        weight_leaf = getattr(inner_node, "weight", None)
-        head_candidates = _head_weight_candidates(
-            layer_prefix, weight_leaf, checkpoint, bundle.weights
-        )
-        is_head_proj = _is_path_head(proj_path, head_candidates)
-        if (
-            ignore_mismatched_head
-            and is_head_proj
-            and _is_head_projection_mismatched(
-                proj_path, inner_node, checkpoint, bundle.weights
+        head_candidates = (
+            _head_weight_candidates(
+                layer_prefix,
+                getattr(inner_node, "weight", None),
+                checkpoint,
+                bundle.weights,
             )
+            if ignore_mismatched_head
+            else ()
+        )
+        is_head_proj = ignore_mismatched_head and _is_path_head(
+            proj_path, head_candidates
+        )
+        if is_head_proj and _is_head_projection_mismatched(
+            proj_path, inner_node, checkpoint, bundle.weights
         ):
             # Unwrap pre-wrapped mismatched head in load_weights; skip wrapping in from_pretrained.
             if is_act_quant_wrapper(node):
-                template = _replace_tree_path(template, proj_path, inner_node)
+                template = replace_at_paths(template, {proj_path: inner_node})
             _mark_pruned_head_tensors(
                 checkpoint,
                 logical_parents,
@@ -2893,51 +3034,26 @@ def _prepare_activation_template(
                 for slot in _PROJECTION_ACT_SLOTS
                 if getattr(node, slot) is not None
             }
-            slots_mismatch = set(existing_slots) != set(slot_map) or any(
-                not _activation_quantizer_matches(existing_slots[slot], entry)
-                for slot, (_, entry) in slot_map.items()
+            mismatch = _activation_mismatch(
+                proj_str, "ActQuantized", existing_slots, slot_map
             )
-            if slots_mismatch:
-                if ignore_mismatched_head and is_head_proj:
-                    head_parent = f"{proj_str}.weight" if proj_str else "weight"
-                    child_names: list[str] = []
-                    for act_path, entry in slot_map.values():
-                        child_names.extend(
-                            _activation_entry_child_specs(act_path, entry)[1]
-                        )
-                    for slot, quantizer in existing_slots.items():
-                        slot_path = f"{proj_str}.{slot}" if proj_str else slot
-                        child_names.extend(_quantizer_child_names(slot_path, quantizer))
-                    for child_name in child_names:
-                        logical_parents.setdefault(
-                            child_name, (head_parent, head_candidates)
-                        )
-                        forced_mismatches.add(child_name)
-                    continue
-                if set(existing_slots) != set(slot_map):
-                    raise ValueError(
-                        f"Pre-wrapped ActQuantized at {proj_str!r} has slots "
-                        f"{sorted(existing_slots)}, expected {sorted(slot_map)}."
-                    )
-                for slot, (act_path, entry) in slot_map.items():
-                    if not _activation_quantizer_matches(existing_slots[slot], entry):
-                        raise ValueError(
-                            f"Pre-wrapped ActQuantized at {act_path!r} does not match "
-                            f"checkpoint activation manifest ({entry.kind}, {entry.spec})."
-                        )
+            if mismatch:
+                if not is_head_proj:
+                    raise ValueError(mismatch)
+                head_parent = f"{proj_str}.weight" if proj_str else "weight"
+                _keep_head_slots(
+                    proj_str, head_parent, head_candidates, existing_slots, slot_map
+                )
+                continue
         else:
             placeholders = {
                 slot: _make_placeholder_act_quantizer(act_path, entry)
                 for slot, (act_path, entry) in slot_map.items()
             }
-            template = _replace_tree_path(
-                template,
-                proj_path,
-                ActQuantized(
-                    node,
-                    placeholders.get("quantizer"),
-                    placeholders.get("output_quantizer"),
-                ),
+            projections[proj_path] = ActQuantized(
+                node,
+                placeholders.get("quantizer"),
+                placeholders.get("output_quantizer"),
             )
 
         for act_path, entry in slot_map.values():
@@ -2950,12 +3066,13 @@ def _prepare_activation_template(
                         child_name, (head_parent, head_candidates)
                     )
 
-    # Pass A2: attention AttentionActQuant containers
+    template = replace_at_paths(template, projections)
+    attention: dict[tuple[str | int, ...], AttentionActQuant] = {}
     for attn_path in sorted(attn_entries, key=path_to_str):
         site_map = attn_entries[attn_path]
         attn_str = path_to_str(attn_path)
         try:
-            attn_mod = _get_tree_path(template, attn_path)
+            attn_mod = _template_module(template, attn_path)
         except (AttributeError, IndexError, KeyError, TypeError) as exc:
             if ignore_mismatched_head and _is_path_head(attn_path):
                 head_sds = jax.ShapeDtypeStruct((), jnp.float32)
@@ -2984,70 +3101,30 @@ def _prepare_activation_template(
                     "expected AttentionActQuant or None."
                 )
             existing_sites = {
-                s
-                for s in _ATTENTION_ACT_SITES
-                if getattr(existing, s, None) is not None
+                site: getattr(existing, site)
+                for site in _ATTENTION_ACT_SITES
+                if getattr(existing, site) is not None
             }
-            sites_mismatch = existing_sites != set(site_map) or any(
-                not _activation_quantizer_matches(getattr(existing, site), entry)
-                for site, (_, entry) in site_map.items()
+            mismatch = _activation_mismatch(
+                attn_str, "AttentionActQuant", existing_sites, site_map
             )
-            if sites_mismatch:
-                if ignore_mismatched_head and _is_path_head(attn_path):
-                    head_sds = jax.ShapeDtypeStruct((), jnp.float32)
-                    for act_path, entry in site_map.values():
-                        _, wire_children, _ = _activation_entry_child_specs(
-                            act_path, entry
-                        )
-                        for child_name in wire_children:
-                            logical_parents.setdefault(
-                                child_name, (attn_str, (head_sds,))
-                            )
-                            forced_mismatches.add(child_name)
-                    for site in existing_sites:
-                        q_path = (
-                            f"{attn_str}.act_quant.{site}"
-                            if attn_str
-                            else f"act_quant.{site}"
-                        )
-                        for child_name in _quantizer_child_names(
-                            q_path, getattr(existing, site)
-                        ):
-                            logical_parents.setdefault(
-                                child_name, (attn_str, (head_sds,))
-                            )
-                            forced_mismatches.add(child_name)
-                    continue
-                if existing_sites != set(site_map):
-                    raise ValueError(
-                        f"Pre-wrapped AttentionActQuant at {attn_str!r} has sites "
-                        f"{sorted(existing_sites)}, expected {sorted(site_map)}."
-                    )
-                for site, (act_path, entry) in site_map.items():
-                    if not _activation_quantizer_matches(
-                        getattr(existing, site), entry
-                    ):
-                        raise ValueError(
-                            f"Pre-wrapped AttentionActQuant.{site} at {act_path!r} does not "
-                            f"match checkpoint activation manifest."
-                        )
+            if mismatch:
+                if not (ignore_mismatched_head and _is_path_head(attn_path)):
+                    raise ValueError(mismatch)
+                _keep_head_slots(
+                    f"{attn_str}.act_quant" if attn_str else "act_quant",
+                    attn_str,
+                    (jax.ShapeDtypeStruct((), jnp.float32),),
+                    existing_sites,
+                    site_map,
+                )
+                continue
         else:
             placeholders = {
                 site: _make_placeholder_act_quantizer(act_path, entry)
                 for site, (act_path, entry) in site_map.items()
             }
-            act_quant = AttentionActQuant(
-                q=placeholders.get("q"),
-                k=placeholders.get("k"),
-                v=placeholders.get("v"),
-                probs=placeholders.get("probs"),
-            )
-            template = eqx.tree_at(
-                lambda m, p=attn_path: _get_tree_path(m, p).act_quant,
-                template,
-                act_quant,
-                is_leaf=lambda x: x is None,
-            )
+            attention[(*attn_path, "act_quant")] = AttentionActQuant(**placeholders)
 
         for act_path, entry in site_map.values():
             active_entries[act_path] = entry
@@ -3061,7 +3138,7 @@ def _prepare_activation_template(
         if active_entries
         else None
     )
-    return template, active_act_manifest
+    return replace_at_paths(template, attention), active_act_manifest
 
 
 def _prepare_compute_template(
@@ -3139,7 +3216,7 @@ def _prepare_compute_template(
             else:
                 target_node: Any | None = None
                 try:
-                    target_node = _get_tree_path(template, str_to_path(path_str))
+                    target_node = _template_module(template, str_to_path(path_str))
                 except (AttributeError, IndexError, KeyError, TypeError):
                     target_node = None
                 if _is_pruned_head(path_str, target_node):
@@ -3160,11 +3237,11 @@ def _prepare_compute_template(
         return template
 
     # Unwrapped float template with compute=True: reconstruct ComputeLinear layers.
-    replacements: list[tuple[tuple[str | int, ...], ComputeLinear]] = []
+    replacements: dict[tuple[str | int, ...], ComputeLinear] = {}
     for path_str, entry in compute_manifest.entries.items():
         path_tuple = str_to_path(path_str)
         try:
-            target_node = _get_tree_path(template, path_tuple)
+            target_node = _template_module(template, path_tuple)
         except (AttributeError, IndexError, KeyError, TypeError) as exc:
             if not strict or _is_pruned_head(path_str, None):
                 continue
@@ -3186,19 +3263,9 @@ def _prepare_compute_template(
             backend="native",
             require_hardware=False,
         )
-        replacements.append((path_tuple, comp))
+        replacements[path_tuple] = comp
 
-    if not replacements:
-        return template
-    if len(replacements) == 1 and replacements[0][0] == ():
-        return replacements[0][1]
-    paths = [path_tuple for path_tuple, _ in replacements]
-    modules = [comp for _, comp in replacements]
-    return eqx.tree_at(
-        lambda tree: [_get_tree_path(tree, path_tuple) for path_tuple in paths],
-        template,
-        modules,
-    )
+    return replace_at_paths(template, replacements)
 
 
 def _prepare_quantized_template(
@@ -3217,37 +3284,26 @@ def _prepare_quantized_template(
 ]:
     if has_quantized_nodes(template):
         _reject_training_weights(template, context="loading a checkpoint")
-        require_unpacked_qarray(template)
-    bundle: _QuantizationBundle | None = checkpoint.quant_manifest
+        require_unpacked_qarray(template, allow_embeddings=True)
+    elif checkpoint.quant_manifest is None:
+        return template, None, {}, frozenset()
+
+    bundle = checkpoint.quant_manifest or _QuantizationBundle()
     logical_parents: dict[str, tuple[str, tuple[Any, ...]]] = {}
     forced_mismatches: set[str] = set()
-    if bundle is None:
-        template, _ = _prepare_activation_template(
+    active_act_manifest = None
+    if bundle.activations is not None or has_quantized_activations(template):
+        template, active_act_manifest = _prepare_activation_template(
             checkpoint,
             template,
-            _QuantizationBundle(),
+            bundle,
             strict=strict,
             ignore_mismatched_head=ignore_mismatched_head,
             tagger=tagger,
             logical_parents=logical_parents,
             forced_mismatches=forced_mismatches,
         )
-        _register_qarray_logical_parents(template, logical_parents)
-        return template, None, logical_parents, frozenset(forced_mismatches)
 
-    # Pass A1 & A2: Activation container reconstruction (ActQuantized / AttentionActQuant)
-    template, active_act_manifest = _prepare_activation_template(
-        checkpoint,
-        template,
-        bundle,
-        strict=strict,
-        ignore_mismatched_head=ignore_mismatched_head,
-        tagger=tagger,
-        logical_parents=logical_parents,
-        forced_mismatches=forced_mismatches,
-    )
-
-    # Pass A3: Compute layer reconstruction / per-path Policy check (before weights-None early return)
     template = _prepare_compute_template(
         checkpoint,
         template,
@@ -3333,7 +3389,10 @@ def _prepare_quantized_template(
                 pruned_head_children.add(f"{path}.{child_name}")
 
     for path, entry in manifest.entries.items():
+        resident = path in bundle.resident_packed
         if path not in template_leaves:
+            if resident:
+                raise ValueError(f"Unknown resident lookup {path!r} in model template.")
             continue
         leaf = template_leaves[path]
         if is_qarray(leaf):
@@ -3348,6 +3407,10 @@ def _prepare_quantized_template(
                     f"Quantized template leaf {path!r} has shape {list(leaf.logical_shape)} "
                     f"and encoding {leaf.encoding}, expected shape "
                     f"{list(entry.logical_shape)} and encoding {entry.encoding}."
+                )
+            if leaf.packed != resident:
+                raise ValueError(
+                    f"Quantized template residency differs at {path!r}. Use a floating template."
                 )
             active_entries[path] = entry
             if leaf.compute_dtype != entry.compute_dtype:
@@ -3377,19 +3440,19 @@ def _prepare_quantized_template(
                 f"has logical shape {list(entry.logical_shape)}, model has "
                 f"{list(leaf.shape)}.{hint}"
             )
-        unpacked = entry.encoding.layout(
-            entry.logical_shape, entry.compute_dtype, packed=False, path=path
+        layout = entry.encoding.layout(
+            entry.logical_shape, entry.compute_dtype, packed=resident, path=path
         )
         active_entries[path] = entry
         replacements[path] = lignax.QArray(
-            values=unpacked.values,
-            scale=unpacked.scale,
-            zero_point=unpacked.zero_point,
-            global_scale=unpacked.global_scale,
+            values=layout.values,
+            scale=layout.scale,
+            zero_point=layout.zero_point,
+            global_scale=layout.global_scale,
             encoding=entry.encoding,
             compute_dtype=entry.compute_dtype,
-            packed=False,
-            pad_last=0,
+            packed=resident,
+            pad_last=layout.pad_last,
         )
 
     if replacements:
@@ -3398,6 +3461,9 @@ def _prepare_quantized_template(
             template,
             is_leaf=_is_state_or_qarray,
         )
+
+    if bundle.resident_packed:
+        require_unpacked_qarray(template, allow_embeddings=True)
 
     if has_compute_layers(template):
         validate_compute_qarray_compatibility(template, label=checkpoint.label)
@@ -3416,6 +3482,7 @@ def _prepare_quantized_template(
     active_bundle = (
         _QuantizationBundle(
             weights=active_weights_manifest,
+            resident_packed=bundle.resident_packed,
             activations=active_act_manifest,
         )
         if active_weights_manifest is not None or active_act_manifest is not None
@@ -3438,6 +3505,11 @@ def _wire_expected(
                 _, wire_children, entry_codecs = _entry_child_specs(
                     path, entry, label="Quantized template"
                 )
+                if path in active_bundle.resident_packed:
+                    name = f"{path}.values"
+                    entry_codecs[name] = replace(
+                        entry_codecs[name], kind="resident_values"
+                    )
                 for child_name, (wire_shape, wire_dtype) in wire_children.items():
                     wire_expected[child_name] = jax.ShapeDtypeStruct(
                         wire_shape, wire_dtype

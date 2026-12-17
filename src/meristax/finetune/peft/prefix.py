@@ -150,10 +150,17 @@ class PrefixAttention(eqx.Module):
         inference: bool | None = None,
         mask: jax.Array | None = None,
         rotary: RotaryFactors | None = None,
+        valid_mask: jax.Array | None = None,
     ) -> jax.Array:
         key_prefix, key1, key2 = split_optional_key(key, 3, inference=inference)
         q, k, v = _project_qkv(
-            self.base, x, self.num_heads, self.head_dim, key=key, inference=inference
+            self.base,
+            x,
+            self.num_heads,
+            self.head_dim,
+            key=key,
+            inference=inference,
+            valid_mask=valid_mask,
         )
         q = _apply_nested_norm(getattr(self.base, "q_norm", None), q)
         k = _apply_nested_norm(getattr(self.base, "k_norm", None), k)
@@ -185,6 +192,14 @@ class PrefixAttention(eqx.Module):
             _check_cudnn_act_quant(act_quant)
             y = _fused_attention(q, k, v, allowed)
         else:
+            query_valid = key_valid = None
+            if act_quant is not None and valid_mask is not None:
+                query_valid = jnp.expand_dims(valid_mask, -3)
+                # The prefix contributes keys and values only, never queries.
+                prefix_rows = jnp.ones(
+                    (*query_valid.shape[:-2], self.state.shape[2], 1), dtype=bool
+                )
+                key_valid = jnp.concatenate([prefix_rows, query_valid], axis=-2)
             y = _unfused_dot_product_attention(
                 q,
                 k,
@@ -200,6 +215,8 @@ class PrefixAttention(eqx.Module):
                 ),
                 use_ellipsis=True,
                 act_quant=act_quant,
+                query_valid=query_valid,
+                key_valid=key_valid,
             )
 
         y = jnp.swapaxes(y, -3, -2).reshape(*x.shape[:-1], -1)
@@ -208,7 +225,12 @@ class PrefixAttention(eqx.Module):
             raise TypeError("Prefix attention requires a callable proj module.")
         # The same sites as the attention it replaces.
         y = _apply_module_last_dim(
-            cast(eqx.Module, projection), y, key=key, inference=inference, site=1
+            cast(eqx.Module, projection),
+            y,
+            key=key,
+            inference=inference,
+            site=1,
+            valid_mask=valid_mask,
         )
         return _call_dropout(getattr(self.base, "proj_drop", None), y, inference, key2)
 
@@ -507,14 +529,17 @@ def _project_qkv(
     *,
     key: jax.Array | None,
     inference: bool | None,
+    valid_mask: jax.Array | None = None,
 ):
     project = getattr(module, "_project_qkv", None)
     if project is None:
-        qkv = _apply_module_last_dim(module.qkv, x, key=key, inference=inference)
+        qkv = _apply_module_last_dim(
+            module.qkv, x, key=key, inference=inference, valid_mask=valid_mask
+        )
     else:
         # Subclasses such as PMDAttention and MaskedKeyAttention change the
         # qkv biases there.
-        qkv = project(x, key=key, inference=inference)
+        qkv = project(x, key=key, inference=inference, valid_mask=valid_mask)
     qkv = qkv.reshape(*x.shape[:-1], 3, num_heads, head_dim)
     q, k, v = jnp.moveaxis(qkv, -3, 0)
     return tuple(jnp.swapaxes(value, -3, -2) for value in (q, k, v))

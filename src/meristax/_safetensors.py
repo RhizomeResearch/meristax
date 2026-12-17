@@ -15,7 +15,7 @@ import itertools
 import json
 import os
 import struct
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from math import prod
 from pathlib import Path
@@ -337,7 +337,7 @@ def write_safetensors(
     encoded += b" " * (-len(encoded) % _DATA_ALIGNMENT)
     chunks = itertools.chain(
         (struct.pack("<Q", len(encoded)), encoded),
-        (_host_array(tensors[name]).reshape(-1).view(np.uint8) for name in order),
+        (chunk for name in order for chunk in iter_host_bytes(tensors[name])),
     )
     with path.open("wb") as handle:
         for chunk in chunks:
@@ -390,13 +390,61 @@ def _as_contiguous_host(array: Any) -> np.ndarray:
 def _host_array(tensor: Any) -> np.ndarray:
     """The bytes of *tensor* on the host, as a contiguous array."""
 
-    to_host_array = getattr(tensor, "to_host_array", None)
-    if callable(to_host_array):
-        return _as_contiguous_host(to_host_array())
     if isinstance(tensor, jax.Array) and any(
         device.platform != "cpu" for device in tensor.devices()
     ):
         # Even a transfer to a CPU device can cache the unpacked host buffer
         # on the source. Keep that cache on a disposable leaf instead.
-        tensor = jnp.copy(tensor)
+        tensor = jax.device_put(tensor, tensor.sharding, may_alias=False)
     return _as_contiguous_host(tensor)
+
+
+# Amortize device transfers without keeping the full host copy of a table alive.
+_HOST_CHUNK_BYTES = 2 << 20
+
+
+def _host_chunks(arr: Any, nbytes: int, *, row_ndim: int = 0) -> Iterator[np.ndarray]:
+    """Read consecutive rows without all-gathering a sharded table on device."""
+    if nbytes <= _HOST_CHUNK_BYTES or arr.ndim <= row_ndim or arr.shape[0] == 1:
+        yield _host_array(arr)
+        return
+
+    rows = max(1, _HOST_CHUNK_BYTES * arr.shape[0] // nbytes)
+    if not isinstance(arr, jax.Array) or arr.is_fully_replicated:
+        for start in range(0, arr.shape[0], rows):
+            # Disposable slices keep their host cache off the model buffer.
+            yield np.ascontiguousarray(arr[start : start + rows])
+        return
+    if not arr.is_fully_addressable:
+        raise ValueError(
+            "Streaming an array requires all of its shards on this process."
+        )
+
+    # Stitch only the overlapping part of each shard, skipping replica copies.
+    shards = [s for s in arr.addressable_shards if s.replica_id == 0]
+    for start in range(0, arr.shape[0], rows):
+        stop = min(start + rows, arr.shape[0])
+        chunk = np.empty((stop - start, *arr.shape[1:]), dtype=arr.dtype)
+        # A local shard lives on one device even inside a multi-device mesh.
+        with jax.set_mesh(None):
+            for shard in shards:
+                row, *rest = shard.index
+                first, last, _ = row.indices(arr.shape[0])
+                lo, hi = max(first, start), min(last, stop)
+                if lo < hi:
+                    chunk[lo - start : hi - start, *rest] = shard.data[
+                        lo - first : hi - first
+                    ]
+        yield chunk
+
+
+def iter_host_bytes(tensor: Any) -> Iterator[np.ndarray]:
+    """Stream a host or device tensor, or a writer proxy, in contiguous row order."""
+    to_host_chunks = getattr(tensor, "to_host_chunks", None)
+    chunks = (
+        _host_chunks(tensor, _nbytes(tensor))
+        if to_host_chunks is None
+        else to_host_chunks()
+    )
+    for chunk in chunks:
+        yield chunk.reshape(-1).view(np.uint8)

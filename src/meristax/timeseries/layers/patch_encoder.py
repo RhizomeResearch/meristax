@@ -1,16 +1,17 @@
 # Adapted from tfc-t0 and modified for JAX/Equinox; see NOTICE.
-from typing import cast
+from typing import ClassVar, cast
 
 import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
 
-from .registry import get_layer, register_layer
+from .registry import _valid_mask_kwargs, get_layer, register_layer
 from .residual_mlp import ResidualMlp
 
 
 @register_layer()
 class PatchEncoder(eqx.Module):
+    _accepts_valid_mask: ClassVar[bool] = True
     projection: ResidualMlp
     type_embeddings: eqx.nn.Embedding
     patch_size: int = eqx.field(static=True)
@@ -31,7 +32,9 @@ class PatchEncoder(eqx.Module):
         self.type_embeddings = eqx.nn.Embedding(3, embed_dim, key=key2)
         self.patch_size = patch_size
 
-    def __call__(self, values, mask, variate_type, *, key, inference=None):
+    def __call__(
+        self, values, mask, variate_type, *, key, inference=None, valid_mask=None
+    ):
         time = jnp.arange(self.patch_size, dtype=values.dtype) / self.patch_size
         time = jnp.broadcast_to(time, values.shape)
         validity = (mask == 0).astype(values.dtype)
@@ -39,5 +42,6 @@ class PatchEncoder(eqx.Module):
             jnp.concatenate((values, time, validity), axis=-1),
             key=key,
             inference=inference,
+            **_valid_mask_kwargs(self.projection, valid_mask),
         )
         return x + self.type_embeddings.weight[jnp.maximum(variate_type[:, :, 0], 0)]

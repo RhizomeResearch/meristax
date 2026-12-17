@@ -60,30 +60,25 @@ Pretrained weights keep their upstream licenses, which vary by family. Check the
 
 ## Installation
 
+For Meristax 3.0 before publication, follow the [source installation instructions](docs/getting-started.md#install) with
+Lignax 0.3. After publication, install the matching major release.
+
 ```bash
-pip install meristax
+pip install "meristax>=3,<4"
 ```
 
 Meristax supports Python 3.12 to 3.14. Optional extras add features that need heavier dependencies:
 
-| Extra        | Installs                         | Enables                                                                                                                    |
-| ------------ | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `extras`     | Pillow, scikit-learn, matplotlib | Image loading, NaFlex ViT preprocessing, and feature-map visualization                                                     |
-| `tokenizers` | `tokenizers` (Rust)              | `ClipBpeTokenizer`, `SentencePieceTokenizer`, and `EmbeddingGemma2Tokenizer`                                               |
-| `multimodal` | `meristax[tokenizers]`, Pillow   | EmbeddingGemma 2 image/video preprocessing alongside text and audio                                                        |
-| `onnx`       | jax2onnx, onnx, onnx-ir          | `meristax.onnx` export (float, quantized, >2 GiB); install `onnxruntime` or `onnxruntime-gpu` separately for `verify_onnx` |
-| `torch`      | torch, timm                      | Converting PyTorch checkpoints                                                                                             |
+| Extra        | Installs                         | Enables                                                                                            |
+| ------------ | -------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `extras`     | Pillow, scikit-learn, matplotlib | Image loading, NaFlex ViT preprocessing, and feature-map visualization                             |
+| `tokenizers` | `tokenizers` (Rust)              | `ClipBpeTokenizer`, `SentencePieceTokenizer`, and `EmbeddingGemma2Tokenizer`                       |
+| `multimodal` | `meristax[tokenizers]`, Pillow   | EmbeddingGemma 2 image/video preprocessing alongside text and audio                                |
+| `onnx`       | jax2onnx, onnx, onnx-ir          | [ONNX export and CPU verification](docs/export.md) including quantized models and files over 2 GiB |
+| `torch`      | torch, timm                      | Converting PyTorch checkpoints                                                                     |
 
 ```bash
-pip install "meristax[multimodal]"
-```
-
-To install from source:
-
-```bash
-git clone https://github.com/RhizomeResearch/meristax.git
-cd meristax
-pip install -e .
+pip install "meristax[multimodal]>=3,<4"
 ```
 
 ## Quickstart

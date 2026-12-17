@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import Any, cast
 
 import equinox as eqx
@@ -12,11 +13,14 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 
+from meristax.core.paths import replace_at_paths
+
 from ...core._prng import site_key, split_optional_key
 from ...core._quantize import (
     is_inside_activation_quantizer,
     is_quantized_weight,
     logical_owner_slot,
+    preserve_narrow_cast,
 )
 from ...core.layers._apply import (
     _apply_linear,
@@ -203,6 +207,13 @@ def accepts_keyword(fn, name: str, args: tuple = ()) -> bool:
         return True
 
 
+def scale_adapter_factor(factor: jax.Array, scale: jax.Array) -> jax.Array:
+    """Keep scaled FP16 factors wide until the other factor is applied."""
+    if factor.dtype == scale.dtype == jnp.float16:
+        scale = scale.astype(jnp.float32)
+    return factor * scale
+
+
 def as_activation(y: jax.Array, x: jax.Array) -> jax.Array:
     """Return a wrapper output *y* in the dtype of its floating input *x*.
 
@@ -210,7 +221,9 @@ def as_activation(y: jax.Array, x: jax.Array) -> jax.Array:
     weights under float16 activations); the wrapped layer must still hand the
     next layer the activation dtype.
     """
-    return y.astype(x.dtype) if jnp.issubdtype(x.dtype, jnp.floating) else y
+    if x.dtype != y.dtype and jnp.issubdtype(x.dtype, jnp.floating):
+        return preserve_narrow_cast(y.astype(x.dtype))
+    return y
 
 
 def apply_last_axis(
@@ -257,16 +270,49 @@ def merge_or_unwrap(unwrap: bool):
     return unwrap_merged if unwrap else (lambda wrapper: wrapper.merge())
 
 
+def _path_nodes(model: PyTree, path: Path) -> Iterator[Any]:
+    yield model
+    for part in path:
+        model = get_path(model, (part,))
+        yield model
+
+
 def inside_wrapper(model: PyTree, path: Path, wrapper: type) -> bool:
     """Return whether ``path`` names a ``wrapper`` module or lies inside one.
 
     Targets resolve from array leaves, which sit under the wrapper once a module
     is wrapped, so a resolved path never names the wrapper itself.
     """
-    return any(
-        isinstance(get_path(model, path[:depth]), wrapper)
-        for depth in range(len(path) + 1)
-    )
+    return any(isinstance(node, wrapper) for node in _path_nodes(model, path))
+
+
+def wrap_targets(
+    model: PyTree,
+    paths: tuple[Path, ...],
+    wrapper: type,
+    key: jax.Array,
+    build: Callable[[Path, Any, jax.Array], eqx.Module | None],
+) -> PyTree:
+    """Install wrappers in one pass over the model using sorted module paths."""
+    replacements = {}
+    # Existing wrappers retain their place in the key stream.
+    for path, subkey in zip(paths, jr.split(key, len(paths)), strict=True):
+        if inside_wrapper(model, path, wrapper):
+            continue
+        replacement = build(path, get_path(model, path), subkey)
+        if replacement is None:
+            continue
+        # A parent sorts before its children. Matching it would hide any
+        # same-method child from traversal and delta extraction.
+        for depth in range(len(path)):
+            parent = path[:depth]
+            if parent in replacements:
+                raise ValueError(
+                    f"Overlapping {wrapper.__name__} targets {path_to_str(parent)!r} "
+                    f"and {path_to_str(path)!r}. Select only the parent or its children."
+                )
+        replacements[path] = replacement
+    return replace_at_paths(model, replacements)
 
 
 FUSED_QKV_TARGET = TargetSpec(
@@ -282,13 +328,17 @@ class ModuleTargets:
     fused_qkv: tuple[Path, ...]
     """Wrappable fused QKV modules within the target depth and exclusions."""
 
+    @cached_property
+    def _fused_paths(self) -> frozenset[Path]:
+        return frozenset(self.fused_qkv)
+
     def is_fused_qkv(self, path: Path) -> bool:
         """Return whether the module at *path* projects queries, keys and values at once.
 
         Its tags say so, or, for models described only by their paths, a
         ``qkv`` path part does.
         """
-        return path in self.fused_qkv or "qkv" in {str(part) for part in path}
+        return "qkv" in path or path in self._fused_paths
 
 
 def resolve_module_targets(
@@ -380,8 +430,9 @@ def resolve_module_targets(
 def _wrapper_reading_base(
     model: PyTree, path: Path, own: type | None
 ) -> tuple[Path, eqx.Module] | None:
-    for depth in range(len(path)):
-        node = get_path(model, path[:depth])
+    for depth, node in enumerate(_path_nodes(model, path)):
+        if depth == len(path):
+            break
         if getattr(node, "_reads_base_weight", False) and not (
             own is not None and isinstance(node, own)
         ):

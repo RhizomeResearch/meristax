@@ -6,6 +6,7 @@ import dataclasses
 import json
 import subprocess
 import sys
+from typing import Literal
 
 import equinox as eqx
 import jax
@@ -53,6 +54,8 @@ from meristax.quantize import prepare_fixed_codes
 from meristax.utils import cost_analysis, count_params
 from meristax.vision._encoder_identity import encoder_array_digest
 from meristax.vision.layers.attention import MaskedKeyAttention
+
+from ._compute_sharding import assert_fp8_sharding_parity
 
 
 class _TwoLayerBlock(eqx.Module):
@@ -137,19 +140,17 @@ def _make_nvfp4_qweight(
 def _make_dora(
     base: eqx.nn.Linear | ComputeLinear,
     *,
-    rank: int = 4,
-    alpha: float = 8.0,
-    norm_impl: str = "dense",
+    norm_impl: Literal["dense", "factored"] = "dense",
     seed: int = 72,
     lora_b_scale: float | None = None,
     merged: bool = False,
-    **extra: object,
+    reference: mxft.DoRALinear | None = None,
 ) -> mxft.DoRALinear:
     cls = mxft.DoRAMergedLinear if merged else mxft.DoRALinear
     layer = cls(
         base,
-        rank=rank,
-        alpha=alpha,
+        rank=4,
+        alpha=8.0,
         scaling="alpha_over_r",
         dropout=0.0,
         eps=1e-6,
@@ -157,7 +158,9 @@ def _make_dora(
         train_base=False,
         mergeable=True,
         key=jr.PRNGKey(seed),
-        **extra,
+        lora_A=None if reference is None else reference.lora_A,
+        lora_B=None if reference is None else reference.lora_B,
+        magnitude=None if reference is None else reference.magnitude,
     )
     if lora_b_scale is not None:
         layer = eqx.tree_at(
@@ -325,9 +328,9 @@ def test_compute_linear_validation_allowlist_and_errors() -> None:
 
     # Invalid runtime options
     with pytest.raises(ValueError, match="backend"):
-        ComputeLinear(w, policy=lc.presets.fp8_rowwise, backend="auto")  # type: ignore[arg-type]
+        ComputeLinear(w, policy=lc.presets.fp8_rowwise, backend="auto")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="vmap_axes"):
-        ComputeLinear(w, policy=lc.presets.fp8_rowwise, vmap_axes="bad")  # type: ignore[arg-type]
+        ComputeLinear(w, policy=lc.presets.fp8_rowwise, vmap_axes="bad")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="require_hardware=True"):
         ComputeLinear(
             w, policy=lc.presets.fp8_rowwise, backend="emulated", require_hardware=True
@@ -344,13 +347,46 @@ def test_compute_linear_validation_allowlist_and_errors() -> None:
             ComputeLinear(
                 w,
                 policy=lc.presets.fp8_rowwise,
-                out_feature_axis=bad_axis,  # type: ignore[arg-type]
+                out_feature_axis=bad_axis,  # ty: ignore[invalid-argument-type]
             )
     with pytest.raises(TypeError, match="eqx.nn.Linear"):
         ComputeLinear.from_linear(
-            ComputeLinear(w, b, policy=lc.presets.fp8_rowwise),  # type: ignore[arg-type]
+            ComputeLinear(w, b, policy=lc.presets.fp8_rowwise),
             lc.presets.fp8_rowwise,
         )
+
+
+def test_compute_conversion_rejects_changes_to_linear_semantics() -> None:
+    class Inherited(eqx.nn.Linear):
+        pass
+
+    class Scaled(eqx.nn.Linear):
+        def __call__(self, x, *, key=None):
+            return 2 * super().__call__(x, key=key)
+
+    class WithMetadata(eqx.nn.Linear):
+        version: int = eqx.field(static=True, default=1)
+
+    policy = lc.presets.fp8_rowwise
+    key = jr.key(0)
+    inherited = Inherited(8, 8, key=key)
+    assert ComputeLinear.from_linear(inherited, policy).weight is inherited.weight
+    for layer in (
+        eqx.nn.Linear("scalar", 8, key=key),
+        eqx.nn.Linear(8, "scalar", key=key),
+        Scaled(8, 8, key=key),
+        WithMetadata(8, 8, key=key),
+    ):
+        report = mxq.explain_compute(layer, policy)
+        assert report.skipped == {"": "unsupported_linear"}
+        n_out, n_in = layer.weight.shape
+        site = mxq.ComputeSite("", "linear", policy, "float", n_in, n_out)
+        plan = mxq.ComputePlan((site,))
+        with pytest.raises(ValueError, match="ComputeLinear"):
+            ComputeLinear.from_linear(layer, policy)
+        for inspect_or_apply in (mxq.explain_compute, mxq.prepare_compute):
+            with pytest.raises(ValueError, match="ComputeLinear"):
+                inspect_or_apply(layer, plan)
 
 
 def test_compute_linear_zero_copy_conversions_and_without_bias() -> None:
@@ -401,12 +437,15 @@ def test_compute_linear_zero_copy_conversions_and_without_bias() -> None:
 
 
 def test_compute_linear_pytreedef_block_uniformity() -> None:
+    quartet = lc.presets.nvfp4_quartet_ii
     b0 = _TwoLayerBlock(
-        ComputeLinear.from_linear(_make_linear(32, 64, seed=1), lc.presets.mxfp8),
+        ComputeLinear.from_linear(_make_linear(32, 64, seed=1), quartet),
         ComputeLinear.from_linear(_make_linear(64, 32, seed=2), lc.presets.mxfp8),
     )
     b1 = _TwoLayerBlock(
-        ComputeLinear.from_linear(_make_linear(32, 64, seed=3), lc.presets.mxfp8),
+        ComputeLinear.from_linear(
+            _make_linear(32, 64, seed=3), lc.Policy.from_json(quartet.to_json())
+        ),
         ComputeLinear.from_linear(_make_linear(64, 32, seed=4), lc.presets.mxfp8),
     )
     assert jtu.tree_structure(b0) == jtu.tree_structure(b1)
@@ -618,19 +657,19 @@ def test_act_quantized_and_require_no_compute_layers_reject_compute() -> None:
 
 
 def test_compute_linear_enriches_compatibility_error() -> None:
+    # A partial NVFP4 tile fails even on devices with native FP4 support.
     comp = ComputeLinear.from_linear(
-        _make_linear(32, 32, seed=1),
-        lc.presets.nvfp4,
+        _make_linear(31, 32, seed=1),
+        dataclasses.replace(lc.presets.nvfp4, pad_contracting=False),
         backend="native",
-        require_hardware=True,
     )
-    x = jnp.ones((4, 32), dtype=jnp.bfloat16)
-    with pytest.raises(lignax.ComputeCompatibilityError) as exc_info:
+    x = jnp.ones((4, 31), dtype=jnp.bfloat16)
+    with pytest.raises(
+        lignax.ComputeCompatibilityError, match="required alignment"
+    ) as exc_info:
         comp(x)
     msg = str(exc_info.value)
-    assert "M=4" in msg
-    assert "K=32" in msg
-    assert "N=32" in msg
+    assert "ComputeLinear M=4, K=31, N=32" in msg
     assert "backend='native'" in msg
     assert "device_kind=" in msg
 
@@ -646,15 +685,19 @@ class _CustomNonSerializableQuantizer:
     """Custom OperandQuantizer that intentionally fails Policy.to_dict() with TypeError."""
 
     scale_bias: float = 1.0
-    encoding: lignax.Encoding = lc.presets.fp8_tensorwise.fprop.lhs.encoding
+    encoding: lignax.Encoding = dataclasses.field(
+        default_factory=lambda: lignax.Encoding(
+            lignax.formats.get("fp8_e4m3fn"), (lignax.ScaleLevel(lignax.Tensor()),)
+        )
+    )
     requires_key: bool = False
     contracting_multiple: int = 1
 
     def quantize_operand(self, x_canon, *, key, ctx):
         del key
-        return lc.QSpecQuantizer(lignax.QSpec(self.encoding)).quantize_operand(
-            x_canon * self.scale_bias, key=None, ctx=ctx
-        )
+        return lc.QSpecQuantizer(
+            lignax.QSpec(self.encoding, lignax.absmax)
+        ).quantize_operand(x_canon * self.scale_bias, key=None, ctx=ctx)
 
 
 class _MixedAttentionMLP(eqx.Module):
@@ -694,6 +737,29 @@ def _make_mixed_model(*, width: int = 256, seed: int = 10) -> _MixedAttentionMLP
         conv=eqx.nn.Conv2d(4, 4, 3, key=jr.PRNGKey(seed + 6)),
         narrow_in=_make_linear(32, width, seed=seed + 7),
         narrow_out=_make_linear(width, 32, seed=seed + 8),
+    )
+
+
+def test_custom_operand_executes_and_reports_its_descriptor() -> None:
+    model = eqx.filter_eval_shape(
+        eqx.nn.Linear, 256, 256, use_bias=False, dtype=jnp.float32, key=jr.key(9)
+    )
+    model = eqx.tree_at(lambda m: m.weight, model, jnp.ones_like(model.weight))
+    custom_q = _CustomNonSerializableQuantizer(scale_bias=1.25)
+    custom_policy = lc.Policy(
+        fprop=lc.GemmSpec(custom_q, custom_q),
+        grad_lhs=lc.HIGH_PRECISION,
+        grad_rhs=lc.HIGH_PRECISION,
+    )
+    custom_report = mxq.explain_compute(model, custom_policy, backend="emulated")
+    assert len(custom_report.matched) == 1
+    serialized_custom = json.dumps(custom_report.to_dict(), allow_nan=False)
+    assert "_CustomNonSerializableQuantizer" in serialized_custom
+
+    prepared = mxq.prepare_compute(model, custom_policy, backend="emulated")
+    # Both sides apply the custom factor before the otherwise exact constant dot.
+    np.testing.assert_allclose(
+        prepared(jnp.ones(256, jnp.float32)), 256 * 1.25**2, rtol=1e-6
     )
 
 
@@ -767,22 +833,10 @@ def test_compute_plan_merge_explain_prepare_strip_and_backend() -> None:
     with pytest.raises(ValueError, match="at least one"):
         mxq.ComputePlan.merge()
     with pytest.raises(ValueError, match="conflict"):
-        mxq.ComputePlan.merge(p_b0, conflict="keep")  # type: ignore[arg-type]
+        mxq.ComputePlan.merge(p_b0, conflict="keep")  # ty: ignore[invalid-argument-type]
     mismatched_site = dataclasses.replace(p_b0.sites[0], weight_storage="qarray")
     with pytest.raises(ValueError, match="mismatch"):
         mxq.ComputePlan.merge(p_b0, mxq.ComputePlan(sites=(mismatched_site,)))
-
-    # Non-serializable custom OperandQuantizer works in ComputePlanReport.to_dict()
-    custom_q = _CustomNonSerializableQuantizer(scale_bias=1.25)
-    custom_policy = lc.Policy(
-        fprop=lc.GemmSpec(custom_q, custom_q),
-        grad_lhs=lc.HIGH_PRECISION,
-        grad_rhs=lc.HIGH_PRECISION,
-    )
-    custom_report = mxq.explain_compute(model, custom_policy, backend="emulated")
-    assert len(custom_report.matched) == 4
-    serialized_custom = json.dumps(custom_report.to_dict(), allow_nan=False)
-    assert "_CustomNonSerializableQuantizer" in serialized_custom
 
     # prepare_compute with callable out_feature_axis, strip_compute, and with_compute_backend
     seen_paths: list[str] = []
@@ -1019,56 +1073,87 @@ def test_explain_compute_ordered_skip_reasons_and_qarray_checks() -> None:
         mxq.compute_plan(_make_linear(32, 32, seed=1), lc.presets.fp8_rowwise)
 
 
-def test_coalesced_vmap_checkpoint_per_example_grad_block2d_deq_and_ad_guards() -> None:
-    # Coalesced grad(vmap) and grad(vmap(checkpoint)) with non-divisible T=19 (Block2D padding)
+def test_explain_compute_maps_alignment_errors_to_projection_dimensions() -> None:
+    def layer(inputs: int, outputs: int) -> eqx.nn.Linear:
+        return eqx.filter_eval_shape(
+            eqx.nn.Linear, inputs, outputs, dtype=jnp.float32, key=jr.PRNGKey(0)
+        )
+
+    # K padding fixes the forward pass, but the transposed block still uses K
+    # as a free axis in dgrad.
+    tiled = mxq.explain_compute(layer(257, 256), lc.presets.nvfp4)
+    assert tiled.skipped[""] == "in_features_not_divisible"
+
+    strict = dataclasses.replace(lc.presets.mxfp8, pad_contracting=False)
+    dgrad = mxq.explain_compute(layer(256, 257), strict)
+    assert dgrad.skipped[""] == "out_features_not_divisible_for_dgrad"
+
+    aligned = layer(256, 256)
+    wgrad = mxq.explain_compute(aligned, strict, sample_tokens=197)
+    assert wgrad.skipped[""] == "sample_tokens_not_divisible"
+    plan = mxq.compute_plan(aligned, strict)
+    report = mxq.explain_compute(aligned, plan, sample_tokens=197)
+    assert report.skipped == {} and report.matched == plan.sites
+    assert report.explanations[""]["grad_rhs"]["misaligned_axes"] == ["contracting"]
+    assert "incompatible" in report.summary() and "grad_rhs" in report.summary()
+
+
+def _projection_batch(policy: lc.Policy) -> tuple[_TwoLayerBlock, jax.Array]:
     block = _TwoLayerBlock(
         _make_linear(32, 32, seed=21),
         _make_linear(32, 32, seed=22),
     )
-    plan = mxq.compute_plan(
-        block, lc.presets.nvfp4, min_in_features=16, min_out_features=16
-    )
+    plan = mxq.compute_plan(block, policy, min_in_features=16, min_out_features=16)
     comp = mxq.prepare_compute(block, plan, backend="emulated", vmap_axes="coalesce")
-    bound = mxq.bind_compute_keys(comp, jr.PRNGKey(23))
+    return mxq.bind_compute_keys(comp, jr.PRNGKey(23)), _rand(24, (3, 19, 32))
 
-    x_batch = _rand(24, (3, 19, 32))
 
-    def _loss_vmap(m: _TwoLayerBlock) -> jax.Array:
-        ys = jax.vmap(lambda xi: m(xi, inference=True))(x_batch)
+@pytest.mark.parametrize(
+    "policy", [lc.presets.nvfp4, lc.presets.nvfp4_quartet_ii], ids=["nvfp4", "quartet"]
+)
+def test_checkpoint_preserves_coalesced_gradients_with_odd_tokens(
+    policy: lc.Policy,
+) -> None:
+    bound, x_batch = _projection_batch(policy)
+
+    @eqx.filter_jit
+    @eqx.filter_value_and_grad
+    def loss(m: _TwoLayerBlock, checkpoint: bool) -> jax.Array:
+        def project(x):
+            return m(x, inference=True)
+
+        ys = jax.vmap(jax.checkpoint(project) if checkpoint else project)(x_batch)
         return jnp.mean(ys.astype(jnp.float32) ** 2)
 
-    def _loss_vmap_ckpt(m: _TwoLayerBlock) -> jax.Array:
-        ys = jax.vmap(jax.checkpoint(lambda xi: m(xi, inference=True)))(x_batch)
-        return jnp.mean(ys.astype(jnp.float32) ** 2)
-
-    val_a, grads_a = eqx.filter_jit(eqx.filter_value_and_grad(_loss_vmap))(bound)
-    val_b, grads_b = eqx.filter_jit(eqx.filter_value_and_grad(_loss_vmap_ckpt))(bound)
+    val_a, grads_a = loss(bound, False)
+    val_b, grads_b = loss(bound, True)
     assert jnp.isfinite(val_a)
     np.testing.assert_allclose(val_a, val_b, rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(
-        grads_a.fc1.weight, grads_b.fc1.weight, rtol=1e-3, atol=1e-3
-    )
+    for a, b in zip(jtu.tree_leaves(grads_a), jtu.tree_leaves(grads_b), strict=True):
+        reference = np.asarray(a, dtype=np.float32)
+        assert np.isfinite(reference).all() and np.any(reference)
+        np.testing.assert_allclose(b, reference, rtol=1e-3, atol=1e-3)
 
-    # Per-example vmap(grad) matches single-example grad lane-by-lane
-    comp_fp8 = mxq.prepare_compute(
-        block,
-        mxq.compute_plan(
-            block, lc.presets.fp8_rowwise, min_in_features=16, min_out_features=16
-        ),
-        backend="emulated",
-        vmap_axes="coalesce",
-    )
+
+def test_per_example_compute_gradients_match_each_lane_and_reject_higher_order_ad() -> (
+    None
+):
+    comp_fp8, x_batch = _projection_batch(lc.presets.fp8_rowwise)
 
     def _single_loss(m: _TwoLayerBlock, xi: jax.Array) -> jax.Array:
         return jnp.mean(m(xi, inference=True).astype(jnp.float32) ** 2)
 
-    per_ex_grads = eqx.filter_jit(
-        lambda m, xb: jax.vmap(lambda xi: eqx.filter_grad(_single_loss)(m, xi))(xb)
-    )(comp_fp8, x_batch)
-    ref_g0 = eqx.filter_jit(eqx.filter_grad(_single_loss))(comp_fp8, x_batch[0])
-    np.testing.assert_allclose(
-        per_ex_grads.fc1.weight[0], ref_g0.fc1.weight, rtol=1e-3, atol=1e-3
+    grad = eqx.filter_grad(_single_loss)
+    per_example = eqx.filter_jit(eqx.filter_vmap(grad, in_axes=(None, 0)))(
+        comp_fp8, x_batch
     )
+    single = eqx.filter_jit(grad)
+    for i, x in enumerate(x_batch):
+        expected = single(comp_fp8, x)
+        for actual, ref in zip(
+            jtu.tree_leaves(per_example), jtu.tree_leaves(expected), strict=True
+        ):
+            np.testing.assert_allclose(actual[i], ref, rtol=1e-3, atol=1e-3)
 
     # Fail-closed forward-mode jvp (TypeError) and second-order grad(grad) (NotImplementedError)
     single_x = x_batch[0]
@@ -1079,9 +1164,14 @@ def test_coalesced_vmap_checkpoint_per_example_grad_block2d_deq_and_ad_guards() 
             lambda z: jnp.sum(jax.grad(lambda u: jnp.sum(comp_fp8.fc1(u) ** 2))(z))
         )(single_x)
 
-    # DEQBlock with ComputeLinear runs forward & reverse-mode NeumannPhantom adjoint cleanly
+
+def test_deq_compute_projection_receives_a_finite_nonzero_adjoint() -> None:
     class _SmallDEQCell(eqx.Module):
         proj: eqx.nn.Linear | ComputeLinear
+
+        def __init__(self, proj, *, key):
+            del key
+            self.proj = proj
 
         def __call__(self, z: jax.Array, *args, **kwargs) -> jax.Array:
             del args, kwargs
@@ -1092,8 +1182,8 @@ def test_coalesced_vmap_checkpoint_per_example_grad_block2d_deq_and_ad_guards() 
     deq = DEQBlock(
         channels=32,
         depth=1,
-        module=lambda **kw: _SmallDEQCell(proj=deq_lin),
-        module_kwargs={},
+        module=_SmallDEQCell,
+        module_kwargs={"proj": deq_lin},
         injector=get_injector("add")(),
         stabilizer=get_stabilizer("identity")(),
         strategy=get_strategy("entry")(),
@@ -1116,7 +1206,8 @@ def test_coalesced_vmap_checkpoint_per_example_grad_block2d_deq_and_ad_guards() 
 
     deq_val, deq_grads = eqx.filter_jit(eqx.filter_value_and_grad(_deq_loss))(deq_comp)
     assert jnp.isfinite(deq_val)
-    assert jnp.all(jnp.isfinite(deq_grads.cell.blocks[0].proj.weight))
+    gradient = np.asarray(deq_grads.cell.blocks[0].proj.weight)
+    assert np.isfinite(gradient).all() and np.any(gradient)
 
 
 def test_cost_analysis_and_encoder_array_digest_on_compute_models() -> None:
@@ -1550,6 +1641,7 @@ def test_compute_linear_merge_unwrap_float_vs_qarray() -> None:
     comp_float = ComputeLinear.from_linear(
         lin, lc.presets.fp8_rowwise, backend="emulated"
     )
+    assert lin.bias is not None
     q_comp = ComputeLinear(
         _make_nvfp4_qweight(32, 32, seed=62),
         lin.bias.astype(jnp.bfloat16),
@@ -1637,13 +1729,7 @@ def test_native_dora_qdora_compute_linear_and_zero_dequant_residuals() -> None:
             lin, lc.presets.fp8_rowwise, backend="emulated"
         )
         dora_ref = _make_dora(lin, seed=72, lora_b_scale=0.1)
-        dora_comp = _make_dora(
-            comp,
-            seed=72,
-            lora_A=dora_ref.lora_A,
-            lora_B=dora_ref.lora_B,
-            magnitude=dora_ref.magnitude,
-        )
+        dora_comp = _make_dora(comp, reference=dora_ref)
         assert wants_batched_dispatch(dora_comp) is True
         val_ref, g_ref = _dora_ref_vg(dora_ref, x)
         val_comp, g_comp = _dora_comp_vg(dora_comp, x)
@@ -1688,9 +1774,8 @@ def test_native_dora_qdora_compute_linear_and_zero_dequant_residuals() -> None:
 
         val_q, g_q = _qdora_vg(diff)
         assert jnp.isfinite(val_q)
-        assert jnp.all(jnp.isfinite(g_q.lora_A))
-        assert jnp.all(jnp.isfinite(g_q.lora_B))
-        assert jnp.all(jnp.isfinite(g_q.magnitude))
+        for grad in (g_q.lora_A, g_q.lora_B, g_q.magnitude):
+            assert jnp.all(jnp.isfinite(grad)) and jnp.any(grad != 0)
 
     # 3) Zero cross-layer dequantized QDoRA residuals: 2-layer stack VJP residuals
     # must NOT contain any (64, 64) float weight tensor saved across layers.
@@ -1741,6 +1826,7 @@ def test_native_dora_qdora_compute_linear_and_zero_dequant_residuals() -> None:
 
 def test_masked_key_attention_zero_probe_skips_compute_linear(monkeypatch) -> None:
     attn_base = MaskedKeyAttention(32, 4, key=jr.PRNGKey(90))
+    assert attn_base.qkv.bias is not None and attn_base.proj.bias is not None
     attn_base = eqx.tree_at(
         lambda m: (m.qkv.weight, m.qkv.bias, m.proj.weight, m.proj.bias),
         attn_base,
@@ -1809,7 +1895,7 @@ def test_masked_key_attention_zero_probe_skips_compute_linear(monkeypatch) -> No
 
 def test_block_and_model_peft_wrappers_and_heads_on_compute_models() -> None:
     from meristax.finetune.heads import LinearHead, MLPHead
-    from meristax.vision.models import VisionTransformer
+    from meristax.vision.models.vit import VisionTransformer
 
     vit = VisionTransformer(
         img_size=32,
@@ -1887,145 +1973,9 @@ def test_multidevice_cpu_gspmd_auto_explicit_and_shard_map() -> None:
     if len(jax.devices()) < 4:
         pytest.skip("requires XLA_FLAGS=--xla_force_host_platform_device_count=4")
 
-    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
-
-    devs = np.array(jax.devices()[:4]).reshape(2, 2)
-    fc1 = _make_linear(32, 32, use_bias=False, dtype=jnp.bfloat16, seed=120)
-    fc2 = _make_linear(32, 32, use_bias=False, dtype=jnp.bfloat16, seed=121)
-    blk = _TwoLayerBlock(fc1=fc1, fc2=fc2)
-    plan = mxq.compute_plan(
-        blk, lc.presets.fp8_rowwise, min_in_features=16, min_out_features=16
+    block = _TwoLayerBlock(
+        fc1=_make_linear(32, 32, use_bias=False, dtype=jnp.bfloat16, seed=120),
+        fc2=_make_linear(32, 32, use_bias=False, dtype=jnp.bfloat16, seed=121),
     )
-    ref_blk = mxq.prepare_compute(blk, plan, backend="emulated")
-    x_host = jr.normal(jr.PRNGKey(122), (4, 8, 32), dtype=jnp.bfloat16)
-
-    def _loss(m: _TwoLayerBlock, inp: jax.Array) -> jax.Array:
-        ys = jax.vmap(lambda xi: m(xi, inference=True))(inp)
-        return jnp.mean(ys.astype(jnp.float32) ** 2)
-
-    val_ref, g_ref = eqx.filter_jit(eqx.filter_value_and_grad(_loss))(ref_blk, x_host)
-
-    def _shard_inputs(
-        mesh: Mesh, template: _TwoLayerBlock
-    ) -> tuple[_TwoLayerBlock, jax.Array, jax.Array, jax.Array]:
-        w1 = jax.device_put(fc1.weight, NamedSharding(mesh, PartitionSpec("tp", None)))
-        w2 = jax.device_put(fc2.weight, NamedSharding(mesh, PartitionSpec(None, "tp")))
-        sharded_blk = eqx.tree_at(
-            lambda m: (m.fc1.weight, m.fc2.weight), template, (w1, w2)
-        )
-        x_sh = jax.device_put(
-            x_host, NamedSharding(mesh, PartitionSpec("dp", None, None))
-        )
-        return sharded_blk, w1, w2, x_sh
-
-    # 1) GSPMD AxisType.Auto on 2x2 (dp, tp) mesh
-    mesh_auto = Mesh(devs, ("dp", "tp"), axis_types=(AxisType.Auto, AxisType.Auto))
-    with jax.set_mesh(mesh_auto):
-        m_auto, _, _, x_auto = _shard_inputs(mesh_auto, ref_blk)
-        val_auto, g_auto = eqx.filter_jit(eqx.filter_value_and_grad(_loss))(
-            m_auto, x_auto
-        )
-        np.testing.assert_allclose(
-            float(val_auto), float(val_ref), rtol=2e-2, atol=2e-2
-        )
-        np.testing.assert_allclose(
-            np.asarray(g_auto.fc1.weight, dtype=np.float32),
-            np.asarray(g_ref.fc1.weight, dtype=np.float32),
-            rtol=5e-2,
-            atol=5e-2,
-        )
-
-    # 2) GSPMD AxisType.Explicit (column-parallel out_feature_axis="tp", row-parallel out_feature_axis=())
-    mesh_exp = Mesh(
-        devs, ("dp", "tp"), axis_types=(AxisType.Explicit, AxisType.Explicit)
-    )
-    m_exp_base = mxq.prepare_compute(
-        blk,
-        plan,
-        backend="emulated",
-        out_feature_axis=lambda p, _l: "tp" if p == "fc1" else (),
-    )
-    with jax.set_mesh(mesh_exp):
-        m_exp, _, _, x_exp = _shard_inputs(mesh_exp, m_exp_base)
-        # Verify forward output shardings preserve leading "dp" and trailing "tp"/None
-        y_fc1 = jax.jit(
-            lambda m, inp: jax.vmap(
-                lambda xi: _apply_linear(m.fc1, xi, inference=True)
-            )(inp)
-        )(m_exp, x_exp)
-        assert jax.typeof(y_fc1).sharding.spec == PartitionSpec("dp", None, "tp")
-        y_fc2 = jax.jit(
-            lambda m, inp: jax.vmap(
-                lambda xi: _apply_linear(m.fc2, xi, inference=True)
-            )(inp)
-        )(m_exp, y_fc1)
-        assert jax.typeof(y_fc2).sharding.spec == PartitionSpec("dp", None, None)
-
-        val_exp, g_exp = eqx.filter_jit(eqx.filter_value_and_grad(_loss))(m_exp, x_exp)
-        np.testing.assert_allclose(float(val_exp), float(val_ref), rtol=2e-2, atol=2e-2)
-        np.testing.assert_allclose(
-            np.asarray(g_exp.fc1.weight, dtype=np.float32),
-            np.asarray(g_ref.fc1.weight, dtype=np.float32),
-            rtol=5e-2,
-            atol=5e-2,
-        )
-
-    # 3) Explicit 2D shard_map with ShardAxes.column_parallel and ShardAxes.row_parallel
-    m_sm_base = mxq.prepare_compute(
-        blk,
-        plan,
-        backend="emulated",
-        shard_axes=lambda p, _l: (
-            lc.ShardAxes.column_parallel(tp=("tp",))
-            if p == "fc1"
-            else lc.ShardAxes.row_parallel(tp=("tp",))
-        ),
-    )
-    with jax.set_mesh(mesh_auto):
-        _, w1, w2, x_sm = _shard_inputs(mesh_auto, m_sm_base)
-
-        @jax.jit
-        def _run_shard_map(w1_arr, w2_arr, x_arr):
-            def _body(w1_s, w2_s, x_s):
-                def _local_loss(w1_l, w2_l):
-                    ml = eqx.tree_at(
-                        lambda m: (m.fc1.weight, m.fc2.weight), m_sm_base, (w1_l, w2_l)
-                    )
-                    h = jax.vmap(lambda xi: _apply_linear(ml.fc1, xi, inference=True))(
-                        x_s
-                    )
-                    h = jax.nn.gelu(h)
-                    y = jax.vmap(lambda xi: _apply_linear(ml.fc2, xi, inference=True))(
-                        h
-                    )
-                    y = jax.lax.psum(y, "tp")
-                    return jax.lax.pmean(jnp.mean(y.astype(jnp.float32) ** 2), "dp")
-
-                l_val, (gw1, gw2) = jax.value_and_grad(_local_loss, argnums=(0, 1))(
-                    w1_s, w2_s
-                )
-                return l_val, gw1, gw2
-
-            return jax.shard_map(
-                _body,
-                mesh=mesh_auto,
-                in_specs=(
-                    PartitionSpec("tp", None),
-                    PartitionSpec(None, "tp"),
-                    PartitionSpec("dp", None, None),
-                ),
-                out_specs=(
-                    PartitionSpec(),
-                    PartitionSpec("tp", None),
-                    PartitionSpec(None, "tp"),
-                ),
-            )(w1_arr, w2_arr, x_arr)
-
-        val_sm, gw1_sm, _ = _run_shard_map(w1, w2, x_sm)
-        np.testing.assert_allclose(float(val_sm), float(val_ref), rtol=2e-2, atol=2e-2)
-        np.testing.assert_allclose(
-            np.asarray(gw1_sm, dtype=np.float32),
-            np.asarray(g_ref.fc1.weight, dtype=np.float32),
-            rtol=5e-2,
-            atol=5e-2,
-        )
+    x = jr.normal(jr.PRNGKey(122), (4, 8, 32), dtype=jnp.bfloat16)
+    assert_fp8_sharding_parity(block, x, jax.devices()[:4], backend="emulated")

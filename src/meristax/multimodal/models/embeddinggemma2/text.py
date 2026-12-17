@@ -18,6 +18,7 @@ from meristax.core.layers._quantize import (
     AttentionActQuant,
     QuantScaleBridges,
     _apply_act_quant,
+    _quantize_attention_operands,
 )
 from meristax.core.layers.attention import (
     _validate_chunked_probs_quantizer,
@@ -122,11 +123,17 @@ class TextPLE(eqx.Module):
         self,
         inputs_embeds: Float[Array, "L D"],
         *,
+        valid_mask: jax.Array | None = None,
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
     ) -> Float[Array, "L depth ple_dim"]:
         projected = _apply_linear(
-            self.proj, inputs_embeds, key=key, inference=inference, site=0
+            self.proj,
+            inputs_embeds,
+            key=key,
+            inference=inference,
+            valid_mask=valid_mask,
+            site=0,
         )
         projected = projected * jnp.asarray(self.dim**-0.5, dtype=projected.dtype)
         projected = projected.reshape(inputs_embeds.shape[0], self.depth, self.ple_dim)
@@ -160,15 +167,26 @@ class TextPLEBlock(eqx.Module):
         hidden_states: Float[Array, "L D"],
         per_layer_input: Float[Array, "L ple_dim"],
         *,
+        valid_mask: jax.Array | None = None,
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
     ) -> Float[Array, "L D"]:
         gated = _apply_linear(
-            self.input_gate, hidden_states, key=key, inference=inference, site=0
+            self.input_gate,
+            hidden_states,
+            key=key,
+            inference=inference,
+            valid_mask=valid_mask,
+            site=0,
         )
         gated = jax.nn.gelu(gated, approximate=True) * per_layer_input
         projected = _apply_linear(
-            self.projection, gated, key=key, inference=inference, site=1
+            self.projection,
+            gated,
+            key=key,
+            inference=inference,
+            valid_mask=valid_mask,
+            site=1,
         )
         return hidden_states + rms_norm(self.post_norm, projected)
 
@@ -199,13 +217,20 @@ class TextMLP(eqx.Module):
         self,
         x: Float[Array, "L D"],
         *,
+        valid_mask: jax.Array | None = None,
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
     ) -> Float[Array, "L D"]:
-        g = _apply_linear(self.gate, x, key=key, inference=inference, site=0)
-        u = _apply_linear(self.up, x, key=key, inference=inference, site=1)
+        g = _apply_linear(
+            self.gate, x, key=key, inference=inference, valid_mask=valid_mask, site=0
+        )
+        u = _apply_linear(
+            self.up, x, key=key, inference=inference, valid_mask=valid_mask, site=1
+        )
         h = jax.nn.gelu(g, approximate=True) * u
-        return _apply_linear(self.down, h, key=key, inference=inference, site=2)
+        return _apply_linear(
+            self.down, h, key=key, inference=inference, valid_mask=valid_mask, site=2
+        )
 
 
 def _block_local_sliding_attention(
@@ -236,9 +261,10 @@ def _block_local_sliding_attention(
         probs_n_group = _validate_chunked_probs_quantizer(
             act_quant.probs, total_elements=total_elements
         )
-        q = _apply_act_quant(act_quant.q, q)
-        k = _apply_act_quant(act_quant.k, k)
-        v = _apply_act_quant(act_quant.v, v)
+        rows = key_valid[None, :, None]
+        q, k, v = _quantize_attention_operands(
+            act_quant, q, k, v, query_valid=rows, key_valid=rows
+        )
 
     if pad_right > 0:
         q_pad = jnp.pad(q, ((0, 0), (0, pad_right), (0, 0)))
@@ -276,9 +302,8 @@ def _block_local_sliding_attention(
         if act_quant is not None and act_quant.probs is not None:
             weights_3d = weights.reshape(q_heads, block_size, win_len)
             valid_mask = allowed.reshape(1, block_size, win_len)
-            if pad_right > 0:
-                q_valid = (start + q_offsets[:, 0]) < seq_len
-                valid_mask = valid_mask & q_valid[None, :, None]
+            q_valid = valid_pad[start + q_offsets[:, 0] + sliding_window]
+            valid_mask = valid_mask & q_valid[None, :, None]
             weights_3d = _apply_act_quant(
                 act_quant.probs,
                 weights_3d,
@@ -366,9 +391,30 @@ class TextAttention(eqx.Module):
         inference: bool | None = None,
     ) -> Float[Array, "L D"]:
         seq_len = x.shape[0]
-        q = _apply_linear(self.q, x, key=key, inference=inference, site=0)
-        k = _apply_linear(self.k, x, key=key, inference=inference, site=1)
-        v = _apply_linear(self.v, x, key=key, inference=inference, site=2)
+        q = _apply_linear(
+            self.q,
+            x,
+            key=key,
+            inference=inference,
+            valid_mask=key_valid[:, None],
+            site=0,
+        )
+        k = _apply_linear(
+            self.k,
+            x,
+            key=key,
+            inference=inference,
+            valid_mask=key_valid[:, None],
+            site=1,
+        )
+        v = _apply_linear(
+            self.v,
+            x,
+            key=key,
+            inference=inference,
+            valid_mask=key_valid[:, None],
+            site=2,
+        )
 
         q = jnp.swapaxes(q.reshape(seq_len, self.num_heads, self.head_dim), 0, 1)
         k = jnp.swapaxes(k.reshape(seq_len, self.num_kv_heads, self.head_dim), 0, 1)
@@ -390,6 +436,8 @@ class TextAttention(eqx.Module):
                     q,
                     k,
                     v,
+                    query_valid=key_valid[None, :, None],
+                    key_valid=key_valid[None, :, None],
                     allowed=allowed,
                     chunk_size=seq_len,
                     scale=1.0,
@@ -412,6 +460,8 @@ class TextAttention(eqx.Module):
                 q,
                 k,
                 v,
+                query_valid=key_valid[None, :, None],
+                key_valid=key_valid[None, :, None],
                 allowed=key_valid[None, None, :],
                 chunk_size=self.full_attention_chunk_size,
                 scale=1.0,
@@ -420,7 +470,14 @@ class TextAttention(eqx.Module):
             )
 
         merged = jnp.swapaxes(attn_out, 0, 1).reshape(seq_len, -1)
-        return _apply_linear(self.proj, merged, key=key, inference=inference, site=3)
+        return _apply_linear(
+            self.proj,
+            merged,
+            key=key,
+            inference=inference,
+            valid_mask=key_valid[:, None],
+            site=3,
+        )
 
 
 class TextBlock(eqx.Module):
@@ -482,6 +539,12 @@ class TextBlock(eqx.Module):
         )
         self.layer_scalar = jnp.ones((1,), dtype=jnp.float32)
 
+    @staticmethod
+    def _quant_output_mask(
+        x: Array, per_layer_input: Array, key_valid: Array, *args: Any, **kwargs: Any
+    ) -> Array:
+        return key_valid[..., None]
+
     def __call__(
         self,
         x: Float[Array, "L D"],
@@ -502,10 +565,21 @@ class TextBlock(eqx.Module):
         )
         x = x + rms_norm(self.post_attn_norm, h)
 
-        h = self.mlp(rms_norm(self.norm2, x), key=k_mlp, inference=inference)
+        h = self.mlp(
+            rms_norm(self.norm2, x),
+            key=k_mlp,
+            inference=inference,
+            valid_mask=key_valid[:, None],
+        )
         x = x + rms_norm(self.post_mlp_norm, h)
 
-        x = self.ple_block(x, per_layer_input, key=k_ple, inference=inference)
+        x = self.ple_block(
+            x,
+            per_layer_input,
+            key=k_ple,
+            inference=inference,
+            valid_mask=key_valid[:, None],
+        )
         return x * jax.lax.stop_gradient(self.layer_scalar).astype(x.dtype)
 
 
@@ -712,7 +786,9 @@ class EmbeddingGemma2TextModel(eqx.Module):
         k_ple, k_proj, *block_keys = split_optional_key(
             key, 2 + self.depth, inference=inference
         )
-        per_layer_inputs = self.ple(inputs_embeds, key=k_ple, inference=inference)
+        per_layer_inputs = self.ple(
+            inputs_embeds, key=k_ple, inference=inference, valid_mask=key_valid[:, None]
+        )
 
         seq_len = inputs_embeds.shape[0]
         sliding_rotary = make_1d_rotary_factors(
@@ -749,7 +825,12 @@ class EmbeddingGemma2TextModel(eqx.Module):
 
         hidden = rms_norm(self.norm, hidden)
         return _apply_linear(
-            self.embedding_projection, hidden, key=k_proj, inference=inference, site=0
+            self.embedding_projection,
+            hidden,
+            key=k_proj,
+            inference=inference,
+            valid_mask=key_valid[:, None],
+            site=0,
         )
 
     def pool_and_normalize(
@@ -760,11 +841,12 @@ class EmbeddingGemma2TextModel(eqx.Module):
         truncate_dim: int | None = None,
     ) -> Float[Array, " D"]:
         """Float32 masked mean pool, optional MRL slice, and float32 L2 normalization."""
-        mask_f32 = jnp.asarray(attention_mask, dtype=jnp.float32)[:, None]
-        denom = jnp.maximum(
-            jnp.sum(mask_f32, axis=0), jnp.asarray(1.0, dtype=jnp.float32)
-        )
-        pooled = jnp.sum(token_features.astype(jnp.float32) * mask_f32, axis=0) / denom
+        valid = jnp.asarray(attention_mask, dtype=jnp.bool_)[:, None]
+        denom = jnp.maximum(jnp.sum(valid, axis=0, dtype=jnp.float32), 1.0)
+        # Drop nonfinite padding before the reduction. An explicit selection
+        # also exports to ONNX with a dynamic batch dimension.
+        tokens = jnp.where(valid, token_features.astype(jnp.float32), 0.0)
+        pooled = jnp.sum(tokens, axis=0) / denom
         if truncate_dim is not None:
             if (
                 isinstance(truncate_dim, bool)

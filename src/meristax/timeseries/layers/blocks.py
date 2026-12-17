@@ -1,5 +1,5 @@
 # Adapted from tfc-t0 and modified for JAX/Equinox; see NOTICE.
-from typing import cast
+from typing import ClassVar, cast
 
 import equinox as eqx
 import jax.random as jr
@@ -8,11 +8,12 @@ from meristax.core._prng import split_for_mode
 from meristax.core.layers import RMSNormGated, SwiGluFused
 
 from .axis_attn import AxisAttention
-from .registry import get_layer, register_layer
+from .registry import _valid_mask_kwargs, get_layer, register_layer
 
 
 @register_layer()
 class T0Block(eqx.Module):
+    _accepts_valid_mask: ClassVar[bool] = True
     attn_norm: RMSNormGated
     attn: AxisAttention
     ffn_norm: RMSNormGated
@@ -51,13 +52,23 @@ class T0Block(eqx.Module):
         *,
         time_attn_mask,
         group_attn_mask,
+        valid_mask=None,
         key,
         inference=None,
     ):
         key1, key2, key3 = split_for_mode(key, 3, inference=inference)
         mask = time_attn_mask if self.attention_type == "time" else group_attn_mask
-        x += self.attn(self.attn_norm(x), mask, key=key1, inference=inference)
+        x += self.attn(
+            self.attn_norm(x),
+            mask,
+            key=key1,
+            inference=inference,
+            **_valid_mask_kwargs(self.attn, valid_mask),
+        )
         shape = x.shape
         flat = self.ffn_norm(x).reshape(-1, shape[-1])
-        out = self.ffn(flat, key=key2, inference=inference).reshape(shape)
+        flat_valid = None if valid_mask is None else valid_mask.reshape(-1, 1)
+        out = self.ffn(
+            flat, key=key2, inference=inference, valid_mask=flat_valid
+        ).reshape(shape)
         return x + self.ffn_dropout(out, key=key3, inference=inference)

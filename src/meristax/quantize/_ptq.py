@@ -16,9 +16,13 @@ import jax.numpy as jnp
 import lignax
 from jax.typing import DTypeLike
 from lignax.allocate import score_hessian_trace
-from lignax.ptq import GPTQDiagnostics, HessianFactor, InputStats
+from lignax.ptq import HessianFactor, InputStats
 
-from meristax.core._quantize import require_no_compute_layers
+from meristax.core._quantize import (
+    is_lookup_embedding,
+    require_lookup_dtype,
+    require_no_compute_layers,
+)
 from meristax.core.paths import get_at_path, path_to_str, str_to_path
 
 from ._collector_rt import Batches, DEQConvergenceStats, describe_deq_stats
@@ -39,16 +43,18 @@ from ._paths import (
     physical_paths,
     planned_specs,
     reattach_act_quant,
+    with_leaves,
     with_placed_leaves,
 )
 from ._placement import (
     Placement,
     place_tree,
     require_own_copies,
+    solver_mesh,
     stage,
     with_automatic_sharding,
 )
-from ._plan import as_rows, dequantize, round_to_nearest
+from ._plan import as_rows, dequantize, require_finite_rounding, round_to_nearest
 from ._report import Report, audit_health
 from ._topology import (
     Projection,
@@ -95,6 +101,8 @@ class LeafWeightPTQEntry:
     bias_correction_skip_reason: str | None = None
     magr_linf_before: float | None = None
     magr_linf_after: float | None = None
+    method_requested: WeightPTQMethod | None = None
+    resident_packed: bool = False
 
 
 @dataclass(frozen=True)
@@ -144,13 +152,13 @@ def input_moments(stats: InputStats) -> tuple[jax.Array, jax.Array]:
     return with_automatic_sharding(_moments(stats))
 
 
-@functools.partial(jax.jit, static_argnames=("percdamp", "actorder"))
+@functools.partial(jax.jit, static_argnames=("percdamp", "actorder", "keep_root"))
 def factor_hessian(
-    hessian: jax.Array, *, percdamp: float, actorder: bool
+    hessian: jax.Array, *, percdamp: float, actorder: bool, keep_root: bool = False
 ) -> HessianFactor:
-    factor = lignax.ptq.factor_hessian(hessian, percdamp=percdamp, actorder=actorder)
-    # GPTQ rejects a factor that claims to be permuted if its columns were sorted already.
-    return dataclasses.replace(factor, is_permuted=None)
+    return lignax.ptq.factor_hessian(
+        hessian, percdamp=percdamp, actorder=actorder, keep_root=keep_root
+    )
 
 
 def _gptq(
@@ -160,11 +168,17 @@ def _gptq(
     *,
     compute_dtype: DTypeLike,
     out_axis: int,
-) -> Any:
+) -> tuple[lignax.QArray, jax.Array, jax.Array]:
     solver = lignax.ptq.gptq
     if weight.ndim > 2 or out_axis != 0:
         solver = functools.partial(lignax.ptq.gptq_conv, out_axis=out_axis)
-    return solver(weight, factor, spec, compute_dtype=compute_dtype, return_info=True)
+    result = solver(weight, factor, spec, compute_dtype=compute_dtype, return_info=True)
+    assert isinstance(result, tuple)
+    quantized, info = result
+    # Keep only the status so XLA can drop the extra triangular solve
+    # for the damped baseline. The report measures the deployed error.
+    invalid = info.nonfinite_input | (info.nonfinite_output_count > 0)
+    return quantized, invalid, info.fell_back_to_rtn
 
 
 _jitted_gptq = jax.jit(_gptq, static_argnames=("spec", "compute_dtype", "out_axis"))
@@ -178,10 +192,10 @@ def solve_gptq(
     *,
     compute_dtype: DTypeLike,
     out_axis: int = 0,
-) -> tuple[lignax.QArray, GPTQDiagnostics]:
+) -> tuple[lignax.QArray, bool]:
     """Quantize the weight at *path*, whose *out_axis* indexes the outputs, with GPTQ.
 
-    The diagnostics are on the host.
+    Also return whether the solver fell back to plain rounding.
 
     Raises:
         ValueError: If the weight or the factored Hessian is not finite.
@@ -189,25 +203,22 @@ def solve_gptq(
     # lignax converts the codes in a program of their own. On CUDA, one program for all of
     # it returns wrong 2-bit codes for some shapes, and crashes XLA for others.
     solve = _gptq if spec.encoding.format.bits == 2 else _jitted_gptq
-    quantized, info = solve(
+    quantized, invalid, fallback = solve(
         weight, factor, spec, compute_dtype=compute_dtype, out_axis=out_axis
     )
-    info = jax.device_get(info)
-    if info.nonfinite_input or info.nonfinite_output_count:
+    invalid, fallback = jax.device_get((invalid, fallback))
+    if invalid:
         raise ValueError(
             f"The weight {path!r} or the Hessian of its inputs is not finite."
         )
-    return quantized, info
+    return quantized, bool(fallback)
 
 
 @functools.partial(jax.jit, static_argnames=("spec", "compute_dtype"))
-def _round_in_range(
-    weight: jax.Array,
-    params: lignax.calibrate.CalibratedParams,
-    spec: lignax.QSpec,
-    *,
-    compute_dtype: DTypeLike,
+def _round_mse(
+    weight: jax.Array, spec: lignax.QSpec, *, compute_dtype: DTypeLike
 ) -> lignax.QArray:
+    params = lignax.calibrate.mse(weight, spec)
     return params.quantize(weight, spec, compute_dtype=compute_dtype)
 
 
@@ -220,13 +231,11 @@ def _quantize_alone(
     compute_dtype: DTypeLike,
 ) -> lignax.QArray:
     """Quantize the weight at *path* with a *method* that does not read its inputs."""
-    if method != "mse":
-        return round_to_nearest(weight, spec, compute_dtype=compute_dtype)
+    round_weight = _round_mse if method == "mse" else round_to_nearest
     try:
-        params = lignax.calibrate.mse(weight, spec)
+        return round_weight(weight, spec, compute_dtype=compute_dtype)
     except ValueError as exc:
-        raise ValueError(f"method='mse' cannot quantize {path!r}: {exc}") from exc
-    return _round_in_range(weight, params, spec, compute_dtype=compute_dtype)
+        raise ValueError(f"method={method!r} cannot quantize {path!r}: {exc}") from exc
 
 
 @functools.partial(jax.jit, static_argnames=("alpha", "num_iters"))
@@ -261,7 +270,7 @@ def _correct_bias(
     float_mean: jax.Array | None,
     *,
     masked_rows: tuple[tuple[int, int], ...],
-) -> jax.Array:
+) -> tuple[jax.Array, jax.Array]:
     """Add to *bias* what the mean output lost by replacing the weight *original* with *new*.
 
     This is ``original @ float_mean - new @ mean``. If the mean input of the original model
@@ -279,7 +288,8 @@ def _correct_bias(
     for start, stop in masked_rows:
         delta = delta.at[start:stop].set(0.0)
     corrected = bias.astype(jnp.float32) + delta.reshape(bias.shape)
-    return corrected.astype(bias.dtype)
+    stored = corrected.astype(bias.dtype)
+    return stored, jnp.all(jnp.isfinite(stored))
 
 
 # --- Weights of a model --------------------------------------------------------------------
@@ -319,21 +329,30 @@ class _WeightPTQ:
         dtype = weight.dtype if self.compute_dtype is None else self.compute_dtype
         return weight, dtype
 
+    @solver_mesh
     def quantize_blindly(self, path: str, reason: str | None) -> lignax.QArray:
         """Quantize a weight whose inputs are unknown for *reason*."""
         weight, dtype = self._load(path)
         method: WeightPTQMethod = "mse" if self.config.method == "mse" else "rtn"
+        lookup = reason == "embedding_lookup"
+        if lookup:
+            assert self.config.packed_embeddings is not None
+            require_lookup_dtype(dtype, path)
+            method = self.config.packed_embeddings
         quantized = _quantize_alone(
             path, weight, self.specs[path], method=method, compute_dtype=dtype
         )
-        # Otherwise many weights could wait on the staging device at once.
-        jax.block_until_ready(quantized)
+        require_finite_rounding(path, weight, quantized)
         self.entries[path] = LeafWeightPTQEntry(
             logical_path=path,
             physical_path=self.physical_paths.get(path),
             execution_mode=None,
-            fallback_reason=reason,
+            fallback_reason=reason
+            if method != self.config.method or not lookup
+            else None,
             method_effective=method,
+            method_requested=self.config.method,
+            resident_packed=lookup,
             bias_correction_skip_reason=(
                 "no_input_statistics" if self.correct_bias else None
             ),
@@ -362,6 +381,7 @@ class _WeightPTQ:
                 )
         return leaves
 
+    @solver_mesh
     def quantize_group(
         self,
         paths: Iterable[str],
@@ -379,12 +399,17 @@ class _WeightPTQ:
         hessian, mean = input_moments(stats)
         cross_cov, float_mean = with_automatic_sharding((cross_cov, float_mean))
         factor, alpha = None, 0.0
+        damping, retries = None, 0
         if config.method == "gptq":
             factor = factor_hessian(
                 hessian, percdamp=config.percdamp, actorder=config.actorder
             )
-            if cross_cov is not None and factor.status.converged:
-                alpha = config.error_prop_alpha
+            status = jax.device_get(factor.status)
+            retries = int(status.damp_retries)
+            if status.converged:
+                damping = float(status.effective_damping)
+                if cross_cov is not None:
+                    alpha = config.error_prop_alpha
         num_vectors = num_input_vectors(stats)
 
         leaves = {}
@@ -406,49 +431,71 @@ class _WeightPTQ:
                     num_iters=config.magr_iters,
                 )
 
-            reason, damping, retries = None, None, 0
+            reason = None
             if factor is not None:
-                quantized, info = solve_gptq(
+                quantized, fallback = solve_gptq(
                     path, source, factor, spec, compute_dtype=dtype
                 )
-                retries = int(info.damp_retries)
-                if info.cholesky_converged:
-                    damping = float(info.effective_damping)
-                if info.fell_back_to_rtn:
+                if fallback:
                     reason = (
                         "all_inputs_zero"
-                        if info.cholesky_converged
+                        if damping is not None
                         else "hessian_not_factorizable"
                     )
             else:
                 quantized = _quantize_alone(
                     path, source, spec, method=config.method, compute_dtype=dtype
                 )
-            rounded = round_to_nearest(original, spec, compute_dtype=dtype)
             new = dequantize(quantized)
-            rtn_error = float(_output_error(target, dequantize(rounded), hessian))
-            error = float(_output_error(target, new, hessian))
+            error = _output_error(target, new, hessian)
+            if config.method == "rtn" and not config.magr:
+                rtn_error = error
+            else:
+                rounded = round_to_nearest(original, spec, compute_dtype=dtype)
+                rtn_error = _output_error(target, dequantize(rounded), hessian)
+
+            projection = self.projections[path]
+            bias = projection.layer.bias
+            bias_finite = None
+            if self.correct_bias and bias is not None:
+                bias_path = path_to_str((*str_to_path(path)[:-1], "bias"))
+                leaves[bias_path], bias_finite = _correct_bias(
+                    stage(bias, self.device),
+                    original,
+                    new,
+                    mean,
+                    float_mean,
+                    masked_rows=_masked_bias_rows(self.model, projection),
+                )
+
+            # Wait once for all diagnostics, after dispatching both corrections.
+            error, rtn_error, bias_finite, linf_before, linf_after = jax.device_get(
+                (error, rtn_error, bias_finite, linf_before, linf_after)
+            )
             if not (math.isfinite(rtn_error) and math.isfinite(error)):
                 raise ValueError(
                     f"The output errors of {path!r} are not finite. Check its weight and "
                     "its inputs for NaN, infinite or very large values."
                 )
+            if bias_finite is not None and not bias_finite:
+                raise ValueError(
+                    f"The corrected bias for {path!r} is not finite in {bias.dtype}."
+                )
 
-            projection = self.projections[path]
-            bias = projection.layer.bias
             entry = LeafWeightPTQEntry(
                 logical_path=path,
                 physical_path=self.physical_paths.get(path),
                 execution_mode=None,
                 fallback_reason=reason,
                 method_effective="rtn" if reason else config.method,
+                method_requested=config.method,
                 sample_to_dim_ratio=num_vectors / hessian.shape[0],
                 damping_applied=damping,
                 cholesky_retries=retries,
                 error_prop_alpha_effective=alpha,
-                rtn_proxy_mse=rtn_error,
-                ptq_proxy_mse=error,
-                bias_correction_applied=self.correct_bias and bias is not None,
+                rtn_proxy_mse=float(rtn_error),
+                ptq_proxy_mse=float(error),
+                bias_correction_applied=bias_finite is not None,
                 bias_correction_skip_reason=(
                     "no_bias" if self.correct_bias and bias is None else None
                 ),
@@ -457,16 +504,6 @@ class _WeightPTQ:
             )
             self.entries[path] = entry
             leaves[path] = quantized
-            if entry.bias_correction_applied:
-                bias_path = path_to_str((*str_to_path(path)[:-1], "bias"))
-                leaves[bias_path] = _correct_bias(
-                    stage(bias, self.device),
-                    original,
-                    new,
-                    mean,
-                    float_mean,
-                    masked_rows=_masked_bias_rows(self.model, projection),
-                )
         return leaves
 
 
@@ -511,7 +548,7 @@ def _check_observed(
     blocked = {
         path: reason
         for path, reason in reasons.items()
-        if reason not in (None, "grouped_conv")
+        if reason not in (None, "grouped_conv", "embedding_lookup")
     }
     if not blocked or not (config.method == "gptq" or config.magr):
         return ()
@@ -532,6 +569,59 @@ def _check_observed(
     return tuple(blocked) if config.unobserved_weights == "skip" else ()
 
 
+def lookup_paths(
+    model: Any, specs: Mapping[str, lignax.QSpec], config: WeightPTQConfig
+) -> tuple[str, ...]:
+    """Resolve the opt-in table policy before applying generic solver guards."""
+    if config.packed_embeddings is None:
+        return ()
+    paths = []
+    occurrences = Counter(id(a) for a in jax.tree.leaves(model) if eqx.is_array(a))
+    for path, spec in specs.items():
+        parts = str_to_path(path)
+        if not parts or parts[-1] != "weight":
+            continue
+        owner = get_at_path(model, parts[:-1])
+        if not isinstance(owner, eqx.nn.Embedding):
+            continue
+        if not is_lookup_embedding(owner, spec.encoding, owner.weight.shape):
+            raise ValueError(
+                f"{path!r} requires an ordinary sub-byte Embedding with last-axis packing."
+            )
+        if occurrences[id(owner.weight)] != 1 or any(
+            isinstance(get_at_path(model, parts[:i]), eqx.nn.Shared)
+            for i in range(len(parts))
+        ):
+            raise ValueError(f"Cannot pack a shared embedding at {path!r}.")
+        paths.append(path)
+    if not paths:
+        raise ValueError(
+            "packed_embeddings requires an explicitly selected embedding weight."
+        )
+    if len(paths) == len(specs) and (
+        config.magr or config.error_prop_alpha or config.bias_correction is True
+    ):
+        raise ValueError(
+            "A lookup-only plan cannot use MagR, error propagation or bias correction."
+        )
+    return tuple(paths)
+
+
+# Compile the lane operations together so large tables need no full-size
+# intermediate arrays between shifts, masks and reshapes.
+_pack_lookup = jax.jit(lignax.QArray.pack)
+
+
+def pack_lookups[M](model: M, report: WeightPTQReport) -> M:
+    """Pack only after the last stage needing an executable dense table."""
+    paths = [
+        entry.physical_path or path
+        for path, entry in report.leaves.items()
+        if entry.resident_packed
+    ]
+    return with_leaves(model, {p: _pack_lookup(node_at(model, p)) for p in paths})
+
+
 def check_weights(
     model: Any,
     specs: Mapping[str, lignax.QSpec],
@@ -549,6 +639,8 @@ def check_weights(
     """
     projections = weight_projections(model)
     reasons = {path: unsupported_reason(projections.get(path)) for path in specs}
+    for path in lookup_paths(model, specs, config):
+        reasons[path] = "embedding_lookup"
     reasons |= {
         path: _NOT_IN_FIRST_BATCH for path in unobserved if reasons[path] is None
     }
@@ -586,8 +678,10 @@ def quantize_weights[M: eqx.Module](
 
     Calibration data is either *fn* and *batches*, or *stats* from
     :func:`collect_input_stats` on this very model (*allow_stale* skips that check).
-    ``"gptq"`` and ``config.magr`` require one of them. With the others it is optional,
-    and serves to correct biases and to report output errors. Each element of *batches*
+    ``"gptq"`` and ``config.magr`` require one of them. A plan containing only packed
+    embeddings needs no data since ``config.packed_embeddings`` selects RTN or MSE for
+    every lookup. With the other methods data serves to correct biases and to
+    report output errors. Each element of *batches*
     that is a plain ``tuple`` is unpacked as ``fn(model, *batch)``.
 
     With *fn*, stacks of blocks are quantized one block after the other, so that the
@@ -626,11 +720,6 @@ def quantize_weights[M: eqx.Module](
             "error_prop_alpha > 0 compares the inputs of the original and of the "
             "quantized model, so it needs fn and batches."
         )
-    if not _has_inputs(fn, stats) and (config.method == "gptq" or config.magr):
-        raise ValueError(
-            "method='gptq' and magr=True need calibration data. Pass fn and batches, or "
-            'stats collected with stats=("hessian_full",).'
-        )
     if stats is not None:
         require_matching_model(stats, model, allow_stale=allow_stale, device=device)
 
@@ -638,7 +727,7 @@ def quantize_weights[M: eqx.Module](
     specs = planned_specs(model, clean_model, plan)
     if not specs:
         raise ValueError("plan selects no weight of the model.")
-    return solve_weights(
+    result, report = solve_weights(
         model,
         specs,
         config,
@@ -649,6 +738,7 @@ def quantize_weights[M: eqx.Module](
         compute_dtype=compute_dtype,
         allow_nonconverged_deq=allow_nonconverged_deq,
     )
+    return pack_lookups(result, report), report
 
 
 def solve_weights[M: eqx.Module](
@@ -684,6 +774,15 @@ def solve_weights[M: eqx.Module](
     )
     # Which weights never run is only known at the end: the first batch may not reach all.
     reasons, _ = check_weights(clean_model, specs, config, runs_model=fn is not None)
+    if (
+        not has_inputs
+        and (config.method == "gptq" or config.magr)
+        and any(reason != "embedding_lookup" for reason in reasons.values())
+    ):
+        raise ValueError(
+            "method='gptq' and magr=True need calibration data. Pass fn and batches, or "
+            'stats collected with stats=("hessian_full",).'
+        )
     targets: Collection[str] = []
     if has_inputs:
         targets = [path for path, reason in reasons.items() if reason is None]
@@ -707,7 +806,7 @@ def solve_weights[M: eqx.Module](
                 weight_paths=targets,
                 require_deterministic=config.error_prop_alpha > 0,
             )
-        q_model, deq_stats = visit_input_stats(
+        q_model, deq_stats, _ = visit_input_stats(
             clean_model,
             fn,
             batches,

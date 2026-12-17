@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import functools
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import equinox as eqx
@@ -18,6 +19,21 @@ def place_tree[T](tree: T, device: Placement | None) -> T:
     return jax.tree.map(
         lambda leaf: jax.device_put(leaf, device) if eqx.is_array(leaf) else leaf, tree
     )
+
+
+def solver_mesh[**P, T](fn: Callable[P, T]) -> Callable[P, T]:
+    """Let staged arrays carry their own mesh while running a host-side solver.
+
+    An ambient explicit mesh conflicts with the automatic shardings of the solver
+    inputs. Limit this scope to the fit so model calls keep their caller's mesh.
+    """
+
+    @functools.wraps(fn)
+    def run(*args: P.args, **kwargs: P.kwargs) -> T:
+        with jax.set_mesh(None):
+            return fn(*args, **kwargs)
+
+    return run
 
 
 def with_automatic_sharding[T](tree: T) -> T:
@@ -124,6 +140,7 @@ __all__ = [
     "place_tree",
     "replicate",
     "require_own_copies",
+    "solver_mesh",
     "stage",
     "with_automatic_sharding",
 ]

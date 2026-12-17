@@ -325,8 +325,11 @@ class PMDAttention(Attention):
         *,
         key: jax.Array | None = None,
         inference: bool | None = None,
+        valid_mask: jax.Array | None = None,
     ) -> jax.Array:
-        result = super()._project_qkv(x, key=key, inference=inference)
+        result = super()._project_qkv(
+            x, key=key, inference=inference, valid_mask=valid_mask
+        )
         bias = jnp.concatenate(
             (self.query_bias, jnp.zeros_like(self.query_bias), self.value_bias)
         )

@@ -136,8 +136,8 @@ Defined in `meristax.finetune.surgery`.
 > Return `model` with its dropout rates set to `rate`.
 >
 > Sets the rate of every `eqx.nn.Dropout` module and the dropout of every fine-tuning module that has one outside
-> *exclude*: LoRA and DoRA wrappers, bottleneck adapters, adapter fusion, prefix and prompt tuning, and the `MLPHead`,
-> `AttentionPoolingClassifierHead` and `DenseFeatureAdapter` heads.
+> *exclude*: LoRA, LoRA-FA and DoRA wrappers, bottleneck adapters, adapter fusion, prefix and prompt tuning, and the
+> `MLPHead`, `AttentionPoolingClassifierHead` and `DenseFeatureAdapter` heads.
 
 <!-- meristax.finetune:set_stochastic_depth_rate -->
 

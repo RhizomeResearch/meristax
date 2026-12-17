@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 import itertools
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, get_args
@@ -29,7 +28,7 @@ from ._block_stream import (
     BlockStream,
     BlockStreamUnavailable,
     observe_jitted,
-    open_block_stream,
+    open_block_streams,
     replay_block,
 )
 from ._collector_rt import (
@@ -39,6 +38,7 @@ from ._collector_rt import (
     DEQConvergenceStats,
     HarvestError,
     Reducer,
+    check_input_layout,
     deq_convergence,
     describe_deq_stats,
     emit,
@@ -82,6 +82,7 @@ from ._topology import (
     ScaleBridge,
     TracedTopology,
     Trunk,
+    trace_signature,
     trace_topology,
     unsupported_reason,
     weight_projections,
@@ -142,6 +143,7 @@ class SiteStatsReport:
     skip_reason: str | None
     macs_per_example: float | None = None
     shift_cancellation_warning: bool = False
+    excluded_rows: int = 0
 
 
 @dataclass(frozen=True)
@@ -275,7 +277,7 @@ def _site(
     projection: Projection,
     paths: tuple[str, ...],
     *,
-    full: bool,
+    stats: frozenset[str],
     chunk_bytes: int,
 ) -> _Site:
     # A clamp changes the inputs, so its probe goes inside. Adapters around a layer must
@@ -290,7 +292,7 @@ def _site(
         paths=paths,
         probe_path=projection.layer_path if is_clamped else projection.path,
         channel_axis=channel_axis,
-        reducer=InputReducer(projection.fan_in, full, chunk_bytes, layout),
+        reducer=InputReducer(projection.fan_in, stats, chunk_bytes, layout),
     )
 
 
@@ -341,8 +343,12 @@ def _observe_two_streams(
         sums[tag] = functools.reduce(
             merge_sums,
             [
-                reducer.observe(x, *valid, reference=reference)
-                for (x, *valid), (reference, *_) in zip(
+                reducer.observe(
+                    *observed,
+                    reference=reference,
+                    reference_valid=mask[0] if mask else None,
+                )
+                for observed, (reference, *mask) in zip(
                     calls, reference_seen[tag], strict=True
                 )
             ],
@@ -360,7 +366,8 @@ class ObservedSite:
     Weights with the same inputs share ``stats`` (see :func:`group_by_input`). With two
     streams, ``cross_cov`` is the ``float32`` matrix ``X̃ᵀ(X - X̃) / N``, where ``X̃`` are the
     observed inputs and ``X`` those of the original model, and ``float_mean`` is the mean
-    of ``X``.
+    of ``X``. With independent scoring batches, ``scoring`` holds their
+    statistics for the same site, collected on the unchanged model.
     """
 
     stats: SiteInputStats
@@ -369,11 +376,60 @@ class ObservedSite:
     zero_row_fraction: float
     execution_mode: ExecutionMode
     fallback_reason: str | None
+    excluded_rows: int = 0
     cross_cov: jax.Array | None = None
     float_mean: jax.Array | None = None
+    scoring: ObservedSite | None = None
 
 
 type SiteVisitor = Callable[[Mapping[str, ObservedSite]], Mapping[str, Any]]
+
+
+def _check_batch_routing(
+    model: eqx.Module,
+    fn: Callable[..., Any],
+    weight_paths: Collection[str],
+    topology: TracedTopology,
+    first: Any,
+    batches: Batches,
+) -> tuple[TracedTopology, Batches]:
+    """Only reuse a probe or move a scale if every batch permits it."""
+    if not topology.shared_groups and all(b.skip_reason for b in topology.bridges):
+        return topology, batches
+
+    # Model dtypes are fixed here. Keep only recent signatures, never batch arrays.
+    seen = deque([trace_signature((), first)], maxlen=8)
+
+    def refine(batch: Any) -> TracedTopology:
+        signature = trace_signature((), batch)
+        if signature in seen:
+            return topology
+        other = trace_topology(model, fn, batch, weight_paths=weight_paths)
+        seen.append(signature)
+        return topology.common_inputs(other)
+
+    if isinstance(batches, (list, tuple)):
+        for batch in batches:
+            topology = refine(batch)
+        return topology, batches
+
+    def checked() -> Iterator[Any]:
+        # A loader may be single-use or too large to pre-scan. Once collection
+        # starts, the probe layout and the memory windows are fixed.
+        for batch in iter_batches(batches):
+            common = refine(batch)
+            if (
+                topology.shared_groups != common.shared_groups
+                or topology.bridges != common.bridges
+            ):
+                raise ValueError(
+                    "Shared inputs or scale bridges change across calibration batches. "
+                    "Use consistent routing or pass a list or tuple of batches so all "
+                    "signatures can be checked before collection."
+                )
+            yield batch
+
+    return topology, checked() if isinstance(batches, Iterator) else checked
 
 
 def trace_first_batch(
@@ -383,24 +439,45 @@ def trace_first_batch(
     *,
     weight_paths: Collection[str],
     require_deterministic: bool = False,
+    check_routing: bool = True,
 ) -> tuple[TracedTopology, Batches]:
-    """Analyze ``fn(model, *batch)`` on the first batch.
+    """Analyze the first batch and check shared inputs and bridges on new signatures.
 
     Also returns *batches* to use from now on, which still include the first one if they
     are a single-use iterator. A *model* that cannot be observed is rejected first, also
     if its passes over one batch may differ and *require_deterministic* is set.
+    A caller that only uses the first batch for operation counts can skip *check_routing*.
     """
-    float_model, _ = detach_act_quant(model)
-    validate_probe_preconditions(
-        float_model, require_deterministic=require_deterministic
+    try:
+        float_model, _ = detach_act_quant(model)
+        validate_probe_preconditions(
+            float_model, require_deterministic=require_deterministic
+        )
+        iterator = iter_batches(batches)
+        first = next(iterator, None)
+        if first is None:
+            raise ValueError("batches is empty.")
+        topology = trace_topology(model, fn, first, weight_paths=weight_paths)
+        if isinstance(batches, Iterator):
+            batches = itertools.chain([first], iterator)
+        if not check_routing:
+            return topology, batches
+        topology, batches = _check_batch_routing(
+            model, fn, weight_paths, topology, first, batches
+        )
+    except Exception as exc:
+        if check_routing:
+            check_input_layout(error=repr(exc))
+        raise
+    check_input_layout(
+        (
+            tuple(topology.macs_per_example),
+            topology.shared_groups,
+            topology.bridges,
+            tuple(trunk.block_paths for trunk in topology.trunks),
+            topology.windowed_paths,
+        )
     )
-    iterator = iter_batches(batches)
-    first = next(iterator, None)
-    if first is None:
-        raise ValueError("batches is empty.")
-    topology = trace_topology(model, fn, first, weight_paths=weight_paths)
-    if isinstance(batches, Iterator):
-        batches = itertools.chain([first], iterator)
     return topology, batches
 
 
@@ -415,13 +492,14 @@ def visit_input_stats[M: eqx.Module](
     stats: Collection[str] = ("hessian_full",),
     read_only: bool = False,
     dual_stream: bool = False,
+    score_batches: Sequence[Any] = (),
     stream_blocks: bool = True,
     device: Placement | None = None,
     max_stats_device_bytes: int = _DEFAULT_STATS_DEVICE_BYTES,
     conv_chunk_bytes: int = _DEFAULT_CONV_CHUNK_BYTES,
     max_host_cache_bytes: int = DEFAULT_HOST_CACHE_BYTES,
     allow_nonconverged_deq: bool = False,
-) -> tuple[M, dict[str, DEQConvergenceStats]]:
+) -> tuple[M, dict[str, DEQConvergenceStats], dict[str, int]]:
     """Pass the input statistics of the weights at *paths* to *visit*, a few at a time.
 
     Each call ``visit(sites)`` gets an :class:`ObservedSite` for each weight of one group
@@ -445,17 +523,26 @@ def visit_input_stats[M: eqx.Module](
     streams share *max_host_cache_bytes*. *read_only* promises that *visit* changes
     nothing, which saves the second run of each block.
 
+    A read-only visit can supply independent *score_batches* to collect a
+    second set of statistics per window, using the same probes. The two
+    splits share the statistics budget and never share accumulators.
+
     *model* must not hold activation quantizers, and *topology* must come from
     :func:`trace_first_batch` on it, or on one that only differs in parameter values. All JAX
     processes must make the same call. Their statistics are merged, so each one gets the
     same values. *batches* may be a single-use iterator only if one pass suffices. Returns
-    the updated model and how well each observed ``DEQBlock`` converged.
+    the updated model, convergence statistics for each observed ``DEQBlock``, and
+    the excluded row count of each site whose inputs were all masked.
 
     Raises:
         ValueError: If the inputs of a weight are not finite or its layer has no
             second-order statistics (see :func:`unsupported_reason`), or *visit* returns
             a value it may not change.
     """
+    if score_batches and (not read_only or dual_stream):
+        raise ValueError(
+            "Independent scoring requires a read-only, single-model visit."
+        )
     order = {path: i for i, path in enumerate(topology.macs_per_example)}
     run = _StatsRun(
         original=model,
@@ -467,6 +554,7 @@ def visit_input_stats[M: eqx.Module](
         stats=frozenset(stats),
         read_only=read_only,
         dual_stream=dual_stream,
+        score_batches=score_batches,
         stream_blocks=stream_blocks,
         device=device,
         max_stats_device_bytes=max_stats_device_bytes,
@@ -479,7 +567,7 @@ def visit_input_stats[M: eqx.Module](
         ),
     )
     run.execute()
-    return run.model, run.deq_stats
+    return run.model, run.deq_stats, run.fully_masked
 
 
 def _sync_sums(path: str, sums: InputSums) -> InputSums:
@@ -490,6 +578,20 @@ def _sync_sums(path: str, sums: InputSums) -> InputSums:
     reductions = {name: REDUCTIONS[name] for name in local}
     arrays, counts = sync_input_stats(path, local, reductions, sums.counts)
     return dataclasses.replace(sums, **arrays, counts=counts)
+
+
+@jax.jit
+def _finite_moments(sums: InputSums) -> jax.Array:
+    """Finite input vectors can still overflow when squared or accumulated."""
+    valid = jnp.asarray(True)
+    if sums.gram is not None:
+        # Cauchy-Schwarz bounds the Gram entries by the largest diagonal.
+        # A cross moment has no such bound and needs a full check.
+        valid &= jnp.all(jnp.isfinite(jnp.diagonal(sums.gram)))
+    for array in (sums.square_sum, sums.cross, sums.reference_sum):
+        if array is not None:
+            valid &= jnp.all(jnp.isfinite(array))
+    return valid
 
 
 @dataclass
@@ -505,6 +607,7 @@ class _StatsRun:
     stats: frozenset[str]
     read_only: bool
     dual_stream: bool
+    score_batches: Sequence[Any]
     stream_blocks: bool
     device: Placement | None
     max_stats_device_bytes: int
@@ -514,6 +617,7 @@ class _StatsRun:
     projections: dict[str, Projection]
     pending: list[str]
     deq_stats: dict[str, DEQConvergenceStats] = field(default_factory=dict)
+    fully_masked: dict[str, int] = field(default_factory=dict)
     fallback_reasons: dict[str, str] = field(default_factory=dict)
     trunk_changes: dict[str, Any] = field(default_factory=dict)
 
@@ -563,10 +667,12 @@ class _StatsRun:
                 self.model,
                 self.projections[group[0]],
                 tuple(group),
-                full="hessian_full" in self.stats,
+                stats=self.stats,
                 chunk_bytes=self.conv_chunk_bytes,
             )
-            num_bytes = site.reducer.num_bytes(paired=paired)
+            num_bytes = site.reducer.num_bytes(paired=paired) * (
+                2 if self.score_batches else 1
+            )
             # A visit that makes up for the difference between the streams changes the
             # inputs of later groups, which would make up for the same difference again.
             if (
@@ -592,22 +698,20 @@ class _StatsRun:
         ]
         last = max(k for k, block_windows in enumerate(windows) if block_windows)
 
-        def _open(model: Any) -> contextlib.AbstractContextManager[BlockStream]:
-            return open_block_stream(
-                model,
-                self.fn,
-                self.batches,
-                trunk,
-                device=self.device,
-                max_host_cache_bytes=self.max_host_cache_bytes
-                // (1 + self.dual_stream),
-            )
-
-        # Earlier trunks may have changed, so the original model has inputs of its own.
-        reference_stream = (
-            _open(self.original) if self.dual_stream else contextlib.nullcontext()
-        )
-        with _open(self.model) as stream, reference_stream as reference:
+        batches = iter_batches(self.batches)
+        if self.score_batches:
+            batches = itertools.chain(batches, self.score_batches)
+        models = (self.model, self.original) if self.dual_stream else (self.model,)
+        with open_block_streams(
+            models,
+            self.fn,
+            batches,
+            trunk,
+            device=self.device,
+            max_host_cache_bytes=self.max_host_cache_bytes,
+        ) as streams:
+            stream = streams[0]
+            reference = streams[1] if self.dual_stream else None
             for k in range(last + 1):
                 block_path = trunk.block_paths[k]
                 block = stream.load(k)
@@ -645,20 +749,22 @@ class _StatsRun:
         """
         tags = [relative_path(site.probe_path, block_path) for site in sites]
         sums: dict[str, InputSums] = {}
+        scoring: dict[str, InputSums] = {}
 
-        def _add(new: Mapping[str, InputSums]) -> None:
+        def _add(acc: dict[str, InputSums], new: Mapping[str, InputSums]) -> None:
             for tag, value in new.items():
-                sums[tag] = merge_on_device(sums[tag], value) if tag in sums else value
+                acc[tag] = merge_on_device(acc[tag], value) if tag in acc else value
             # Otherwise the inputs of every batch could wait on the device at once.
-            jax.block_until_ready(sums)
+            jax.block_until_ready(acc)
 
         if reference is None:
             probed = _install_probes(
                 block, sites, lambda site: (site.reducer, None), root=block_path
             )
+            num_fit = stream.num_batches - len(self.score_batches)
             for i in range(stream.num_batches):
                 output, new = observe_jitted(probed, stream.inputs(k, i))
-                _add(new)
+                _add(sums if i < num_fit else scoring, new)
                 if advance and self.read_only:
                     stream.advance(k, i, output)
         else:
@@ -679,14 +785,17 @@ class _StatsRun:
                     reference.inputs(k, i),
                     reducers,
                 )
-                _add(new)
+                _add(sums, new)
                 if advance:
                     reference.advance(k, i, reference_output)
                     if self.read_only:
                         stream.advance(k, i, output)
 
         leaves = self._visit_sites(
-            [(site, sums.get(tag)) for tag, site in zip(tags, sites, strict=True)],
+            [
+                (site, sums.get(tag), scoring.get(tag))
+                for tag, site in zip(tags, sites, strict=True)
+            ],
             block_path=block_path,
         )
         return with_placed_leaves(
@@ -707,13 +816,26 @@ class _StatsRun:
         )
         probed, deq_accumulators = wrap_probed_deq_blocks(self.model, probed)
         run_batches(self.fn, probed, self.batches)
+        fit = {path: acc.value for path, acc in accumulators.items()}
+        if self.score_batches:
+            # run_batches has drained all callbacks, so the same compiled
+            # probes can start a fresh accumulation for the scoring split.
+            for acc in accumulators.values():
+                acc.value = None
+            run_batches(self.fn, probed, self.score_batches)
         sync_accumulators(deq_accumulators)
         self.deq_stats |= deq_convergence(
             deq_accumulators, allow_nonconverged=self.allow_nonconverged_deq
         )
         self._visit_sites(
             [
-                (site, jax.device_put(accumulators[site.paths[0]].value, self.device))
+                (
+                    site,
+                    jax.device_put(fit[site.paths[0]], self.device),
+                    jax.device_put(accumulators[site.paths[0]].value, self.device)
+                    if self.score_batches
+                    else None,
+                )
                 for site in sites
             ]
         )
@@ -737,19 +859,28 @@ class _StatsRun:
 
     def _visit_sites(
         self,
-        results: Iterable[tuple[_Site, InputSums | None]],
+        results: Iterable[tuple[_Site, InputSums | None, InputSums | None]],
         *,
         block_path: str | None = None,
     ) -> Mapping[str, Any]:
         """Pass the statistics of *results* to the visitor, and update the model."""
         observed: dict[str, ObservedSite] = {}
         visited: set[str] = set()
-        for site, sums in results:
+        for site, sums, scoring in results:
             visited.update(site.paths)
             if sums is None:
                 paired = self.dual_stream and block_path is not None
                 sums = site.reducer.empty(paired=paired)
             entry = self._observed_site(site, sums)
+            if self.score_batches:
+                if scoring is None:
+                    scoring = site.reducer.empty(paired=False)
+                held_out = self._observed_site(site, scoring)
+                if entry is None or held_out is None:
+                    raise ValueError(
+                        f"No valid inputs for {site.paths[0]!r} in one of the two splits."
+                    )
+                entry = dataclasses.replace(entry, scoring=held_out)
             if entry is None:
                 continue
             for path in site.paths:
@@ -782,54 +913,70 @@ class _StatsRun:
         """Normalize the sums of *site*, or return ``None`` if it received no vector."""
         path = site.paths[0]
         sums = _sync_sums(path, replicate(sums))
-        count, num_nonfinite, num_zero, num_masked = map(
-            int, u64_to_int(jax.device_get(sums.counts))
+        moments_requested = sums.gram is not None or sums.square_sum is not None
+        counts, finite = jax.device_get(
+            (sums.counts, _finite_moments(sums) if moments_requested else True)
         )
+        count, num_nonfinite, num_zero, num_masked, with_mask, mismatched = map(
+            int, u64_to_int(counts)
+        )
+        if mismatched:
+            raise ValueError(
+                f"Paired validity masks disagree on {mismatched} input vectors of {path!r}."
+            )
         if num_nonfinite:
             raise ValueError(
                 f"{num_nonfinite} input vectors of {path!r} are not finite (NaN/Inf)."
             )
+        if not finite:
+            raise ValueError(
+                f"The input moments of {path!r} overflow float32. Rescale the inputs "
+                "or collect extrema alone if second moments are unnecessary."
+            )
         if count == 0:
+            if num_masked:
+                self.fully_masked.update(dict.fromkeys(site.paths, num_masked))
             return None
         zero_row_fraction = num_zero / count
-        if not num_masked and zero_row_fraction > MAX_ZERO_ROW_FRACTION:
+        if not with_mask and zero_row_fraction > MAX_ZERO_ROW_FRACTION:
             logger.warning(
                 f"{zero_row_fraction:.0%} of the input vectors of {path!r} are exactly "
                 "zero. If they are padding, use unpadded inputs: they bias every mean."
             )
 
-        def _if_requested(name: InputStatistic, value: Any) -> Any:
-            return value if name in self.stats else None
-
-        low, high = jnp.asarray(sums.counts[0])
-        zero = jnp.zeros((), dtype=jnp.uint32)
+        moments = None
+        if sums.gram is not None:
+            low, high = jnp.asarray(sums.counts[0])
+            zero = jnp.zeros((), dtype=jnp.uint32)
+            moments = InputStats(
+                xxt=sums.gram,
+                x_sum=sums.x_sum,
+                act_abs_sum=sums.abs_sum,
+                sample_count_lo=low,
+                sample_count_hi=high,
+                nonfinite_count_lo=zero,
+                nonfinite_count_hi=zero,
+            )
+        divisor = float(count)
         return ObservedSite(
             stats=SiteInputStats(
-                input_stats=_if_requested(
-                    "hessian_full",
-                    InputStats(
-                        xxt=sums.gram,
-                        x_sum=sums.x_sum,
-                        act_abs_sum=sums.abs_sum,
-                        sample_count_lo=low,
-                        sample_count_hi=high,
-                        nonfinite_count_lo=zero,
-                        nonfinite_count_hi=zero,
-                    ),
-                ),
-                hessian_diag=_if_requested("hessian_diag", sums.square_sum / count),
-                act_abs_max=_if_requested("act_abs_max", sums.abs_max),
-                act_min=_if_requested("act_minmax", sums.minimum),
-                act_max=_if_requested("act_minmax", sums.maximum),
+                input_stats=moments,
+                hessian_diag=None
+                if sums.square_sum is None
+                else sums.square_sum / divisor,
+                act_abs_max=sums.abs_max,
+                act_min=sums.minimum,
+                act_max=sums.maximum,
             ),
             sample_count=count,
-            valid_mask_active=num_masked > 0,
+            valid_mask_active=with_mask > 0 or num_masked > 0,
+            excluded_rows=num_masked,
             zero_row_fraction=zero_row_fraction,
             execution_mode="block_streamed",
             fallback_reason=None,
-            cross_cov=None if sums.cross is None else sums.cross / count,
+            cross_cov=None if sums.cross is None else sums.cross / divisor,
             float_mean=(
-                None if sums.reference_sum is None else sums.reference_sum / count
+                None if sums.reference_sum is None else sums.reference_sum / divisor
             ),
         )
 
@@ -874,7 +1021,7 @@ def collect_input_stats(
     Statistics are merged over all JAX processes, which must run the same number of batches.
 
     Raises:
-        ValueError: If some inputs are not finite, a selected weight never runs (unless
+        ValueError: If inputs are not finite, moments overflow, a selected weight never runs (unless
             *allow_unobserved* is set), or more than 10% of the solves of a ``DEQBlock`` do
             not converge (unless *allow_nonconverged_deq* is set).
     """
@@ -952,7 +1099,7 @@ def observe_weights(
                 observed[path] = dataclasses.replace(sites[path], stats=on_host)
         return {}
 
-    _, deq_stats = visit_input_stats(
+    _, deq_stats, fully_masked = visit_input_stats(
         clean_model,
         fn,
         batches,
@@ -982,7 +1129,8 @@ def observe_weights(
             logical_path=path,
             physical_path=renamed.get(path),
             sample_count=site.sample_count if site else 0,
-            valid_mask_active=site.valid_mask_active if site else False,
+            valid_mask_active=site.valid_mask_active if site else path in fully_masked,
+            excluded_rows=site.excluded_rows if site else fully_masked.get(path, 0),
             zero_row_fraction=site.zero_row_fraction if site else 0.0,
             skip_reason=reason or (None if site else "unobserved"),
             macs_per_example=topology.macs_per_example.get(path),

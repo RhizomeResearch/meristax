@@ -134,6 +134,112 @@ metadata mismatch until they are rebuilt.
 
 Accelerator timings and physical multi-device scaling are reported in the H100 results below.
 
+## Quantized encoder comparison
+
+Run [the offline DINOv2 workload](../benchmarks/ptq_comparison.py) with the pinned timm and CIFAR-10 snapshots cached,
+Pillow, PyArrow and safetensors available, and a fresh output directory. The script sets FP32 matmul precision to
+`highest`. For a repeatable comparison on one GPU and software stack, run the following in a fresh process. The
+[OpenXLA controls](https://openxla.org/xla/determinism) disable live kernel tuning and exclude nondeterministic
+operations. Use normal tuning in a separate process to measure deployment performance.
+
+```bash
+XLA_FLAGS='--xla_gpu_autotune_level=0 --xla_gpu_exclude_nondeterministic_ops' \
+  JAX_ENABLE_COMPILATION_CACHE=false \
+  python benchmarks/ptq_comparison.py --output /path/to/new-results --rank --restore
+python benchmarks/paired_quality.py --trials 10000 --scipy
+```
+
+On an RTX 4080 with JAX 0.11.2, 64 calibration images, a fixed 512-image corpus and 512 test queries, the FP32 baseline
+classified 319 queries correctly with ten-neighbor voting. There were 57 class ties. The table shows the same queries
+with a frozen or a rebuilt index. Compile includes lowering. Inference uses synchronized batches of 16 at 112 × 112. The
+table includes the FP32 timing control. Two earlier fits produced identical digests for all four checkpoints. The run
+that also wrote the frozen index added a file hash to provenance and matched all 896 saved tensor arrays.
+
+| Recipe               | Packed bytes | Frozen correct | Rebuilt correct | Compile s | p50 / p95 ms | Images/s |
+| -------------------- | -----------: | -------------: | --------------: | --------: | -----------: | -------: |
+| FP32                 |   88,232,448 |            319 |             319 |      1.08 |  4.11 / 4.14 |    3,918 |
+| W8 RTN               |   24,697,344 |            312 |             315 |      1.04 |  3.84 / 3.87 |    4,157 |
+| W4 GPTQ              |   14,080,512 |            302 |             313 |      1.02 |  3.86 / 4.19 |    4,086 |
+| W4 GPTQ G128         |   14,578,176 |            315 |             310 |      1.04 |  4.17 / 4.24 |    3,879 |
+| W4 GPTQ G64          |   15,241,728 |            302 |             314 |      1.03 |  3.85 / 4.12 |    4,111 |
+| W4/W8 proxy at 4.25  |   14,522,880 |            309 |             311 |      1.04 |  4.16 / 4.22 |    3,873 |
+| W4/W8 fitted at 4.25 |   14,522,880 |            310 |             305 |      1.05 |  4.22 / 4.27 |    3,920 |
+| W4/W8 proxy at 4.5   |   15,186,432 |            304 |             300 |      1.04 |  3.82 / 3.83 |    4,182 |
+| W4/W8 fitted at 4.5  |   15,186,432 |            312 |             314 |      1.03 |  3.83 / 3.84 |    4,175 |
+
+The four uniform quantized trials each kept two weights in floating point, needed no solver fallback and used 20,368,144
+temporary compiler bytes. Budget units are bits per targeted parameter after removing fixed costs. Fitted scores beat
+the proxy against the frozen index here. Rebuilding the index reversed the ranking at 4.25 bits. The best individual
+one-sided 95% upper bound on the frozen-index drop was 0.02725 for W8. No trial established a 0.005 tolerance. For CPU
+runtime effects see [ONNX export](export.md).
+
+In two other fresh builds with live autotuning and the same FP32 setting, per-output W4 scored 289 and 316 against the
+frozen index. W8 weights matched exactly. Comparing W4 code bytes revealed differences even in the first block, which
+then changed later calibration inputs. Store the fitted artifact, its file hashes and the actual index with the results.
+The script writes `index.npz` and records its hash in `report.json`. Use `--use-saved-index` with
+[the ONNX benchmark](../benchmarks/onnx_quantized.py) to reuse its embeddings and labels. A seed alone cannot reproduce
+those kernels or identify a checkpoint. See the
+[restoration controls](designs/05-calibration-and-ptq.md#ranking-controls) for the corresponding fixed-input experiment.
+
+Do not equate tree bytes with live device allocation. A separate RTX 4080 probe with JAX 0.12.1 and 256 lookups in a
+262,144 × 512 table reported packed INT4, unpacked INT4 and BF16 tree payloads of 65, 129 and 256 MiB. XLA argument
+sizes were 65, 65 and 256 MiB, excluding IDs. Allocator deltas were 66, 66 and 256 MiB. Median times were 16.38, 16.35
+and 17.63 µs. Indexed lookup avoided a full floating conversion. No additional device memory saving over native INT4 was
+measured.
+
+### Multilingual encoder costs
+
+The [multilingual retrieval experiment](finetuning/quantized-recovery.md#multilingual-text-retrieval) used a fresh
+process per base on an RTX 4080 with JAX 0.11.2, tokenizers 0.23.3 and safetensors 0.8.0. Time a batch of 16 padded
+64-token sequences with all four output dimensions. After lowering, compilation and one warm-up, synchronize 240 calls
+on the 1,920 query-document pairs. Exclude host transfers from the timed region. Count non-padding tokens only.
+
+| Text tower                             | Base checkpoint bytes | Peak device bytes | p50 / p95 ms | Valid tokens/s |
+| -------------------------------------- | --------------------: | ----------------: | -----------: | -------------: |
+| BF16                                   |           542,051,308 |     1,140,876,288 |  7.00 / 7.48 |         41,379 |
+| INT8 lookup and NF4 projections        |           221,554,563 |     1,075,838,976 |  7.10 / 7.80 |         39,993 |
+| Packed INT4 lookup and NF4 projections |           154,445,755 |       841,050,880 |  7.01 / 7.65 |         40,322 |
+
+Peaks are JAX allocator high-water marks for the entire process, including the BF16 teacher, conversion, checkpoint
+replay and both training arms. Timings are for the unadapted reloaded model. Smaller files did not give a clear
+throughput advantage. The INT4 run reported 219,461,680 resident tree bytes and 154,257,456 compiled argument bytes
+including IDs. XLA's native four-bit storage accounts for most of the difference.
+
+In a separate conversion probe, eager execution of each scale, rounding and encoding operation peaked at 3,903,852,288
+bytes. Compiling these operations and lane packing together within each Lignax kernel lowered the peak to 753,822,464
+bytes including the teacher. The 154,445,755-byte checkpoint inventory matched exactly. A standalone table conversion
+had already run in each process. The first whole-model conversion took 2.01 and 0.69 seconds, respectively. These
+measurements do not include writing the files.
+
+### Reusing a quantized training step
+
+Construct the optimizer and the jitted step once per training configuration. Pass the frozen base, adapter, optimizer
+state and batches as arguments, as in the [retrieval example](../examples/finetuning/quantized_retrieval.py). Group
+similar input lengths or batch sizes into a few shapes. A single maximum size can be expensive in retrieval because each
+query scores every candidate. Pad and mask the query and document axes independently.
+
+In a separate RTX 4080 check, a BF16 student used a packed W4 lookup table (16,384 rows of width 256), an NF4 projection
+to 64 features with groups of 64, and rank-16 LoRA. The loss used eight features. We ran 19 updates each at 32, 256,
+1,024 and then 32 queries. Each batch had twice as many candidate documents plus one padded row. The three distinct
+sizes each traced once. Returning to 32 queries used the existing executable.
+
+| JAX    | Cold JIT across the three shapes | Fresh process with a warm disk cache | Compiler temporary memory, 32 → 1,024 queries |
+| ------ | -------------------------------: | -----------------------------------: | --------------------------------------------: |
+| 0.11.2 |                      1.87–3.00 s |                          0.17–0.25 s |                              0.18 → 47.22 MiB |
+| 0.12.1 |                      2.09–3.99 s |                          0.12–0.17 s |                              0.18 → 46.61 MiB |
+
+Each range covers one run per shape, from tracing through compilation or loading, excluding execution. Other CPU tests
+ran concurrently. Each warm run recorded three disk cache hits. All 76 losses and the parameter and optimizer-state
+bytes at each boundary matched the corresponding cold run. Temporary memory is the compiler estimate for the update
+alone.
+
+For repeated runs on the same hardware, set `JAX_COMPILATION_CACHE_DIR` before importing JAX. Only trusted users should
+have write access. For this measurement we also set `JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=0` and
+`JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES=-1` to include short compilations. Start with
+[JAX's default cache thresholds](https://docs.jax.dev/en/latest/persistent_compilation_cache.html) in normal use. Set
+`JAX_LOG_COMPILES=1` to investigate unexpected recompilations and disable the persistent cache when measuring a cold
+build.
+
 <a id="mixed-precision-training"></a>
 
 ## Training on H100 GPUs

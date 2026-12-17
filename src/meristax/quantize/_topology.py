@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import inspect
 import math
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Hashable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import equinox as eqx
 import jax
@@ -23,7 +24,7 @@ from meristax.core._quantize import (
 )
 from meristax.core.implicit import DEQBlock
 from meristax.core.layers._apply import _unwrap_layer
-from meristax.core.layers._quantize import QuantScaleBridges
+from meristax.core.layers._quantize import ActQuantized, QuantScaleBridges
 from meristax.core.layers.attention import _quantizes_attended_values
 from meristax.core.layers.norm import (
     LayerNorm2d,
@@ -41,6 +42,7 @@ from meristax.core.tags import Path, key_path_to_path
 
 from ._dataflow import (
     Graph,
+    MarkedModule,
     MarkedTrace,
     ModuleCall,
     Op,
@@ -54,7 +56,7 @@ from ._dataflow import (
 )
 from ._input_sums import PatchLayout
 from ._paths import detach_act_quant, is_inside, logical_path, node_at
-from ._plan import CONV_TYPES, describe_unselected
+from ._plan import CONV_TYPES, describe_unselected, filter_fan_in
 from ._report import Report
 
 type BridgeKind = Literal["affine", "multiplicative"]
@@ -108,6 +110,11 @@ class PTQTopologyReport(Report):
     weight_site_count: int
     activation_site_count: int
     unselected_weights: Mapping[str, str]
+    filter_dimensions: Mapping[str, tuple[int, int]] = field(default_factory=dict)
+    transpose_phase_support: Mapping[str, tuple[tuple[int, ...], ...]] = field(
+        default_factory=dict
+    )
+    embedding_methods: Mapping[str, tuple[str, str]] = field(default_factory=dict)
 
     def summary(self) -> str:
         """Describe the analyzed sites as plain text."""
@@ -256,10 +263,35 @@ class TracedTopology:
     deq_paths: tuple[str, ...]
     state_index_paths: tuple[str, ...]
     macs_per_example: Mapping[str, float]
+    filter_dimensions: Mapping[str, tuple[int, int]] = field(default_factory=dict)
+    transpose_phase_support: Mapping[str, tuple[tuple[int, ...], ...]] = field(
+        default_factory=dict
+    )
+
+    def common_inputs(self, other: TracedTopology) -> TracedTopology:
+        """Keep input sharing and scale bridges proved on both batch signatures."""
+        leaders = {path: group[0] for group in other.shared_groups for path in group}
+        groups = []
+        for group in self.shared_groups:
+            parts: dict[str, list[str]] = defaultdict(list)
+            for path in group:
+                if path in leaders:
+                    parts[leaders[path]].append(path)
+            groups.extend(tuple(g) for g in parts.values() if len(g) > 1)
+
+        supported = set(other.bridges)
+        bridges = tuple(
+            bridge
+            if bridge.skip_reason or bridge in supported
+            else replace(bridge, skip_reason="batch_dependent_bridge")
+            for bridge in self.bridges
+        )
+        return replace(self, shared_groups=tuple(groups), bridges=bridges)
 
     def report(
         self,
         *,
+        embedding_methods: Mapping[str, tuple[str, str]] | None = None,
         weight_site_count: int,
         activation_site_count: int,
         unselected_weights: Mapping[str, str],
@@ -277,6 +309,9 @@ class TracedTopology:
             weight_site_count=weight_site_count,
             activation_site_count=activation_site_count,
             unselected_weights=unselected_weights,
+            filter_dimensions=self.filter_dimensions,
+            transpose_phase_support=self.transpose_phase_support,
+            embedding_methods=embedding_methods or {},
         )
 
 
@@ -354,7 +389,7 @@ class Projection:
         if isinstance(self.layer, eqx.nn.Linear):
             return self.layer.in_features
         conv = self.layer
-        return conv.in_channels // conv.groups * math.prod(conv.kernel_size)
+        return filter_fan_in(conv)
 
     @property
     def is_stacked(self) -> bool:
@@ -570,6 +605,50 @@ def _as_float_model[M](model: M) -> M:
 # --- Shared inputs and cost ---------------------------------------------------------
 
 
+class _MaskProbe(eqx.Module):
+    """Mark the correspondence of rows to masks, invisible on a bare projection."""
+
+    _is_calibration_probe: ClassVar[bool] = True
+    path: str = eqx.field(static=True)
+
+    def __call__(self, x: jax.Array, *, valid_mask: Any = None) -> jax.Array:
+        if valid_mask is not None:
+            marker = MarkedModule(eqx.nn.Identity(), self.path + ".valid_mask")
+            marker((x, jnp.asarray(valid_mask, dtype=bool)))
+        return x
+
+
+class _TracedProjection(ActQuantized):
+    """Keep attributes visible so the trace still detects direct parameter reads."""
+
+    _is_batched_dispatch: ClassVar[bool] = True
+
+    @property
+    def __class__(self) -> type:
+        return self.layer.__class__
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return getattr(object.__getattribute__(self, "layer"), name)
+
+
+def _masked_input(graph: Graph, window: Window) -> tuple[Any, ...]:
+    x, mask = map(graph.unmarked, window.inputs)
+    shape = graph.avals[mask].shape
+    # Repeated valid[:, None] expressions create distinct, equivalent views.
+    if mask in graph.producers:
+        op, _ = graph.producers[mask]
+        if (
+            op.name == "broadcast_in_dim"
+            and graph.avals[op.inputs[0]].size == graph.avals[mask].size
+        ):
+            mask = graph.unmarked(op.inputs[0])
+    entry = window.entry
+    axes = tuple(dims for _, dims in entry.params["batching_levels"])
+    return x, mask, shape, axes, entry.branches
+
+
 def _input_axis(entry: Op, projection: Projection) -> int:
     """Return the channel axis of the input recorded by the *entry* marker."""
     x = jax.tree.leaves(eqx.filter(entry.params["call"].inputs, is_array))[0]
@@ -598,9 +677,17 @@ def _shared_groups(
 ) -> tuple[tuple[str, ...], ...]:
     groups: dict[frozenset[Any], list[str]] = {}
     for projection in projections:
-        windows = graph.windows[projection.path]
-        inputs = frozenset(_input_vectors(graph, projection, w) for w in windows)
-        groups.setdefault(inputs, []).append(projection.weight_path)
+        # A tied projection, scan or broadcast can repeat just part of a batch.
+        # The same distinct vectors do not then imply the same moments or counts.
+        counts: Counter[tuple[Any, ...]] = Counter()
+        for window in graph.windows[projection.path]:
+            x = graph.avals[window.entry.inputs[0]]
+            counts[_input_vectors(graph, projection, window)] += (
+                x.size * window.entry.repeats
+            )
+        for window in graph.windows.get(projection.path + ".valid_mask", ()):
+            counts[_masked_input(graph, window)] += window.entry.repeats
+        groups.setdefault(frozenset(counts.items()), []).append(projection.weight_path)
     return tuple(tuple(paths) for paths in groups.values() if len(paths) > 1)
 
 
@@ -914,7 +1001,16 @@ def _config_overrides(block: Any, call: ModuleCall) -> tuple[tuple[str, Any], ..
         return jtu.tree_flatten_with_path(config, is_leaf=lambda leaf: leaf is None)
 
     before, treedef = _flatten(eqx.partition(block, _is_array_or_struct)[1])
-    after, called_treedef = _flatten(call.config)
+
+    def is_probe(node: Any) -> bool:
+        return isinstance(node, _TracedProjection)
+
+    called = jax.tree.map(
+        lambda node: node.layer if is_probe(node) else node,
+        call.config,
+        is_leaf=is_probe,
+    )
+    after, called_treedef = _flatten(called)
     if treedef != called_treedef:
         raise _NotStreamable("the model changes the structure of a block")
     return tuple(
@@ -1133,7 +1229,38 @@ def _static_topology(survey: _Survey, weight_paths: Collection[str]) -> TracedTo
         deq_paths=tuple(p for p in weight_paths if is_inside(p, survey.deq_blocks)),
         state_index_paths=tuple(survey.state_indices),
         macs_per_example={},
+        transpose_phase_support={
+            p.weight_path: _phase_support(p.layer)
+            for p in survey.projections.values()
+            if isinstance(p.layer, eqx.nn.ConvTranspose)
+        },
+        filter_dimensions={
+            projection.weight_path: (projection.layer.in_channels, projection.fan_in)
+            for projection in survey.projections.values()
+            if isinstance(projection.layer, CONV_TYPES)
+        },
     )
+
+
+def _phase_support(layer: eqx.nn.ConvTranspose) -> tuple[tuple[int, ...], ...]:
+    """Interior spatial taps per output residue, factored by axis.
+
+    Multiply the selected counts by channels per group. Boundaries may remove
+    taps. A phase with few taps says nothing about pooled Gram matrix rank.
+    """
+    axes = []
+    for kernel, stride, dilation, (low, _) in zip(
+        layer.kernel_size,
+        layer.stride,
+        layer.dilation,
+        layer._padding_transpose(),
+        strict=True,
+    ):
+        counts = [0] * stride
+        for tap in range(kernel):
+            counts[(low - tap * dilation) % stride] += 1
+        axes.append(tuple(counts))
+    return tuple(axes)
 
 
 def trace_topology(
@@ -1155,10 +1282,24 @@ def trace_topology(
     static = _static_topology(survey, weight_paths)
     float_model = _as_float_model(survey.model)
     block_paths = [path for paths in survey.stacks.values() for path in paths]
+
+    weights = set(weight_paths)
+
+    def mark_masks(marked: MarkedModule) -> eqx.Module:
+        path = marked.path
+        # Validity is sent to activation probes only, never to a bare Linear.
+        if (
+            path in survey.projections
+            and survey.projections[path].weight_path in weights
+        ):
+            return _TracedProjection(marked, _MaskProbe(path))
+        return marked
+
     trace = trace_marked(
         float_model,
         fn,
         sample_batch,
+        decorate=mark_masks if len(weights) > 1 else None,
         paths={
             *survey.projections,
             *survey.norms,
@@ -1171,7 +1312,7 @@ def trace_topology(
     targeted = [
         projection
         for projection in sorted(executed, key=lambda p: windows[p.path][0].start)
-        if projection.weight_path in weight_paths
+        if projection.weight_path in weights
     ]
     # Running blocks separately would lose the updates of stateful layers.
     trunks: tuple[Trunk, ...] = ()

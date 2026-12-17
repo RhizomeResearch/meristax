@@ -1,5 +1,7 @@
 """ONNX export coverage for every registered Meristax model family."""
 
+from importlib.metadata import version
+
 import jax
 import jax.numpy as jnp
 import jax.random as jr
@@ -214,10 +216,11 @@ def test_learned_pos_embed_vit_exports_at_native_and_resampled_sizes(
 
 
 def _jax2onnx_resize_bug(reason, raises):
-    # Strict, so the case fails loudly once jax2onnx fixes its Resize lowering
-    # and docs/export.md can drop the limitation.
     return pytest.mark.xfail(
-        strict=True, raises=raises, reason=f"jax2onnx 0.19.0 resize lowering: {reason}"
+        version("jax2onnx") == "0.19.0",
+        strict=True,
+        raises=raises,
+        reason=f"jax2onnx 0.19.0 resize lowering: {reason}",
     )
 
 
@@ -476,9 +479,8 @@ def test_embeddinggemma2_modular_onnx_seams_and_guards(tmp_path):
 
 
 def _jax2onnx_symbolic_batch_bug(reason, raises):
-    # Strict, so the case fails loudly once upstream jax2onnx fixes symbolic
-    # batch ("B") lowering and EmbeddingGemma 2 dynamic-batch export can ship.
     return pytest.mark.xfail(
+        version("jax2onnx") == "0.19.0",
         strict=True,
         raises=raises,
         reason=f"jax2onnx 0.19.0 symbolic batch ('B'): {reason}",

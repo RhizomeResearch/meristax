@@ -283,6 +283,7 @@ def _assert_quantized(
     ],
     ids=["gptq", "gptq_bias", "error_prop", "error_prop_magr", "rtn_bias", "rtn_magr"],
 )
+@jax.default_matmul_precision("highest")
 def test_streamed_blocks_match_the_reference_equations(
     config: WeightPTQConfig,
     correct_bias: bool,
@@ -337,6 +338,27 @@ def test_whole_model_passes_and_collected_statistics_use_the_same_inputs(
     with pytest.raises(ValueError, match="allow_stale=True"):
         quantize_weights(moved, _plan(moved), stats=stats)
     quantize_weights(moved, _plan(moved), stats=stats, allow_stale=True)
+
+
+def test_restoring_a_group_matches_a_fresh_fixed_input_fit(model: _Model, batches):
+    from benchmarks.ptq_comparison import restore_group
+
+    stats = collect_input_stats(model, _forward, batches)
+    config = WeightPTQConfig(bias_correction=True)
+    full, report = quantize_weights(model, _plan(model), stats=stats, config=config)
+    # Restore a group with two corrected biases and one bias-free projection.
+    members = ("blocks.0.fc1.weight", "blocks.0.fc2.weight", "proj.weight")
+    restored = restore_group(model, full, report, members)
+    partial_plan = lignax.QuantPlan(rules=(lignax.Rule("blocks.1.*.weight", spec=_W4),))
+    rebuilt, _ = quantize_weights(model, partial_plan, stats=stats, config=config)
+
+    assert not np.array_equal(full.blocks[0].fc1.bias, model.blocks[0].fc1.bias)
+    assert eqx.tree_equal(restored, rebuilt)
+    x = normal(2, 4, _DIM, seed=913)
+    np.testing.assert_array_equal(
+        call_resolved(restored, lambda m: _forward(m, x)),
+        call_resolved(rebuilt, lambda m: _forward(m, x)),
+    )
 
 
 def test_staging_on_a_device_does_not_change_results(
@@ -437,17 +459,55 @@ def test_bias_and_reported_errors_describe_the_weight_in_its_compute_dtype():
     assert report.leaves["weight"].ptq_proxy_mse == pytest.approx(error, rel=1e-3)
 
 
+def test_bias_correction_checks_the_stored_dtype_for_overflow():
+    layer = eqx.nn.Linear(2, 1, key=jax.random.key(0))
+    # RTN drops 0.07. The original output is finite, but adding the resulting
+    # mean error to a bias at the FP16 limit would overflow the stored bias.
+    layer = eqx.tree_at(
+        lambda m: (m.weight, m.bias),
+        layer,
+        (jnp.asarray([[1.0, 0.07]]), jnp.asarray([65504.0], jnp.float16)),
+    )
+    with pytest.raises(ValueError, match="bias.*float16"):
+        quantize_weights(
+            layer,
+            _plan(layer),
+            fn=_forward,
+            batches=[jnp.asarray([[-50.0, 500.0]])],
+            config=WeightPTQConfig(method="rtn", bias_correction=True),
+        )
+
+
 @pytest.mark.parametrize("shape", [(12, 8), (16, 64)])
-def test_gptq_keeps_the_2_bit_codes_of_small_weights(shape: tuple[int, int]):
+@pytest.mark.parametrize("method", ["gptq", "rtn", "mse"])
+def test_ptq_keeps_the_2_bit_codes_of_small_weights(
+    shape: tuple[int, int], method: Any
+):
     """One program for rounding and packing gives wrong codes on CUDA, or crashes."""
     encoding = dataclasses.replace(_W4.encoding, format=lignax.formats.get("int2"))
     spec = dataclasses.replace(_W4, encoding=encoding)
     weight, x = normal(*shape), normal(256, shape[1], seed=1)
-    factor = lignax.ptq.factor_hessian(x.T @ x / len(x), percdamp=0.01, actorder=True)
-    # As in a quantized model, where the solver also gets factors without this claim.
-    factor = dataclasses.replace(factor, is_permuted=None)
-    actual, _ = solve_gptq("weight", weight, factor, spec, compute_dtype="float32")
-    expected = lignax.ptq.gptq(weight, factor, spec, compute_dtype="float32")
+    if method == "gptq":
+        factor = lignax.ptq.factor_hessian(
+            x.T @ x / len(x), percdamp=0.01, actorder=True
+        )
+        # As in a quantized model, where the solver also gets factors without this claim.
+        factor = dataclasses.replace(factor, is_permuted=None)
+        actual, _ = solve_gptq("weight", weight, factor, spec, compute_dtype="float32")
+        expected = lignax.ptq.gptq(weight, factor, spec, compute_dtype="float32")
+    else:
+        layer = eqx.nn.Linear(shape[1], shape[0], key=jax.random.key(42))
+        layer = eqx.tree_at(lambda m: m.weight, layer, weight)
+        q, _ = quantize_weights(
+            layer, _plan(layer, spec), config=WeightPTQConfig(method=method)
+        )
+        actual = q.weight
+        calibrate = (
+            lignax.calibrate.mse
+            if method == "mse"
+            else lignax.calibrate.estimate_scales
+        )
+        expected = calibrate(weight, spec).quantize(weight, spec)
     np.testing.assert_array_equal(
         actual.unpack().values.astype(jnp.int8),
         expected.unpack().values.astype(jnp.int8),
@@ -873,6 +933,30 @@ def test_weights_that_are_not_finite_are_named(
         )
 
 
+@pytest.mark.parametrize("method", ["rtn", "mse"])
+@pytest.mark.parametrize(
+    ("value", "dtype", "message"),
+    [
+        (jnp.inf, jnp.float32, "in float32"),
+        (2.0**18, jnp.float16, "when decoded in float16"),
+    ],
+)
+def test_data_free_ptq_rejects_nonfinite_source_or_decoded_weight(
+    method: Any, value: float, dtype: Any, message: str
+):
+    model = {"proj": eqx.nn.Linear(32, 4, key=jax.random.key(0))}
+    model = eqx.tree_at(
+        lambda m: m["proj"].weight, model, replace_fn=lambda w: w.at[0, 0].set(value)
+    )
+    with pytest.raises(ValueError, match=rf"proj\.weight.*not finite {message}"):
+        quantize_weights(
+            model,
+            _plan(model, lignax.presets.mxfp4),
+            config=WeightPTQConfig(method=method),
+            compute_dtype=dtype,
+        )
+
+
 # --- Several devices ------------------------------------------------------------------------------
 
 _MULTIDEVICE = """
@@ -933,9 +1017,11 @@ for axis_type, specs in (
             for block in model.blocks
         )
     )
-    quantized, _ = quantize_weights(
-        sharded, plan, fn=fn, batches=[batch], config=config
-    )
+    with jax.set_mesh(mesh):
+        quantized, _ = quantize_weights(
+            sharded, plan, fn=fn, batches=[batch], config=config
+        )
+        assert jax.sharding.get_abstract_mesh() == mesh.abstract_mesh
     for block, other in zip(quantized.blocks, expected.blocks):
         for name in specs:
             new, old = getattr(block, name), getattr(other, name)

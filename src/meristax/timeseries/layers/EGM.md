@@ -24,6 +24,10 @@ patch encoding, and register themselves in a time-series layer registry that fal
 
 ## Invariants
 
+- The built-in layers accept an optional boolean `valid_mask` shaped `(variates, patches, 1)` for calibration. Group
+  attention swaps its leading axes with the activations. Both linear paths of `ResidualMlp` and the `T0Block` FFN
+  flatten it in variate-major order. Registered replacements opt in with `_accepts_valid_mask`
+  [registry.py:\_valid_mask_kwargs].
 - `attention_type="time"` attends along the patch axis with T0's interleaved RoPE (theta 10000) plus reciprocal XPos
   scaling built in float32; `attention_type="group"` swaps the first two axes, attends across variates without rotary
   factors, and swaps back [axis_attn.py:\_time_rotary_factors, axis_attn.py:AxisAttention.\_\_call\_\_].

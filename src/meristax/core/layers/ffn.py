@@ -259,13 +259,22 @@ class Mlp(eqx.Module):
         key: PRNGKeyArray | None = None,
         mask: Float[Array, "seqlen 1"] | None = None,
         inference: bool | None = None,
+        *,
+        valid_mask: jax.Array | None = None,
     ) -> Float[Array, "seqlen out_dim"]:
         key_dr1, key_dr2 = split_for_mode(key, 2, inference=inference)
 
         x = self.drop1(
             jax.vmap(self.norm)(
                 self.act_layer(
-                    _apply_linear(self.fc1, x, key=key, inference=inference, site=0)
+                    _apply_linear(
+                        self.fc1,
+                        x,
+                        key=key,
+                        inference=inference,
+                        valid_mask=valid_mask,
+                        site=0,
+                    )
                 )
             ),
             inference=inference,
@@ -276,7 +285,9 @@ class Mlp(eqx.Module):
             x *= mask
 
         x = self.drop2(
-            _apply_linear(self.fc2, x, key=key, inference=inference, site=1),
+            _apply_linear(
+                self.fc2, x, key=key, inference=inference, valid_mask=valid_mask, site=1
+            ),
             inference=inference,
             key=key_dr2,
         )
@@ -420,11 +431,17 @@ class SwiGlu(eqx.Module):
         x: Float[Array, "seqlen in_dim"],
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
+        *,
+        valid_mask: jax.Array | None = None,
     ) -> Float[Array, "seqlen out_dim"]:
         key_dr1, key_dr2 = split_for_mode(key, 2, inference=inference)
 
-        x1 = _apply_linear(self.w1, x, key=key, inference=inference, site=0)
-        x2 = _apply_linear(self.w2, x, key=key, inference=inference, site=1)
+        x1 = _apply_linear(
+            self.w1, x, key=key, inference=inference, valid_mask=valid_mask, site=0
+        )
+        x2 = _apply_linear(
+            self.w2, x, key=key, inference=inference, valid_mask=valid_mask, site=1
+        )
 
         x = self.drop1(
             jax.nn.silu(x1) * x2,
@@ -433,7 +450,9 @@ class SwiGlu(eqx.Module):
         )
 
         x = self.drop2(
-            _apply_linear(self.w3, x, key=key, inference=inference, site=2),
+            _apply_linear(
+                self.w3, x, key=key, inference=inference, valid_mask=valid_mask, site=2
+            ),
             inference=inference,
             key=key_dr2,
         )
@@ -539,10 +558,14 @@ class SwiGluFused(eqx.Module):
         x: Float[Array, "seqlen in_dim"],
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
+        *,
+        valid_mask: jax.Array | None = None,
     ) -> Float[Array, "seqlen out_dim"]:
         key_dr1, key_dr2 = split_for_mode(key, 2, inference=inference)
 
-        x12 = _apply_linear(self.w12, x, key=key, inference=inference, site=0)
+        x12 = _apply_linear(
+            self.w12, x, key=key, inference=inference, valid_mask=valid_mask, site=0
+        )
         x1, x2 = jnp.split(x12, 2, axis=-1)
         x = self.drop1(
             jax.nn.silu(x1) * x2,
@@ -551,7 +574,9 @@ class SwiGluFused(eqx.Module):
         )
 
         x = self.drop2(
-            _apply_linear(self.w3, x, key=key, inference=inference, site=1),
+            _apply_linear(
+                self.w3, x, key=key, inference=inference, valid_mask=valid_mask, site=1
+            ),
             inference=inference,
             key=key_dr2,
         )

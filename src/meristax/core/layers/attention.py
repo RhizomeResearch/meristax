@@ -15,6 +15,7 @@ from meristax.core.layers._quantize import (
     AttentionActQuant,
     QuantScaleBridges,
     _apply_act_quant,
+    _quantize_attention_operands,
 )
 from meristax.core.layers._registry import make_get, make_register
 from meristax.core.layers.activation import get_act
@@ -195,12 +196,14 @@ def _unfused_dot_product_attention(
     preferred_element_type: jnp.dtype = jnp.float32,
     use_ellipsis: bool = True,
     act_quant: AttentionActQuant | None = None,
+    query_valid: jax.Array | None = None,
+    key_valid: jax.Array | None = None,
 ) -> jax.Array:
     """Shared unfused XLA scaled dot-product attention for Attention, CrossAttention, and PrefixAttention."""
     if act_quant is not None:
-        q = _apply_act_quant(act_quant.q, q)
-        k = _apply_act_quant(act_quant.k, k)
-        v = _apply_act_quant(act_quant.v, v)
+        q, k, v = _quantize_attention_operands(
+            act_quant, q, k, v, query_valid=query_valid, key_valid=key_valid
+        )
     qk_sub = "...hqd,...hkd->...hqk" if use_ellipsis else "hqd,hkd->hqk"
     pv_sub = "...hqk,...hkd->...hqd" if use_ellipsis else "hqk,hkd->hqd"
     attn = jnp.einsum(
@@ -210,7 +213,13 @@ def _unfused_dot_product_attention(
         attn = attn + jnp.asarray(bias, preferred_element_type)
     attn = jax.nn.softmax(attn, axis=-1, where=allowed).astype(out_dtype)
     if act_quant is not None and act_quant.probs is not None:
-        attn = _apply_act_quant(act_quant.probs, attn, valid_mask=allowed)
+        observed = allowed
+        if key_valid is not None:
+            keys = jnp.swapaxes(key_valid, -1, -2)
+            observed = keys if observed is None else observed & keys
+        if query_valid is not None:
+            observed = query_valid if observed is None else observed & query_valid
+        attn = _apply_act_quant(act_quant.probs, attn, valid_mask=observed)
     if attn_drop is not None:
         attn = attn_drop(attn, inference=inference, key=key)
     return jnp.einsum(pv_sub, attn, v)
@@ -267,6 +276,8 @@ def chunked_attention(
     scale: float | None = None,
     inference: bool | None = True,
     act_quant: AttentionActQuant | None = None,
+    query_valid: jax.Array | None = None,
+    key_valid: jax.Array | None = None,
 ) -> jax.Array:
     """Memory-bounded XLA dot-product attention over ``(*leading, heads, seq, head_dim)``.
 
@@ -323,9 +334,9 @@ def chunked_attention(
         probs_n_group = _validate_chunked_probs_quantizer(
             act_quant.probs, total_elements=total_elements
         )
-        q = _apply_act_quant(act_quant.q, q)
-        k = _apply_act_quant(act_quant.k, k)
-        v = _apply_act_quant(act_quant.v, v)
+        q, k, v = _quantize_attention_operands(
+            act_quant, q, k, v, query_valid=query_valid, key_valid=key_valid
+        )
 
     q_5d = q.reshape(batch, kv_heads, groups, query_len, head_dim)
     k_4d = k.reshape(batch, kv_heads, key_len, head_dim)
@@ -366,6 +377,13 @@ def chunked_attention(
                     mask_chunk.shape[3],
                     key_len,
                 )
+            if key_valid is not None:
+                valid_keys = jnp.broadcast_to(
+                    key_valid, (*leading, 1, key_len, 1)
+                ).reshape(batch, 1, 1, key_len)
+                valid_mask_4d = (
+                    valid_keys if valid_mask_4d is None else valid_mask_4d & valid_keys
+                )
             if tail_mask is not None:
                 valid_mask_4d = (
                     tail_mask if valid_mask_4d is None else (valid_mask_4d & tail_mask)
@@ -379,8 +397,19 @@ def chunked_attention(
             weights = weights_4d.reshape(batch, kv_heads, groups, q_chunk_len, key_len)
         return jnp.einsum("bhgqk,bhkd->bhgqd", weights, v_4d)
 
+    # Slice query validity together with the tail. It only filters observers,
+    # never softmax itself, and avoids a quadratic query-by-key mask.
+    query_rows = None
+    if (
+        query_valid is not None
+        and act_quant is not None
+        and act_quant.probs is not None
+    ):
+        query_rows = jnp.broadcast_to(query_valid, (*leading, 1, query_len, 1)).reshape(
+            batch, 1, query_len, 1
+        )
     if query_len <= chunk_size:
-        out = attend(q_5d, mask_5d)
+        out = attend(q_5d, mask_5d, query_rows)
         return out.reshape(*leading, q_heads, query_len, value_dim)
 
     pad_q = (-query_len) % chunk_size
@@ -392,7 +421,18 @@ def chunked_attention(
         q_5d.reshape(batch, kv_heads, groups, num_chunks, chunk_size, head_dim), 3, 0
     )
 
-    need_tail_mask = act_quant is not None and act_quant.probs is not None and pad_q > 0
+    need_tail_mask = (
+        act_quant is not None
+        and act_quant.probs is not None
+        and (pad_q > 0 or query_rows is not None)
+    )
+
+    def valid_queries(cid: jax.Array) -> jax.Array:
+        q_idx = cid * chunk_size + jnp.arange(chunk_size, dtype=jnp.int32)
+        tail = (q_idx < query_len)[None, None, :, None]
+        if query_rows is not None:
+            tail = tail & query_rows[:, :, jnp.minimum(q_idx, query_len - 1), :]
+        return tail
 
     if mask_5d is not None and mask_5d.shape[3] == query_len:
         if pad_q > 0:
@@ -421,8 +461,7 @@ def chunked_attention(
                 triple: tuple[jax.Array, jax.Array, jax.Array],
             ) -> jax.Array:
                 q_c, m_c, cid = triple
-                q_idx = cid * chunk_size + jnp.arange(chunk_size, dtype=jnp.int32)
-                t_mask = (q_idx < query_len)[None, None, :, None]
+                t_mask = valid_queries(cid)
                 return attend(q_c, m_c, t_mask)
 
             body = (
@@ -445,8 +484,7 @@ def chunked_attention(
             pair: tuple[jax.Array, jax.Array],
         ) -> jax.Array:
             q_c, cid = pair
-            q_idx = cid * chunk_size + jnp.arange(chunk_size, dtype=jnp.int32)
-            t_mask = (q_idx < query_len)[None, None, :, None]
+            t_mask = valid_queries(cid)
             return attend(q_c, mask_5d, t_mask)
 
         body = (
@@ -690,12 +728,15 @@ class Attention(eqx.Module):
         inference: bool | None = None,
         mask: Array | None = None,
         rotary: RotaryFactors | None = None,
+        *,
+        valid_mask: jax.Array | None = None,
     ) -> Float[Array, "... seqlen dim"]:
         key1, key2 = split_for_mode(key, 2, inference=inference)
 
-        qkv = self._project_qkv(x, key=key, inference=inference).reshape(
-            *x.shape[:-1], 3, self.num_heads, self.head_dim
-        )
+        valid = None if valid_mask is None else jnp.expand_dims(valid_mask, -3)
+        qkv = self._project_qkv(
+            x, key=key, inference=inference, valid_mask=valid_mask
+        ).reshape(*x.shape[:-1], 3, self.num_heads, self.head_dim)
         q, k, v = jnp.moveaxis(qkv, -3, 0)
         q, k, v = (jnp.swapaxes(value, -3, -2) for value in (q, k, v))
         q = _apply_module_last_dim(self.q_norm, q)
@@ -734,10 +775,14 @@ class Attention(eqx.Module):
                 preferred_element_type=jnp.float32,
                 use_ellipsis=True,
                 act_quant=self.act_quant,
+                query_valid=valid,
+                key_valid=valid,
             )
 
         x = jnp.swapaxes(x, -3, -2).reshape(*x.shape[:-3], x.shape[-2], self.dim)
-        x = _apply_module_last_dim(self.proj, x, key=key, inference=inference, site=1)
+        x = _apply_module_last_dim(
+            self.proj, x, key=key, inference=inference, site=1, valid_mask=valid_mask
+        )
         return self.proj_drop(x, inference=inference, key=key2)
 
     def _project_qkv(
@@ -746,12 +791,15 @@ class Attention(eqx.Module):
         *,
         key: PRNGKeyArray | None = None,
         inference: bool | None = None,
+        valid_mask: jax.Array | None = None,
     ) -> jax.Array:
         """Project tokens to queries, keys, and values.
 
         *key* is the attention's own key; ``proj`` uses site 1.
         """
-        return _apply_module_last_dim(self.qkv, x, key=key, inference=inference)
+        return _apply_module_last_dim(
+            self.qkv, x, key=key, inference=inference, valid_mask=valid_mask
+        )
 
 
 class CrossAttention(eqx.Module):
@@ -1000,6 +1048,7 @@ class AttentionBlock(eqx.Module):
         mask: Float[Array, ""] | None = None,
         attn_mask: Float[Array, ""] | None = None,
         ffn_mask: Float[Array, ""] | None = None,
+        valid_mask: jax.Array | None = None,
         **kwargs,
     ) -> Float[Array, "seqlen dim"]:
         key_attn, key_mlp, key_dr1, key_dr2 = split_for_mode(
@@ -1009,6 +1058,9 @@ class AttentionBlock(eqx.Module):
         ffn_mask = mask if ffn_mask is None else ffn_mask
         attn_kwargs = {"mask": attn_mask} if attn_mask is not None else {}
         ffn_kwargs = {"mask": ffn_mask} if ffn_mask is not None else {}
+        if valid_mask is not None:
+            attn_kwargs["valid_mask"] = valid_mask
+            ffn_kwargs["valid_mask"] = valid_mask
         attn_kwargs = (
             attn_kwargs | {"rotary": kwargs["rotary"]}
             if kwargs.get("rotary") is not None

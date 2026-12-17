@@ -237,6 +237,52 @@ def test_separate_query_projection_trains_its_full_width(apply, config):
     assert eqx.tree_equal(adapted["attn"]["k"], model["attn"]["k"])
 
 
+@pytest.mark.parametrize(
+    ("apply", "config", "name"),
+    [
+        (mxft.apply_lora_fa, mxft.LoRAFAConfig(rank=2), "LoRA-FA"),
+        (mxft.apply_adalora, mxft.AdaLoRAConfig(rank=2), "AdaLoRA"),
+        (mxft.apply_fourierft, mxft.FourierFTConfig(num_coefficients=2), "FourierFT"),
+    ],
+)
+def test_whole_projection_methods_reject_only_fused_segment_targets(
+    apply, config, name
+):
+    key = jr.key(9)
+    model = {
+        "attn": {
+            "q": eqx.nn.Linear(8, 8, key=key),
+            "qkv": eqx.nn.Linear(8, 24, key=key),
+        }
+    }
+    target = mxft.TargetSpec(
+        tags_any=("attention.q",), target_kind="projection_segment"
+    )
+    with pytest.raises(ValueError, match=rf"{name}.*fused QKV.*attn\.qkv"):
+        apply(model, replace(config, target=target), key=key)
+
+    separate = replace(target, exclude=("attn.qkv",))
+    adapted = apply(model, replace(config, target=separate), key=key)
+    assert eqx.tree_equal(adapted["attn"]["q"].base, model["attn"]["q"])
+    assert eqx.tree_equal(adapted["attn"]["qkv"], model["attn"]["qkv"])
+
+
+def test_lora_rejects_overlapping_linear_targets():
+    class NestedLinear(eqx.Module):
+        weight: jax.Array
+        child: eqx.nn.Linear
+
+        def __call__(self, x):
+            return self.weight @ self.child(x)
+
+    model = {"outer": NestedLinear(jnp.eye(3), eqx.nn.Linear(3, 3, key=jr.key(0)))}
+    with pytest.raises(ValueError, match=r"outer.*outer\.child"):
+        mxft.apply_lora(model, mxft.LoRAConfig(target=mxft.TargetSpec()), key=jr.key(1))
+    cfg = mxft.LoRAConfig(target=mxft.TargetSpec(include=("outer.child",)))
+    updated = mxft.apply_lora(model, cfg, key=jr.key(1))
+    assert updated["outer"].child.base.weight is model["outer"].child.weight
+
+
 def test_lora_accepts_external_linear_like_targets():
     model = TinyExternalLinearModel()
     lora = mxft.apply_lora(
@@ -386,6 +432,125 @@ def test_additive_lifecycle_preserves_output_dtype_and_errors(family, dtype):
 
 
 @pytest.mark.parametrize(
+    ("dtype", "weight", "delta"),
+    [(jnp.bfloat16, -1.0, 1 + 2**-12), (jnp.float16, -40000.0, 80000.0)],
+)
+@jax.default_matmul_precision("default")
+def test_merge_rounds_only_after_adding_the_fp32_delta(dtype, weight, delta):
+    base = eqx.nn.Linear(16, 16, use_bias=False, key=jr.key(1), dtype=dtype)
+    base = eqx.tree_at(lambda m: m.weight, base, jnp.full_like(base.weight, weight))
+    layer = mxft.LoRALinear(
+        base,
+        rank=8,
+        alpha=8,
+        scaling="alpha_over_r",
+        dropout=0.0,
+        train_base=False,
+        mergeable=True,
+        lora_A=jnp.ones((8, 16), dtype=jnp.float32),
+        lora_B=jnp.full((16, 8), delta / 8, dtype=jnp.float32),
+    )
+    # All eight products and their sum are exact in FP32. Rounding the delta
+    # first would erase the BF16 residual or overflow the FP16 update.
+    expected = jnp.full_like(base.weight, weight + delta)
+    assert layer.delta_weight().dtype == jnp.float32
+    for merged in (layer.merge(), eqx.filter_jit(mxft.merge_lora)(layer)):
+        assert merged.base.weight.dtype == dtype
+        assert jnp.array_equal(merged.base.weight, expected)
+        assert jnp.array_equal(merged.unmerge().base.weight, base.weight)
+
+
+@pytest.mark.parametrize(
+    ("x", "a", "b", "dy", "b_dtype"),
+    [(512, 128, 0.5, 0.125, jnp.float32), (1 / 16, 1 / 16, 16, 8192, jnp.float16)],
+)
+def test_fp16_rank_projection_and_cotangent_can_exceed_storage(x, a, b, dy, b_dtype):
+    base = eqx.nn.Linear(1, 1, use_bias=False, key=jr.key(1), dtype=jnp.float16)
+    layer = mxft.LoRALinear(
+        eqx.tree_at(lambda m: m.weight, base, jnp.zeros_like(base.weight)),
+        rank=2,
+        alpha=2,
+        scaling="alpha_over_r",
+        dropout=0.0,
+        train_base=False,
+        mergeable=True,
+        lora_A=jnp.array([[a], [256]], dtype=jnp.float16),
+        lora_B=jnp.array([[b, 1]], dtype=b_dtype),
+        rank_mask=jnp.array([True, False]),
+    )
+
+    # In the active rank, either x*A or dy*B overflows FP16. All three
+    # derivatives of the scaled loss fit, including the zeros at masked ranks.
+    @eqx.filter_jit
+    @eqx.filter_value_and_grad
+    def loss(inputs):
+        module, value = inputs
+        return module(value)[0] * dy
+
+    value = jnp.array([x], dtype=jnp.float16)
+    result, (grad, dx) = loss((layer, value))
+    assert result.dtype == value.dtype
+    assert result == x * a * b * dy
+    assert dx[0] == a * b * dy
+    assert jnp.array_equal(grad.lora_A, jnp.array([[x * b * dy], [0]]))
+    assert jnp.array_equal(grad.lora_B, jnp.array([[x * a * dy, 0]]))
+    assert layer.delta_weight().dtype == b_dtype
+    assert layer.merge()(value)[0] == x * a * b
+
+
+@pytest.mark.parametrize(
+    ("apply", "config", "fields"),
+    [
+        (mxft.apply_lora, mxft.LoRAConfig(), {"lora_A": 1, "lora_B": 40000}),
+        (
+            mxft.apply_lora_fa,
+            mxft.LoRAFAConfig(A_init="gaussian"),
+            {"frozen_A": 1, "lora_fa_B": 40000},
+        ),
+        (
+            mxft.apply_lora_fa,
+            mxft.LoRAFAConfig(A_init="gaussian", custom_vjp=False),
+            {"frozen_A": 1, "lora_fa_B": 40000},
+        ),
+        (
+            mxft.apply_adalora,
+            mxft.AdaLoRAConfig(),
+            {"Q": 0.5, "P": 40000, "singular": 2},
+        ),
+        (
+            mxft.apply_randlora,
+            mxft.RandLoRAConfig(basis_count=1),
+            {"random_A": 0.5, "random_B": 40000, "basis_scales": 2},
+        ),
+    ],
+)
+@pytest.mark.parametrize(("alpha", "base_value"), [(1, 0), (2, -40000)])
+def test_fp16_forward_and_merge_round_after_scaling_and_addition(
+    apply, config, fields, alpha, base_value
+):
+    base = eqx.nn.Linear(1, 1, use_bias=False, key=jr.key(1), dtype=jnp.float16)
+    base = eqx.tree_at(lambda m: m.weight, base, jnp.full_like(base.weight, base_value))
+    target = mxft.TargetSpec(predicate=mxft.is_linear)
+    layer = apply(
+        base, replace(config, rank=2, alpha=alpha, target=target), key=jr.key(2)
+    )
+    # The rank contributions sum to 80000. Scaling or cancellation against
+    # the base brings the final weight back into FP16 range.
+    layer = eqx.tree_at(
+        lambda m: [getattr(m, k) for k in fields],
+        layer,
+        [jnp.full_like(getattr(layer, k), v) for k, v in fields.items()],
+    )
+    x = jnp.ones(1, dtype=jnp.float16)
+    expected = jnp.full_like(x, 40000)
+    assert jnp.array_equal(eqx.filter_jit(layer)(x), expected)
+    assert layer.delta_weight().dtype == x.dtype
+    merged = layer.merge()
+    assert jnp.array_equal(merged(x), expected)
+    assert jnp.array_equal(merged.unmerge().base.weight, base.weight)
+
+
+@pytest.mark.parametrize(
     "family",
     [family for family in FAMILIES if family[0] in {"AdaLoRA", "RandLoRA"}],
     ids=lambda family: family[0],
@@ -420,6 +585,23 @@ def test_unmergeable_policy_is_checked_before_merged_state():
     with pytest.raises(ValueError) as error:
         wrapper.merge()
     assert str(error.value) == "This LoRA module is not mergeable."
+
+
+def test_lora_loader_resolves_a_nested_entry_after_its_parent():
+    linear = eqx.nn.Linear(4, 4, key=jr.key(0))
+    outer = _adapt_linear(linear, FAMILIES[0])
+    inner = _adapt_linear(linear, FAMILIES[1])
+    bundle = mxft.extract_lora_delta({"linear": outer})
+    entry = mxft.extract_lora_delta({"linear": inner}).adapter_config["entries"][0]
+    entries = [*bundle.adapter_config["entries"], {**entry, "path": "linear.base"}]
+    loaded = mxft.load_lora_delta(
+        {"linear": linear}, replace(bundle, adapter_config={"entries": entries})
+    )
+    x = jnp.ones(4)
+    expected = linear(x) + (outer.delta_weight() + inner.delta_weight()) @ x
+    assert jnp.allclose(loaded["linear"](x), expected, atol=1e-6)
+    with pytest.raises(mxft.FineTuneBundleError, match="stacked LoRAFALinear"):
+        mxft.extract_lora_delta(loaded)
 
 
 @pytest.mark.parametrize("merged", (False, True))

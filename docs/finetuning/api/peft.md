@@ -962,7 +962,7 @@ Defined in `meristax.finetune.peft.lora`.
 ## `LoRAFALinear`
 
 ```python
-class meristax.finetune.LoRAFALinear(base: 'eqx.Module', *, rank: 'int', alpha: 'float', scaling: 'ScalingMode', A_init: "Literal['gaussian', 'orthonormal_rows']", gradient_mode: "Literal['frozen_A', 'corrected_v3']", gram_ridge: 'float', custom_vjp: 'bool', train_base: 'bool', mergeable: 'bool', key: 'jax.Array', frozen_A: 'jax.Array | None' = None, lora_fa_B: 'jax.Array | None' = None, correction_matrix: 'jax.Array | None' = None, merged: 'bool' = False)
+class meristax.finetune.LoRAFALinear(base: 'eqx.Module', *, rank: 'int', alpha: 'float', scaling: 'ScalingMode', A_init: "Literal['gaussian', 'orthonormal_rows']", gradient_mode: "Literal['frozen_A', 'corrected_v3']", gram_ridge: 'float', custom_vjp: 'bool', train_base: 'bool', mergeable: 'bool', key: 'jax.Array', frozen_A: 'jax.Array | None' = None, lora_fa_B: 'jax.Array | None' = None, correction_matrix: 'jax.Array | None' = None, dropout: 'float' = 0.0, merged: 'bool' = False)
 ```
 
 Defined in `meristax.finetune.peft.lora`.

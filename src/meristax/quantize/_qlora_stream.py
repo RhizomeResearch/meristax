@@ -94,10 +94,12 @@ def _validate_lora_config(config: Any, caller: str) -> None:
             f"{caller} supports only LoRAConfig and RsLoRAConfig; got "
             f"{type(config).__name__}."
         )
-    if config.rank < 1:
-        raise ValueError(f"lora_config.rank must be >= 1, got {config.rank!r}.")
-    if config.alpha <= 0:
-        raise ValueError(f"lora_config.alpha must be > 0, got {config.alpha!r}.")
+    if type(config.rank) is not int or config.rank < 1:
+        raise ValueError(f"lora_config.rank must be an int >= 1, got {config.rank!r}.")
+    if not math.isfinite(config.alpha) or config.alpha <= 0:
+        raise ValueError(
+            f"lora_config.alpha must be finite and > 0, got {config.alpha!r}."
+        )
     if config.init != "kaiming_A_zero_B":
         raise ValueError(
             f"{caller} requires lora_config.init == 'kaiming_A_zero_B'; got "
@@ -205,32 +207,48 @@ def select_qlora_layers(
     )
 
 
+@jax.default_matmul_precision("highest")
 def truncated_svd(
     matrix: jax.Array,
     rank: int,
     *,
     svd: SVDMethod,
     key: PRNGKeyArray | None,
+    root: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Compute a float32 rank-``rank`` SVD using exact SVD or QR-stabilized subspace iteration."""
+    """Truncate the SVD of the residual, optionally whitened as ``matrix @ root``.
+
+    QR-stabilized subspace iteration (Halko et al., Algorithm 4.4) needs only
+    products with a few vectors. Apply the root to those vectors to avoid
+    forming a full whitened weight for each adapter.
+    """
 
     m, n = matrix.shape
     min_dim = min(m, n)
     if svd == "full" or rank + _LOWRANK_OVERSAMPLING >= min_dim:
+        if root is not None:
+            matrix = matrix @ root
         u, s, vh = jnp.linalg.svd(matrix, full_matrices=False)
         return u[:, :rank], s[:rank], vh[:rank, :]
 
     assert key is not None
     q_dim = rank + _LOWRANK_OVERSAMPLING
     omega = jr.normal(key, (n, q_dim), dtype=jnp.float32)
-    q, _ = jnp.linalg.qr(matrix @ omega, mode="reduced")
+
+    def project(z: jax.Array) -> jax.Array:
+        return matrix @ (z if root is None else root @ z)
+
+    def back_project(q: jax.Array) -> jax.Array:
+        projected = q.T @ matrix
+        return projected if root is None else projected @ root
+
+    q, _ = jnp.linalg.qr(project(omega), mode="reduced")
     for _ in range(_LOWRANK_N_ITER):
-        z, _ = jnp.linalg.qr(matrix.T @ q, mode="reduced")
-        q, _ = jnp.linalg.qr(matrix @ z, mode="reduced")
-    b_mat = q.T @ matrix
+        z, _ = jnp.linalg.qr(back_project(q).T, mode="reduced")
+        q, _ = jnp.linalg.qr(project(z), mode="reduced")
+    b_mat = back_project(q)
     u_b, s, vh = jnp.linalg.svd(b_mat, full_matrices=False)
-    u = q @ u_b
-    return u[:, :rank], s[:rank], vh[:rank, :]
+    return q @ u_b[:, :rank], s[:rank], vh[:rank, :]
 
 
 def split_singular_values(
@@ -245,6 +263,16 @@ def split_singular_values(
     lora_A = (sqrt_values[:, None] * vh) / sqrt_scaling
     lora_B = (u * sqrt_values[None, :]) / sqrt_scaling
     return lora_A, lora_B
+
+
+def check_adapter_range(path: str, peak: float, dtype: jnp.dtype) -> None:
+    """Check the fitted factors before narrowing them to the layer dtype."""
+    if not peak <= float(jnp.finfo(dtype).max):
+        raise ValueError(
+            f"The adapter of {path!r} has values up to {peak:.3g}, which {dtype} "
+            "cannot represent. Check the inputs and LoRA scaling or use "
+            "compute_dtype='float32' for low-precision weights."
+        )
 
 
 def attach_adapters(
@@ -300,6 +328,7 @@ __all__ = [
     "QLoRALayers",
     "SVDMethod",
     "attach_adapters",
+    "check_adapter_range",
     "select_qlora_layers",
     "split_singular_values",
     "truncated_svd",

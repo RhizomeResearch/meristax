@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
@@ -20,6 +21,7 @@ from meristax.core._quantize import (
     has_quantized_weights,
     is_peft_wrapper,
     is_qarray,
+    preserve_narrow_cast,
     require_no_compute_layers,
 )
 from meristax.core.parameters import _module_tags
@@ -97,16 +99,23 @@ def is_excluded_by_tags(
     return None
 
 
-def adapt_conv_spec(spec: lignax.QSpec, ndim: int) -> lignax.QSpec | None:
-    """Adapt linear per-channel granularity for ``ndim > 2`` Conv weights, or return ``None`` to skip."""
+def filter_fan_in(conv: eqx.nn.Conv | eqx.nn.ConvTranspose) -> int:
+    """Input coordinates of a single kernel, excluding leading stack axes."""
+    return conv.in_channels // conv.groups * math.prod(conv.kernel_size)
 
+
+def adapt_conv_spec(
+    spec: lignax.QSpec, conv: eqx.nn.Conv | eqx.nn.ConvTranspose
+) -> lignax.QSpec | None:
+    """Adapt a linear spec to (..., out, in, spatial...) or return None to skip."""
+    spatial = conv.num_spatial_dims
     for level in spec.encoding.scales:
         gran = level.granularity
         if isinstance(gran, lignax.Block2D):
-            if any(ndim + axis >= 2 for axis in gran.axes):
+            if any(axis >= -spatial for axis in gran.axes):
                 return None
         elif isinstance(gran, lignax.Block) and (
-            ndim + gran.axis >= 2 or any(ndim + axis >= 2 for axis in gran.reduce_axes)
+            gran.axis >= -spatial or any(axis >= -spatial for axis in gran.reduce_axes)
         ):
             return None
 
@@ -114,7 +123,7 @@ def adapt_conv_spec(spec: lignax.QSpec, ndim: int) -> lignax.QSpec | None:
     if isinstance(
         first_level.granularity, lignax.Channel
     ) and first_level.granularity.reduce_axes == (-1,):
-        conv_channel = lignax.Channel(tuple(range(-(ndim - 1), 0)))
+        conv_channel = lignax.Channel(tuple(range(-spatial - 1, 0)))
         new_first = dataclasses.replace(first_level, granularity=conv_channel)
         new_scales = (new_first, *spec.encoding.scales[1:])
         return dataclasses.replace(
@@ -130,11 +139,35 @@ def round_to_nearest(
 ) -> lignax.QArray:
     """Quantize *weight* on its own, also if *spec* has a learned or fixed range.
 
-    ``lignax.quantize`` rejects those. Here they start from the range of the weight. A
-    weight that is not finite gets scales that are not finite either.
+    ``lignax.quantize`` rejects those. Here they start from the range of the weight.
+    Callers must check input validity separately from the stored codes.
     """
     params = lignax.calibrate.estimate_scales(weight, spec)
     return params.quantize(weight, spec, compute_dtype=compute_dtype)
+
+
+@jax.jit
+def _finite_rounding(
+    weight: jax.Array, rounded: lignax.QArray
+) -> tuple[jax.Array, jax.Array]:
+    # Saturating grids can hide a nonfinite input. A narrow compute dtype can overflow
+    # on the way back. Keep reductions out of the program writing 2-bit codes.
+    return jnp.all(jnp.isfinite(weight.astype(jnp.float32))), jnp.all(
+        jnp.isfinite(rounded.dequantize())
+    )
+
+
+def require_finite_rounding(
+    path: str, weight: jax.Array, rounded: lignax.QArray
+) -> None:
+    """Check a weight that has no calibration error to verify its rounding."""
+    source_ok, decoded_ok = jax.device_get(_finite_rounding(weight, rounded))
+    if not source_ok:
+        raise ValueError(f"The weight {path!r} is not finite in float32.")
+    if not decoded_ok:
+        raise ValueError(
+            f"The quantized weight {path!r} is not finite when decoded in {rounded.compute_dtype}."
+        )
 
 
 @functools.partial(jax.jit, static_argnums=1)
@@ -146,6 +179,17 @@ def dequantize(weights: Any, dtype: DTypeLike | None = None) -> Any:
     can give wrong results on CUDA.
     """
     return jax.tree.map(lambda q: q.dequantize(dtype), weights, is_leaf=is_qarray)
+
+
+def decoded_weight_f32(quantized: lignax.QArray) -> jax.Array:
+    """Widen the deployed weight, preserving its rounding inside a fused kernel."""
+    return preserve_narrow_cast(quantized.dequantize()).astype(jnp.float32)
+
+
+@jax.jit
+def weight_error(weight: jax.Array, quantized: lignax.QArray) -> jax.Array:
+    """Decode and subtract before allocating any SVD workspace."""
+    return weight.astype(jnp.float32) - decoded_weight_f32(quantized)
 
 
 def as_rows(weight: jax.Array) -> jax.Array:
@@ -245,6 +289,7 @@ def weight_plan(
     *,
     target: TargetSpec | None = None,
     min_in_features: int = 64,
+    min_filter_fan_in: int | None = None,
     allow_conv: bool = False,
     include_head: bool = False,
     include_embeddings: bool = False,
@@ -256,7 +301,9 @@ def weight_plan(
     ``eqx.nn.ConvTranspose.weight``, grouped or not, when ``allow_conv=True``), excluding
     norms, biases, SSM dynamics, layer scales, buffers, PEFT adapters, ``WeightNormLinear``,
     and (by default) heads and embeddings. Paths are grouped by adapted ``QSpec`` into
-    compact JSON-serializable rules.
+    compact JSON-serializable rules. On convolutions, ``min_filter_fan_in`` replaces
+    the channel threshold with a minimum kernel width per output and group.
+    Linear layers always use ``min_in_features``.
 
     Raises:
         ValueError: If *min_in_features* is not a positive integer, *model* already holds
@@ -267,6 +314,7 @@ def weight_plan(
         spec,
         target=target,
         min_in_features=min_in_features,
+        min_filter_fan_in=min_filter_fan_in,
         allow_conv=allow_conv,
         include_head=include_head,
         include_embeddings=include_embeddings,
@@ -281,6 +329,7 @@ def select_weights(
     *,
     target: TargetSpec | None,
     min_in_features: int,
+    min_filter_fan_in: int | None,
     allow_conv: bool,
     include_head: bool,
     include_embeddings: bool,
@@ -291,6 +340,12 @@ def select_weights(
     if type(min_in_features) is not int or min_in_features < 1:
         raise ValueError(
             f"min_in_features must be an int >= 1, got {min_in_features!r}."
+        )
+    if min_filter_fan_in is not None and (
+        type(min_filter_fan_in) is not int or min_filter_fan_in < 1
+    ):
+        raise ValueError(
+            f"min_filter_fan_in must be an int >= 1, got {min_filter_fan_in!r}."
         )
     if has_quantized_weights(model):
         raise ValueError(
@@ -310,6 +365,7 @@ def select_weights(
 
     reasons: dict[str, str] = {}
     selected: list[tuple[str, lignax.QSpec]] = []
+    layout_error = ""
 
     for key_path, path, leaf, ancestors in weight_leaves(model):
         if any(is_peft_wrapper(ancestor) for ancestor in ancestors):
@@ -318,7 +374,8 @@ def select_weights(
 
         owner = ancestors[-1]
         if isinstance(owner, eqx.nn.Linear):
-            in_features = int(owner.in_features)
+            # Equinox stores a width-one matrix even for in_features="scalar".
+            in_features = leaf.shape[-1]
             is_conv = False
         elif isinstance(owner, CONV_TYPES):
             if not allow_conv:
@@ -348,20 +405,28 @@ def select_weights(
                 reasons[path] = "target_mismatch"
                 continue
 
-        if in_features < min_in_features:
+        if is_conv and min_filter_fan_in is not None:
+            if filter_fan_in(owner) < min_filter_fan_in:
+                reasons[path] = "min_filter_fan_in"
+                continue
+        elif in_features < min_in_features:
             reasons[path] = "min_in_features"
             continue
 
         adapted_spec: lignax.QSpec | None = spec
-        if is_conv and len(leaf.shape) > 2:
-            adapted_spec = adapt_conv_spec(spec, len(leaf.shape))
+        if is_conv:
+            adapted_spec = adapt_conv_spec(spec, owner)
             if adapted_spec is None:
                 reasons[path] = "conv_spatial_block"
                 continue
 
         try:
             adapted_spec.encoding.layout(tuple(leaf.shape), leaf.dtype)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            if not layout_error:
+                layout_error = (
+                    f" Cannot lay out {path!r} with shape {leaf.shape}: {exc}"
+                )
             reasons[path] = "incompatible_layout"
             continue
 
@@ -369,7 +434,7 @@ def select_weights(
 
     if not selected:
         summary = count_reasons(reasons.values()) or "no projection weights found"
-        raise ValueError(f"weight_plan matched 0 weights ({summary}).")
+        raise ValueError(f"weight_plan matched 0 weights ({summary}).{layout_error}")
 
     return exact_path_plan(selected), reasons
 
@@ -386,6 +451,7 @@ __all__ = [
     "exact_path_plan",
     "is_excluded_by_tags",
     "is_float_weight_leaf",
+    "require_finite_rounding",
     "resolve_target_owners",
     "round_to_nearest",
     "select_weights",

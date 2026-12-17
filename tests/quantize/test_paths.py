@@ -300,6 +300,28 @@ for spec in (PartitionSpec("a", "b"), PartitionSpec(("a", "b")), PartitionSpec()
     tree["i"] = jax.device_put(tree["i"], NamedSharding(mesh, spec))
     tree["f"] = jax.device_put(tree["f"], NamedSharding(mesh, PartitionSpec("b")))
     assert compute_model_value_digest(tree) == expected, spec
+
+# The value hash for adapters must also preserve row order on an explicit mesh,
+# even when chunks cut across both tile boundaries and replicas.
+import dataclasses
+import lignax
+from meristax import _safetensors
+from meristax.core import _quantize
+
+mesh = jax.make_mesh((2, 2), ("a", "b"))
+data = np.random.default_rng(42).normal(size=(24, 16)).astype(np.float32)
+spec = dataclasses.replace(lignax.presets.w4_per_channel, range=lignax.AbsMax())
+q = lignax.quantize(jnp.asarray(data), spec)
+expected = b"".join(_quantize.iter_quantized_bytes(q, include_values=True))
+_safetensors._HOST_CHUNK_BYTES = 5 * data.shape[1]
+with jax.set_mesh(mesh):
+    for spec in (PartitionSpec("a", "b"), PartitionSpec("b")):
+        codes = jax.device_put(q.values, NamedSharding(mesh, spec))
+        scale = jax.device_put(q.scale, NamedSharding(mesh, PartitionSpec("a")))
+        sharded = dataclasses.replace(q, values=codes, scale=scale)
+        for table in (sharded, sharded.pack()):
+            actual = _quantize.iter_quantized_bytes(table, include_values=True)
+            assert b"".join(actual) == expected, spec
 """
     assert_succeeds(start_python(script, devices=4))
 

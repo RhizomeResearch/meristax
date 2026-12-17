@@ -212,6 +212,33 @@ def test_weight_plan_conv_adaptation_and_spatial_block_skip():
     assert len(cnx_plan.rules) <= 4
 
 
+def test_plans_distinguish_a_width_one_weight_from_a_scalar_input():
+    class Model(eqx.Module):
+        proj: eqx.nn.Linear
+        head: eqx.nn.Linear
+
+    model = Model(
+        eqx.nn.Linear(64, 4, key=jr.key(1)),
+        eqx.nn.Linear("scalar", "scalar", key=jr.key(2)),
+    )
+    spec = lignax.presets.w4_per_channel
+    for plan in (
+        mxq.weight_plan(model, spec, include_head=True),
+        mxq.weight_plan(model, spec, min_in_features=1),
+    ):
+        assert set(lignax.explain(model, plan).matched) == {"proj.weight"}
+    both = mxq.weight_plan(model, spec, include_head=True, min_in_features=1)
+    assert set(lignax.explain(model, both).matched) == {"proj.weight", "head.weight"}
+
+    acts = mxq.activation_plan(
+        model, lignax.presets.a8_dynamic_per_token, include_head=True
+    )
+    assert [site.path for site in acts.sites] == ["proj.quantizer"]
+    assert ("head.quantizer", "scalar_input") in mxq.explain_activations(
+        model, acts
+    ).skipped
+
+
 def test_weight_plan_compact_rules_glob_escaping_and_guards():
     k = jr.PRNGKey(2)
 

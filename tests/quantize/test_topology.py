@@ -95,18 +95,25 @@ def test_declared_bridges_trade_scale_without_changing_outputs(
     width = up(module).weight[row_slice].shape[0]
     scale = jnp.exp(normal(width, seed=3))
 
-    scaled = eqx.tree_at(up, module, _scale_upstream(up(module), row_slice, scale))
-    for name in downstreams:
-        down_weight = operator.attrgetter(f"{name}.weight")
-        scaled = eqx.tree_at(down_weight, scaled, down_weight(scaled) * scale)
+    # This tests the channel declarations. Near cancellation, FP32 rounding
+    # in the two contractions can dominate the difference between outputs.
+    with jax.enable_x64():
+        module, inputs, scale = jax.tree.map(
+            lambda x: x.astype(jnp.float64) if eqx.is_inexact_array(x) else x,
+            (module, inputs, scale),
+        )
+        scaled = eqx.tree_at(up, module, _scale_upstream(up(module), row_slice, scale))
+        for name in downstreams:
+            down_weight = operator.attrgetter(f"{name}.weight")
+            scaled = eqx.tree_at(down_weight, scaled, down_weight(scaled) * scale)
 
-    np.testing.assert_allclose(
-        scaled(*inputs, inference=True),
-        module(*inputs, inference=True),
-        rtol=1e-5,
-        atol=1e-6,
-    )
-    assert _signature(named_arrays(scaled)) == _signature(named_arrays(module))
+        np.testing.assert_allclose(
+            scaled(*inputs, inference=True),
+            module(*inputs, inference=True),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        assert _signature(named_arrays(scaled)) == _signature(named_arrays(module))
 
 
 @pytest.mark.parametrize("attention", [Attention, CrossAttention])
@@ -569,6 +576,22 @@ def test_declared_bridges_hold_only_for_the_forward_pass_of_their_class(
         ),
         (lambda m, x: m.first(x) + m.second(x + 1), ()),
         (lambda m, x: m.first(x) + m.second(x) + m.second(x + 1), ()),
+        (lambda m, x: m.first(x) + m.second(x.astype(jnp.bfloat16)), ()),
+        (
+            lambda m, x: (
+                m.first(x) + jax.vmap(m.second)(jnp.broadcast_to(x, (2, 8))).sum(0)
+            ),
+            (),
+        ),
+        (
+            lambda m, x: (
+                m.first(x)
+                + jax.lax.scan(lambda c, _: (c, m.second(x)), None, None, length=2)[
+                    1
+                ].sum(0)
+            ),
+            (),
+        ),
         (lambda m, x: m.second(m.first(x)), ()),
         (
             lambda m, x: jax.lax.cond(
@@ -577,7 +600,17 @@ def test_declared_bridges_hold_only_for_the_forward_pass_of_their_class(
             (),
         ),
     ],
-    ids=["same", "view", "shifted", "extra_call", "chained", "exclusive_branches"],
+    ids=[
+        "same",
+        "view",
+        "shifted",
+        "extra_call",
+        "rounded",
+        "broadcast",
+        "scan",
+        "chained",
+        "exclusive_branches",
+    ],
 )
 def test_weights_share_a_group_only_if_they_always_see_the_same_vectors(
     wiring: Callable[..., Any], groups: tuple[tuple[str, ...], ...]
@@ -883,6 +916,7 @@ def _rescaled(model: eqx.Module, bridge: ScaleBridge, seed: int) -> eqx.Module:
         ),
     ],
 )
+@jax.default_matmul_precision("highest")
 def test_eligible_bridges_of_real_models_preserve_the_output(
     name: str, bridges: dict[str, tuple[str, ...]]
 ):

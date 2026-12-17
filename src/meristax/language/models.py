@@ -95,6 +95,7 @@ class TransformerEncoderStack(eqx.Module):
         *,
         attn_mask: Float[Array, ""] | None = None,
         ffn_mask: Float[Array, ""] | None = None,
+        valid_mask: jax.Array | None = None,
     ) -> Float[Array, "seqlen dim"]:
         keys = split_for_mode(key, len(self.blocks), inference=inference)
         for block, block_key in zip(self.blocks, keys):
@@ -103,6 +104,7 @@ class TransformerEncoderStack(eqx.Module):
                 mask=mask,
                 attn_mask=attn_mask,
                 ffn_mask=ffn_mask,
+                valid_mask=valid_mask,
                 inference=inference,
                 key=block_key,
             )
@@ -119,6 +121,7 @@ class TransformerEncoderStack(eqx.Module):
         *,
         attn_mask: Float[Array, ""] | None = None,
         ffn_mask: Float[Array, ""] | None = None,
+        valid_mask: jax.Array | None = None,
     ) -> tuple[Float[Array, "seqlen dim"], ...]:
         """Return selected native transformer block outputs."""
 
@@ -135,6 +138,7 @@ class TransformerEncoderStack(eqx.Module):
                 mask=mask,
                 attn_mask=attn_mask,
                 ffn_mask=ffn_mask,
+                valid_mask=valid_mask,
                 inference=inference,
                 key=block_key,
             )
@@ -246,6 +250,7 @@ class TextTransformerEncoder(eqx.Module):
             x,
             mask=valid_mask[None, None, :],
             ffn_mask=valid_mask[:, None],
+            valid_mask=valid_mask[:, None].astype(bool),
             inference=inference,
             key=key,
         )
@@ -267,6 +272,7 @@ class TextTransformerEncoder(eqx.Module):
             x,
             mask=valid_mask[None, None, :],
             ffn_mask=valid_mask[:, None],
+            valid_mask=valid_mask[:, None].astype(bool),
             inference=inference,
             key=key,
             indices=indices,
@@ -293,7 +299,7 @@ class CausalTextTransformer(eqx.Module):
     Every token attends only to itself and earlier tokens, so its output never
     depends on what follows it. Tokens are padded on the right, so the causal
     mask alone keeps padding from reaching real tokens. ``padding_mask`` uses
-    ``True`` for padding and only tells callers which outputs to ignore. Token id
+    ``True`` for padding. It marks ignored output rows for callers and calibration probes. Token id
     0 is a real CLIP token, so padding cannot be inferred from the ids.
 
     ``weight_init`` defaults to ``"torch_mha"``: the SAM 3 text encoder
@@ -363,11 +369,16 @@ class CausalTextTransformer(eqx.Module):
         x = self.transformer(
             x,
             attn_mask=self._attention_mask(token_ids.shape[0]),
+            valid_mask=~padding_mask[:, None],
             inference=inference,
             key=key,
         )
         return _apply_linear(
-            self.projection, jax.vmap(self.ln_final)(x), key=key, inference=inference
+            self.projection,
+            jax.vmap(self.ln_final)(x),
+            key=key,
+            inference=inference,
+            valid_mask=~padding_mask[:, None],
         )
 
     def __call__(

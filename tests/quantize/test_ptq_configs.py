@@ -182,6 +182,7 @@ def test_rejects_ambiguous_or_invalid_budgets(budget: dict[str, Any], message: s
     [
         ({"avg_bits": 4.5}, {"storage_bits": 4500.0}),
         ({"max_bytes": 100}, {"storage_bits": 800.0}),
+        ({"budgets": {"bytes": 2**53 + 1}}, {"storage_bits": 8 * (2**53 + 1)}),
         (
             {"budgets": {"bytes": 100, "weight_bitops": 7}, "allocator": "milp"},
             {"storage_bits": 800.0, "weight_bitops": 7.0},

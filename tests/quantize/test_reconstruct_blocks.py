@@ -6,6 +6,8 @@ import dataclasses
 import json
 from collections.abc import Callable
 from functools import partial
+from itertools import cycle
+from pathlib import Path
 from typing import Any
 
 import equinox as eqx
@@ -20,18 +22,19 @@ from meristax.core._quantize import has_quantized_activations
 from meristax.core.layers import ActQuantized, Attention
 from meristax.quantize import _reconstruct
 from meristax.quantize._adaround_math import FisherSketch, adam_init
-from meristax.quantize._block_stream import BlockInputs
+from meristax.quantize._block_stream import BlockInputs, HostCacheExceeded
 from meristax.quantize._configs import ReconstructionConfig
 from meristax.quantize._paths import node_at
 from meristax.quantize._plan import round_to_nearest
 from meristax.quantize._reconstruct import (
     _batch_examples,
     _finish_rounding,
-    _join,
+    _join_group,
     _output_fishers,
     _qdrop_quantizer,
-    _run_steps,
+    _signature,
     _start_rounding,
+    _TrainingBatch,
     _TrainingSettings,
     reconstruct_blocks,
 )
@@ -149,9 +152,7 @@ def test_steps_follow_the_adaround_objective_and_adam():
     initial = _nearest(layer.weight)
     variable, brackets = _start_rounding(layer.weight, initial, layer.weight)
     inputs = BlockInputs((jnp.asarray(x),), {}, (0,), (0,), ())
-    variables, _ = _run_steps(
-        {"weight": variable},
-        adam_init({"weight": variable}),
+    batch = _TrainingBatch(
         layer,
         {"weight": brackets},
         _batch_examples(inputs, jnp.asarray(y)),
@@ -159,9 +160,8 @@ def test_steps_follow_the_adaround_objective_and_adam():
         (),
         _TrainingSettings(*map(jnp.asarray, (10.0, 0.1, 0.5))),
         first_step=jnp.asarray(0.0),
-        chunk=10,
-        size=6,
-        key=jax.random.key(0),
+        slices=jnp.broadcast_to(jnp.arange(6), (10, 6)),
+        drop_keys=jax.random.split(jax.random.key(42), (10, 6, 0)),
     )
 
     w, bias = np.asarray(layer.weight, np.float64), np.asarray(layer.bias)
@@ -175,6 +175,7 @@ def test_steps_follow_the_adaround_objective_and_adam():
     np.testing.assert_allclose(
         np.where(extreme, 0, variable), np.where(extreme, 0, v), atol=1e-4
     )
+    variables, _ = batch.run({"weight": variable}, adam_init({"weight": variable}))
     mean, square = np.zeros_like(v), np.zeros_like(v)
     for step in range(10):
         sigmoid = 1 / (1 + np.exp(-v))
@@ -183,8 +184,9 @@ def test_steps_follow_the_adaround_objective_and_adam():
         slope = 1.2 * sigmoid * (1 - sigmoid) * (h == unclipped)
         error = x @ (low + h * (high - low)).T + bias - y
         gradient = 2 / error.size * error.T @ x * (high - low) * slope
-        if step >= 2:
-            beta = 20 - 18 * (step - 2) / 8
+        # BRECQ's LinearTempDecay is evaluated at iterations 1 through 10.
+        if step + 1 >= 2:
+            beta = 20 - 18 * (step + 1 - 2) / 8
             side = 2 * h - 1
             gradient -= (
                 0.5 / v.size * beta * np.abs(side) ** (beta - 1) * np.sign(side)
@@ -208,7 +210,7 @@ def test_the_sign_of_a_variable_decides_the_2_bit_code(shape: tuple[int, int]):
     weight = normal(*shape)
     initial = round_to_nearest(weight, dataclasses.replace(_SPEC, encoding=encoding))
     _, brackets = _start_rounding(weight, initial, weight)
-    variable = normal(*shape, seed=1)
+    variable = normal(*shape, seed=1).at[0, :3].set(jnp.array([-1e-8, 0.0, 1e-8]))
     rounded = _finish_rounding(
         {"weight": variable}, {"weight": brackets}, {"weight": initial}
     )
@@ -296,23 +298,89 @@ def _nan_gradient(x: jax.Array) -> jax.Array:
 
 
 @pytest.mark.parametrize(
-    ("activation", "lr"), [(jnp.tanh, 1e4), (_nan_gradient, 1e-3)], ids=["worse", "nan"]
+    ("activation", "lr"),
+    [(jnp.tanh, 1e4), (_nan_gradient, 1e-3), (jnp.tanh, 1e-12)],
+    ids=["worse", "nan", "unchanged"],
 )
-def test_blocks_that_get_worse_keep_their_initial_rounding(
+def test_blocks_without_improvement_keep_their_initial_rounding(
     activation: Callable, lr: float, batches: list[jax.Array]
 ):
     model = _build(activation=activation)
-    config = dataclasses.replace(_SHORT, lr=lr)
+    config = dataclasses.replace(_SHORT, lr=lr, replay_chunk_size=16)
     quantized, report = reconstruct_blocks(
         model, _plan(model, "blocks.*.*.weight"), _forward, batches, config=config
     )
     assert [entry.status for entry in report.blocks] == ["rolled_back"] * 2
+    for entry in report.blocks:
+        if activation is _nan_gradient:
+            assert entry.fraction_near_binary < 1 and entry.final_soft_loss is None
+        else:
+            assert entry.final_hard_loss is not None
+            assert entry.final_hard_loss >= entry.initial_loss
     for codes, expected in zip(
         _codes(quantized), _codes(_with_weights(model, _nearest)), strict=True
     ):
         np.testing.assert_array_equal(codes, expected)
     json.dumps(report.to_dict(), allow_nan=False)
     assert "0 blocks reconstructed, 2 rolled back" in report.summary()
+
+
+def test_validation_veto_rescores_downstream_blocks_on_the_accepted_prefix():
+    from benchmarks.reconstruction_rollback import _test_mse, validation_veto
+
+    template = eqx.nn.Linear(3, 3, use_bias=False, key=jax.random.key(0))
+
+    def stack(first, second, *, quantized):
+        layers = []
+        for row in (first, second):
+            w = jnp.array([row, [0, 1, 0], [0, 0, 1]], dtype=jnp.float32)
+            layers.append(
+                eqx.tree_at(
+                    lambda m: m.weight, template, _nearest(w) if quantized else w
+                )
+            )
+        return eqx.nn.Sequential(layers)
+
+    # Each first row has scale 1. Flip one W4 code per block to its other
+    # neighbor. On the fit row both changes strictly reduce hard output MSE.
+    rows = ([7, 0.4, 0.4], [1.4, 7, 0.4])
+    teacher = stack(*rows, quantized=False)
+    initial = stack(*rows, quantized=True)
+    proposed = stack([7, 1, 0], [1, 7, 1], quantized=True)
+    fit, _ = validation_veto(teacher, initial, proposed, jnp.array([[0.0, 1, 1]]))
+    assert eqx.tree_equal(fit, proposed)
+
+    # The validation teacher emits 0 then 6.6 in the first coordinate.
+    # Restoring block one gives block two a choice between 7 and 6.
+    # Reusing the rejected prefix instead would compare 8 with 7.
+    validation = jnp.array([[0.0, 1, -1]])
+    selected, decisions = validation_veto(teacher, initial, fit, validation)
+    stale, control = validation_veto(
+        teacher, initial, fit, validation, stale_prefix=True
+    )
+    assert eqx.tree_equal(selected, initial)
+    assert eqx.tree_equal(stale.layers[0], initial.layers[0])
+    assert eqx.tree_equal(stale.layers[1], proposed.layers[1])
+    with pytest.raises(ValueError, match="at least one row"):
+        validation_veto(teacher, initial, fit, validation[:0])
+    for vote, errors in zip(
+        (decisions[0], decisions[1], control[1]),
+        ((0, 1), (0.4, -0.6), (1.4, 0.4)),
+        strict=True,
+    ):
+        np.testing.assert_allclose(
+            [vote.initial_mse, vote.proposal_mse], np.square(errors) / 3, atol=1e-6
+        )
+
+    # A separate test row favors the original proposals. Score each chosen
+    # stack end to end, including the actual prefix of the stale control.
+    test = jnp.array([[0.0, 2, 1]])
+    target = jnp.array([[16.08, 2, 1]])
+    np.testing.assert_allclose(
+        [_test_mse(m, test, target) for m in (fit, selected, stale)],
+        np.square([17 - 16.08, 14 - 16.08, 15 - 16.08]) / 3,
+        atol=2e-6,
+    )
 
 
 # --- Warm start --------------------------------------------------------------------------
@@ -446,10 +514,20 @@ def test_dropped_quantizers_compute_static_ranges_from_each_input(
     spec = lignax.QSpec(encoding, range=activation_range)
     site = mxq.ActivationSite("fc.quantizer", "input", spec, "two_sided")
     x = jnp.asarray([0.2, 1.0, 7.0])
-    quantizer = _qdrop_quantizer(site, jnp.asarray(True))
+    quantizer = _qdrop_quantizer(site, None)
     assert quantizer.quantizer.spec.range == expected
     assert quantizer(x)[0] != x[0]
-    np.testing.assert_array_equal(_qdrop_quantizer(site, jnp.asarray(False))(x), x)
+
+    def apply(tokens, key):
+        return jax.vmap(_qdrop_quantizer(site, key))(tokens)
+
+    # One mask per element, including tokens mapped within a block.
+    keys = jax.random.split(jax.random.key(42, impl="threefry2x32"), 3)
+    batch = jnp.broadcast_to(x, (3, 8, 3))
+    masks = jnp.stack([jax.random.bernoulli(key, shape=(8, 3)) for key in keys])
+    outputs = jax.jit(jax.vmap(apply))(batch, keys)
+    np.testing.assert_array_equal(outputs, jnp.where(masks, quantizer(x), batch))
+    assert jnp.any(outputs[..., 0] == x[0]) and jnp.any(outputs[..., 0] != x[0])
 
 
 def test_activation_wrappers_of_the_model_are_ignored_but_kept(
@@ -504,6 +582,25 @@ def test_fisher_sketch_approximates_the_dense_matrix():
     diagonal_only = np.linalg.norm(dense - np.diag(np.diag(dense)))
     assert np.linalg.norm(dense - _dense(sketch)) < 0.2 * diagonal_only
 
+    # Loss scaling must not erase the off-diagonal terms or overflow
+    # when the singular values are squared. Compare to the direct SVD.
+    rows = np.empty((0, 6), dtype=np.float64)
+    for batch in np.array_split(gradients[:39], 13):
+        _, sigma, vh = np.linalg.svd(np.vstack([rows, batch]), full_matrices=False)
+        shrinkage = sigma[3] ** 2 if len(sigma) > 3 else 0.0
+        rows = np.sqrt(sigma[:3] ** 2 - shrinkage)[:, None] * vh[:3]
+    reference = rows.T @ rows
+    squares = np.sum(gradients[:39].astype(np.float64) ** 2, axis=0)
+    np.fill_diagonal(reference, squares)
+    for scale in (2.0**-90, 2.0**90):
+        sketch = FisherSketch(6, rank=3)
+        padded = np.zeros((39, 2, 6), dtype=np.float32)
+        padded[:, 1] = gradients[:39] * scale
+        sketch.update(padded)
+        np.testing.assert_allclose(
+            _dense(sketch), reference / squares.mean(), atol=1e-6
+        )
+
 
 class _Image(eqx.Module):
     first: eqx.nn.Conv2d
@@ -548,6 +645,7 @@ class _Stack(eqx.Module):
 
 
 @pytest.mark.parametrize("kind", ["tokens", "windows", "image", "flattened"])
+@jax.default_matmul_precision("highest")
 def test_gradients_at_block_outputs_give_their_fisher_information(kind: str):
     shape, block_type = {
         "tokens": ((3, 4, 3), _Pair),
@@ -594,6 +692,27 @@ def test_gradients_at_block_outputs_give_their_fisher_information(kind: str):
         _output_fishers(
             model, lambda m, x: 0 * loss_fn(m, x), batches, trunk.calls, rank=4
         )
+
+
+def test_rank_one_output_sketch_consumes_gradients_in_example_order():
+    model = _Stack((_Pair(_linear(4, 4, 1), _linear(4, 4, 2)),))
+    rows = jnp.array([[[1, 1, 0, 0]], [[0, 0, 1, 1]], [[1, -1, 0, 0]]], jnp.float32)
+    trunk = trace_trunk(model, _forward, rows, "blocks")
+
+    def loss(model, x):
+        return jnp.sum(_forward(model, x) * x)
+
+    # The first two equal-norm orthogonal rows annihilate each other at
+    # shrinkage. Only the last row contributes off-diagonal entries.
+    for order in (rows, rows[::-1]):
+        fisher = _output_fishers(
+            model, loss, [order[:1], order[1:]], trunk.calls, rank=1
+        )["blocks.0"]
+        last = np.asarray(order[-1, 0])
+        expected = np.outer(last, last)
+        np.fill_diagonal(expected, [2, 2, 1, 1])
+        actual = np.diag(fisher.diagonal) + fisher.factor @ fisher.factor.T
+        np.testing.assert_allclose(actual, expected / 1.5, atol=1e-6)
 
 
 def test_fisher_loss_measures_errors_along_the_direction_that_the_task_reads(
@@ -646,14 +765,226 @@ def test_batches_are_joined_only_if_their_examples_are_interchangeable():
         (normal(2, 5, 2), 2.0),
     ]
     examples = [_batch_examples(_inputs(x, s), x) for x, s in calls]
-    assert [group.count for group in _join(examples)] == [5, 2, 2]
+    a, b, c, d = map(_signature, examples)
+    assert a == b and len({a, c, d}) == 3
+    joined = _join_group(examples[:2])
+    np.testing.assert_array_equal(
+        joined.inputs.args[0], jnp.concatenate([x for x, _ in calls[:2]])
+    )
+    assert float(joined.inputs.args[1]) == 1.0
 
     whole = [_batch_examples(_inputs(x, s, mapped=False), x) for x, s in calls]
-    groups = _join(whole)
     # Without jax.vmap, a batch is one example, with all of its inputs.
-    assert [group.count for group in groups] == [1, 2, 1]
-    np.testing.assert_array_equal(groups[1].inputs.args[1], [1.0, 2.0])
-    assert groups[1].micro_batch_size(_SHORT) == 1
+    a, b, c, d = map(_signature, whole)
+    assert b == d and len({a, b, c}) == 3
+    joined = _join_group([whole[1], whole[3]])
+    np.testing.assert_array_equal(joined.inputs.args[1], [1.0, 2.0])
+    assert joined.micro_batch_size(_SHORT) == 1
+
+
+def test_host_replay_preserves_shuffles_qdrop_and_partial_batches(
+    model: _Model,
+    batches: list[jax.Array],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    replayed: list[int] = []
+    take = _reconstruct._StoredGroup.take
+
+    def _record(group, rows):
+        examples = take(group, rows)
+        replayed.append(examples.count)
+        return examples
+
+    monkeypatch.setattr(_reconstruct._StoredGroup, "take", _record)
+    config = ReconstructionConfig(
+        num_steps=23, micro_batch_size=4, scan_chunk=10, activation_aware=True, lr=0.1
+    )
+    run = partial(
+        reconstruct_blocks,
+        model,
+        _plan(model, "blocks.*.*.weight"),
+        _forward,
+        batches,
+        activation_plan=lignax.presets.a8_per_tensor,
+        key=jax.random.key(17),
+    )
+    resident, expected = run(config=config)
+    assert replayed == []
+    streamed, report = run(
+        config=dataclasses.replace(
+            config, replay_chunk_size=13, max_host_cache_bytes=1, memmap_dir=tmp_path
+        )
+    )
+    assert not list(tmp_path.iterdir())
+    assert max(replayed) <= 13 and 1 in replayed
+    for lhs, rhs in zip(_codes(resident), _codes(streamed), strict=True):
+        np.testing.assert_array_equal(lhs, rhs)
+    for a, b in zip(expected.blocks, report.blocks, strict=True):
+        assert a.status == b.status and a.iters == b.iters
+        np.testing.assert_allclose(
+            [a.initial_loss, a.final_soft_loss, a.final_hard_loss],
+            [b.initial_loss, b.final_soft_loss, b.final_hard_loss],
+            rtol=2e-5,
+            atol=1e-8,
+        )
+
+
+def test_replay_discards_spill_files_when_training_fails(
+    model: _Model,
+    batches: list[jax.Array],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    with pytest.raises(ValueError, match="replay_chunk_size"):
+        ReconstructionConfig(replay_chunk_size=15)
+
+    # Each stream reserves one shared input and one carried activation.
+    # Only the last block needs separate storage for the teacher targets.
+    batch_bytes = sum(x.nbytes for x in batches)
+    config = dataclasses.replace(
+        _SHORT,
+        replay_chunk_size=16,
+        max_host_cache_bytes=4 * batch_bytes,
+    )
+    reconstruct_blocks(
+        model, _plan(model, "blocks.0.*.weight"), _forward, batches, config=config
+    )
+    with pytest.raises(HostCacheExceeded, match="at least"):
+        reconstruct_blocks(
+            model,
+            _plan(model, "blocks.1.*.weight"),
+            _forward,
+            batches,
+            config=dataclasses.replace(
+                config, max_host_cache_bytes=5 * batch_bytes - 1
+            ),
+        )
+
+    def _fail(*args, **kwargs):
+        assert any(tmp_path.iterdir())
+        raise RuntimeError("interrupted training")
+
+    monkeypatch.setattr(_TrainingBatch, "run", _fail)
+    with pytest.raises(RuntimeError, match="interrupted training"):
+        reconstruct_blocks(
+            model,
+            _plan(model, "blocks.0.*.weight"),
+            _forward,
+            batches,
+            config=dataclasses.replace(config, memmap_dir=tmp_path),
+        )
+    assert not list(tmp_path.iterdir())
+
+
+class _MaskedProjection(eqx.Module):
+    proj: eqx.nn.Linear
+    skip: eqx.nn.Linear
+    padding: float = eqx.field(static=True)
+
+    def __call__(self, x, *, valid_mask):
+        return jnp.where(
+            valid_mask, jax.vmap(self.proj)(x) + jax.vmap(self.skip)(x), self.padding
+        )
+
+
+@pytest.mark.parametrize("loss", ["mse", "fim"])
+@jax.default_matmul_precision("highest")
+def test_reconstruction_weights_only_valid_outputs_across_replay_shapes(loss, tmp_path):
+    layer = _linear(4, 3, 42)
+    model = _Stack(
+        (_MaskedProjection(layer, _linear(4, 3, 6), np.nan if loss == "mse" else 7.0),)
+    )
+    direction = jnp.array([2.0, -1.0, 0.0])
+
+    def forward(net, x, valid):
+        return jax.vmap(lambda t, v: net.blocks[0](t, valid_mask=v))(x, valid)
+
+    def task(net, x, valid):
+        # A nonzero padding gradient in a different direction must not enter the sketch.
+        read = jnp.where(valid, direction, jnp.array([0.0, 0.0, 10.0]))
+        return jnp.sum(forward(net, x, valid) * read)
+
+    x = normal(6, 5, 4)
+    valid = (jnp.arange(5) < jnp.array([4, 0, 1, 5, 2, 0])[:, None])[..., None]
+    batches = [
+        (x[:3], valid[:3]),
+        (x[3:5, :3], valid[3:5, :3]),
+        (x[5:, :2], valid[5:, :2]),
+    ]
+    config = ReconstructionConfig(
+        loss=loss, num_steps=9, scan_chunk=3, micro_batch_size=2
+    )
+    run = partial(
+        reconstruct_blocks,
+        model,
+        _plan(model, "blocks.0.proj.weight"),
+        forward,
+        loss_fn=task if loss == "fim" else None,
+    )
+    _, resident = run(batches, config=config)
+    _, streamed = run(
+        batches,
+        config=dataclasses.replace(
+            config, replay_chunk_size=3, max_host_cache_bytes=1, memmap_dir=tmp_path
+        ),
+    )
+    rows = np.concatenate(
+        [np.asarray(b)[np.asarray(mask[..., 0])] for b, mask in batches]
+    )
+    w = np.asarray(layer.weight)
+    scale = abs(w).max(1, keepdims=True) / 7
+    delta = rows @ ((np.rint(w / scale) * scale - w).T)
+    expected = (
+        np.square(delta).mean()
+        if loss == "mse"
+        else np.square(delta @ direction).mean() / (direction @ direction)
+    )
+    a, b = resident.blocks[0], streamed.blocks[0]
+    for entry in (a, b):
+        assert entry.valid_mask_active and entry.observed_elements == 10 * 3
+        assert entry.excluded_elements == (15 + 6 + 2 - 10) * 3
+        np.testing.assert_allclose(entry.initial_loss, expected, rtol=2e-5)
+    np.testing.assert_allclose(
+        [a.final_soft_loss, a.final_hard_loss],
+        [b.final_soft_loss, b.final_hard_loss],
+        rtol=2e-5,
+    )
+    assert not list(tmp_path.iterdir())
+    if loss == "mse":
+        with pytest.raises(ValueError, match="No valid output elements.*blocks.0"):
+            run([batches[-1]], config=config)
+
+
+def test_reconstruction_rejects_different_output_masks_with_equal_counts():
+    class GatedStack(_Stack):
+        gate: eqx.nn.Linear
+
+    # RTN drops the small coefficient, reversing the signs of both logits.
+    gate = eqx.tree_at(
+        lambda m: (m.weight, m.bias),
+        _linear(4, 1, 21),
+        (jnp.array([[1.0, 0.01, 0, 0]]), jnp.zeros(1)),
+    )
+    model = GatedStack(
+        (_MaskedProjection(_linear(4, 3, 42), _linear(4, 3, 6), 0.0),), gate
+    )
+    x = jnp.array([[[0.005, -1.0, 0, 0], [-0.005, 1.0, 0, 0]]])
+
+    def forward(net, rows):
+        def apply(t):
+            return net.blocks[0](t, valid_mask=jax.vmap(net.gate)(t) > 0)
+
+        return jax.vmap(apply)(rows)
+
+    with pytest.raises(ValueError, match="output masks differ.*blocks.0"):
+        reconstruct_blocks(
+            model,
+            _plan(model),
+            forward,
+            [x],
+            config=dataclasses.replace(_SHORT, non_sequential="rtn"),
+        )
 
 
 def test_models_that_take_whole_batches_are_reconstructed(
@@ -664,8 +995,11 @@ def test_models_that_take_whole_batches_are_reconstructed(
 
     # Examples count the same in the reported losses, also in a short batch.
     inputs = [batches[0][0], batches[1][0], 5 * batches[2][0, :2]]
+    # A loader may reorder tokens on each read. Student and teacher
+    # must still compare the same tokens, including the short tail.
+    order = cycle((inputs, [x[::-1] for x in inputs]))
     _, report = reconstruct_blocks(
-        model, _plan(model, "blocks.0.*.weight"), fn, inputs, config=_SHORT
+        model, _plan(model, "blocks.0.*.weight"), fn, lambda: next(order), config=_SHORT
     )
     nearest = _with_weights(model, _nearest).blocks[0]
     errors = [
@@ -716,7 +1050,9 @@ def test_weights_that_are_not_finite_are_rejected_outside_of_blocks_too(
         lambda m: m.head.weight, model, model.head.weight.at[0, 0].set(jnp.nan)
     )
     config = dataclasses.replace(_SHORT, non_sequential="rtn")
-    with pytest.raises(ValueError, match=r"scales of head\.weight are not finite"):
+    with pytest.raises(
+        ValueError, match=r"weight 'head\.weight' is not finite in float32"
+    ):
         reconstruct_blocks(broken, _plan(broken), _forward, batches, config=config)
 
 
