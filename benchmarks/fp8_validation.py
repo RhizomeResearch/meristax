@@ -1,7 +1,7 @@
 """Train an independent CIFAR-10 trajectory and score the same BF16 model in each arm.
 
 Run one fresh process per arm, seed and mesh from the Meristax checkout.
-Put Lignax's benchmarks and Auxinax's benchmarks/finetuning on PYTHONPATH.
+Put Lignax's benchmarks and Auxinax's benchmarks/training on PYTHONPATH.
 See the low-precision compute design for the dataset, commands and scope.
 """
 
@@ -14,7 +14,7 @@ from io import BytesIO
 from pathlib import Path
 from time import perf_counter
 
-import auxinax.finetune as axft
+import auxinax.training as axt
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -34,8 +34,8 @@ from lignax import compute
 from observed import init_observed_state, make_observed_step
 from PIL import Image
 
-import meristax.finetune as mxft
 import meristax.quantize as mxq
+import meristax.training as mxt
 from meristax.vision.models.vit import VisionTransformer
 
 _BATCH, _ACCUMULATE, _EPOCHS = 64, 3, 3
@@ -121,12 +121,12 @@ def _prepare(arm, seed, backend):
         model, sites = _tag_linears(mxq.prepare_compute(base, policy, backend=backend))
         if sites != count or not eqx.tree_equal(base, _as_bf16(model)):
             raise ValueError("Projection labels or parameters changed")
-    plan = mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="full"))
+    plan = mxt.prepare_training(model, trainable=mxt.TrainableSpec(mode="full"))
     return plan, count, digest.hexdigest()
 
 
 def _training(plan, params, arm, sites, batch):
-    bundle = axft.adamw_from_plan(
+    bundle = axt.adamw_from_plan(
         plan,
         total_steps=_EPOCHS * _TRAIN // (_BATCH * _ACCUMULATE),
         base_lr=7e-4,
@@ -135,8 +135,8 @@ def _training(plan, params, arm, sites, batch):
         accumulation_steps=_ACCUMULATE,
     )
     if arm == "bf16":
-        state = axft.init_finetune_step_state(bundle, params)
-        step = axft.make_finetune_update_step(
+        state = axt.init_train_state(bundle, params)
+        step = axt.make_train_step(
             lambda m, s, k, x, y: (_labelled_loss(m, x, y), s),
             bundle,
         )

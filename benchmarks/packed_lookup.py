@@ -48,8 +48,8 @@ def _worker(path, vocab, width, stage, packed):
     import numpy as np
 
     import meristax.quantize as mxq
-    from meristax.finetune.peft._compat import hash_inexact_pytree
     from meristax.serialization import load_weights, save_model
+    from meristax.training.peft._compat import hash_inexact_pytree
 
     class Model(eqx.Module):
         tokens: eqx.nn.Embedding

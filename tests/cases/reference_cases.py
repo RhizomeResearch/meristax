@@ -11,8 +11,8 @@ import numpy as np
 from einops import rearrange
 
 import meristax.audio.models as audio_models
-import meristax.finetune as mxft
 import meristax.tabular.models as tabular_models
+import meristax.training as mxt
 import meristax.vision.models as vision_models
 from meristax.language import sam31_text
 from meristax.multimodal import EmbeddingGemma2Input
@@ -87,10 +87,10 @@ def _dinov2(reference):
 
 def _dinov3(reference):
     model = vision_models.dinov3_vits16_pretrain_lvd1689m(pretrained=True)
-    cls_token = mxft.extract_features(
+    cls_token = mxt.extract_features(
         model,
         jnp.asarray(reference["img"]),
-        feature_spec=mxft.FeatureSpec(
+        feature_spec=mxt.FeatureSpec(
             endpoint="forward_features",
             output_layout="BNC",
             token_selection="cls",

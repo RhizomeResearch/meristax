@@ -17,8 +17,8 @@ import numpy as np
 import pytest
 from lignax.allocate import allocate_lp_hull
 
-import meristax.finetune as mxft
 import meristax.quantize as mxq
+import meristax.training as mxt
 from meristax.core._quantize import has_quantized_activations, has_quantized_weights
 from meristax.quantize import _topology
 from meristax.quantize._paths import node_at
@@ -842,7 +842,7 @@ _MODALITIES = {
     "vit": {"weights": _PLAIN_W4, "migration": "smoothquant", **_STATIC},
     "ast": {
         "weights": ptq_config(spec=_W4),
-        "target": mxft.TargetSpec(include=("*.mlp.*",)),
+        "target": mxt.TargetSpec(include=("*.mlp.*",)),
         **_DYNAMIC,
     },
     "text_transformer_encoder": {
@@ -854,7 +854,7 @@ _MODALITIES = {
     # Its head is an attention layer over the labels.
     "tabpfn": {
         "weights": dataclasses.replace(_PLAIN_W4, include_head=True),
-        "target": mxft.TargetSpec(include=("blocks.*.attn.*_proj*", "head.**")),
+        "target": mxt.TargetSpec(include=("blocks.*.attn.*_proj*", "head.**")),
         "activations": mxq.ActivationPTQConfig(
             _A8_STATIC, include_head=True, include_qkv_inputs=True
         ),
@@ -866,7 +866,7 @@ _MODALITIES = {
     },
     "embeddinggemma2": {
         "weights": _PLAIN_W4,
-        "target": mxft.TargetSpec(include=("*.blocks.0.attn.*",)),
+        "target": mxt.TargetSpec(include=("*.blocks.0.attn.*",)),
         **_DYNAMIC,
     },
 }
@@ -995,7 +995,7 @@ mxq.quantize_ptq(
     ),
     activations=lignax.presets.a8_static_per_tensor,
 )
-banned = ("optax", "auxinax", "jax2onnx", "meristax.onnx", "meristax.finetune")
+banned = ("optax", "auxinax", "jax2onnx", "meristax.onnx", "meristax.training")
 loaded = [name for name in banned if name in sys.modules]
 assert not loaded, loaded
 """

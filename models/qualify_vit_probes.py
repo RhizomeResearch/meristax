@@ -32,7 +32,7 @@ import jax.random as jr
 import numpy as np
 from models._conversion import checkpoint_files
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 from meristax._io import sha256_file
 from meristax.serialization import CheckpointLimits, load_weights
 from meristax.vision.models import dinov3_vits16_pretrain_lvd1689m
@@ -60,10 +60,10 @@ def read_json(path: Path) -> dict:
     return value
 
 
-def probe_specs() -> tuple[mxft.FeatureSpec, mxft.FeatureSpec]:
+def probe_specs() -> tuple[mxt.FeatureSpec, mxt.FeatureSpec]:
     return (
-        mxft.FeatureSpec("forward_features", "BNC", "cls", None),
-        mxft.FeatureSpec(
+        mxt.FeatureSpec("forward_features", "BNC", "cls", None),
+        mxt.FeatureSpec(
             "forward_features", "BNC", "patches", None, return_metadata=True
         ),
     )
@@ -71,14 +71,14 @@ def probe_specs() -> tuple[mxft.FeatureSpec, mxft.FeatureSpec]:
 
 def build_probes(backbone):
     pooled_spec, spatial_spec = probe_specs()
-    pooled = mxft.make_linear_probe(
+    pooled = mxt.make_linear_probe(
         backbone,
         in_features=384,
         out_features=10,
         key=jr.PRNGKey(51),
         feature_spec=pooled_spec,
     )
-    spatial = mxft.vision.make_dense_probe(
+    spatial = mxt.vision.make_dense_probe(
         backbone,
         in_features=384,
         out_features=3,
@@ -157,14 +157,14 @@ def compare_case(pooled, spatial, reference_dir: Path, name: str) -> dict:
     if patch_reference.shape != (grid[0] * grid[1], 384):
         raise ValueError(f"Reference patch geometry is invalid for {name}.")
     key = jr.PRNGKey(42)
-    pooled_features = mxft.extract_features(
+    pooled_features = mxt.extract_features(
         pooled.backbone,
         image,
         feature_spec=pooled.feature_spec,
         key=key,
         inference=True,
     )
-    spatial_features = mxft.extract_features(
+    spatial_features = mxt.extract_features(
         spatial.backbone,
         image,
         feature_spec=spatial.feature_spec,
@@ -273,9 +273,9 @@ def main() -> int:
         "serialization": root / "src/meristax/serialization.py",
         "checkpoint_limits": root / "src/meristax/_checkpoint_limits.py",
         "vision_transformer": root / "src/meristax/vision/models/vit.py",
-        "feature_extraction": root / "src/meristax/finetune/feature_extraction.py",
-        "dense_probe": root / "src/meristax/finetune/vision/dense.py",
-        "heads": root / "src/meristax/finetune/heads.py",
+        "feature_extraction": root / "src/meristax/training/feature_extraction.py",
+        "dense_probe": root / "src/meristax/training/vision/dense.py",
+        "heads": root / "src/meristax/training/heads.py",
     }
     result = {
         "status": "running",

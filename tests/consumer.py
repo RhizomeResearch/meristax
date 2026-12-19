@@ -6,12 +6,12 @@ from typing import assert_type
 import equinox as eqx
 
 import meristax
-import meristax.finetune as mxft
+import meristax.training as mxt
 
 
-def prepare(path: Path) -> mxft.FineTunePlan:
+def prepare(path: Path) -> mxt.TrainingPlan:
     model = assert_type(meristax.from_pretrained(path), eqx.Module)
     return assert_type(
-        mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="full")),
-        mxft.FineTunePlan,
+        mxt.prepare_training(model, trainable=mxt.TrainableSpec(mode="full")),
+        mxt.TrainingPlan,
     )

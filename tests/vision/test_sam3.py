@@ -32,7 +32,7 @@ from cases.sam3_cases import (
 )
 from meristax.core.layers.attention import with_attention_implementation
 from meristax.core.parameters import trainable_mask
-from meristax.finetune import (
+from meristax.training import (
     AdapterConfig,
     LoRAConfig,
     LoRALinear,

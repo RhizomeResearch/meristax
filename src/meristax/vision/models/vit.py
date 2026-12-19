@@ -507,7 +507,7 @@ class VisionTransformer(eqx.Module):
                 in the model's order and ``rotary`` holds the RoPE factors of
                 those rows (``None`` without RoPE); a hook that changes the
                 token count must return rotary factors for the new rows.
-                Prompt tuning (``meristax.finetune.PromptedModel``) inserts its
+                Prompt tuning (``meristax.training.PromptedModel``) inserts its
                 prompts through this hook, so it embeds and runs the blocks
                 exactly as this method does without one.
             token_transform_key: Key split into one key per layer for

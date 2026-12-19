@@ -20,7 +20,7 @@ import jax.random as jr
 import numpy as np
 from models._conversion import checkpoint_digests, variant_config
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 from meristax._io import sha256_file
 from meristax.serialization import load_weights
 from meristax.vision.models import lingbot_vits16
@@ -57,12 +57,12 @@ def main() -> None:
         path=checkpoint,
         expected_model_config=variant_config(_VIT_REGISTRY, identifier),
     )
-    probe = mxft.vision.make_dense_probe(
+    probe = mxt.vision.make_dense_probe(
         backbone,
         in_features=384,
         out_features=3,
         key=jr.PRNGKey(51),
-        feature_spec=mxft.FeatureSpec(
+        feature_spec=mxt.FeatureSpec(
             "forward_features",
             "BNC",
             "patches",

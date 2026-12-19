@@ -12,11 +12,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
 EXTRAS = {
-    "finetuning/quantized_recovery.py": "auxinax",
-    "finetuning/quantized_classifier.py": "auxinax",
-    "finetuning/quantized_retrieval.py": "auxinax",
-    "finetuning/lora_auxinax.py": "auxinax",
-    "finetuning/full_ft_llrd_optax.py": "optax",
+    "training/quantized_recovery.py": "auxinax",
+    "training/quantized_classifier.py": "auxinax",
+    "training/quantized_retrieval.py": "auxinax",
+    "training/lora_auxinax.py": "auxinax",
+    "training/full_ft_llrd_optax.py": "optax",
 }
 
 
@@ -35,7 +35,7 @@ def test_example_runs(relative, tmp_path, monkeypatch, offline_example):
     script = EXAMPLES / relative
     output = tmp_path / "candidates"
     args = [str(script)]
-    if relative == "finetuning/quantized_classifier.py":
+    if relative == "training/quantized_classifier.py":
         args.append(str(output))
     monkeypatch.setattr(sys, "argv", args)
     monkeypatch.chdir(tmp_path)

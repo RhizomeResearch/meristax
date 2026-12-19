@@ -24,17 +24,17 @@ def _run(directory, platform, resume):
         jax.config.update("jax_num_cpu_devices", 4)
 
     import auxinax as ax
-    import auxinax.finetune as axft
+    import auxinax.training as axt
     import equinox as eqx
     import jax.numpy as jnp
     import lignax
     import numpy as np
     from auxinax.optim.codecs import EncodedStateLeaf
-    from examples.finetuning import quantized_retrieval as retrieval
+    from examples.training import quantized_retrieval as retrieval
     from jax.sharding import Mesh, NamedSharding
     from jax.sharding import PartitionSpec as P
 
-    import meristax.finetune as mxft
+    import meristax.training as mxt
     from meristax._io import sha256_file
 
     if jax.local_device_count() < 4:
@@ -46,17 +46,17 @@ def _run(directory, platform, resume):
     )
     delta, path = directory / "adapter", directory / "training.axarr"
     if resume:
-        plan = mxft.prepare_finetune(mxft.load_delta(base, delta), trainable=spec)
-    bundle = axft.adamw_from_plan(
+        plan = mxt.prepare_training(mxt.load_delta(base, delta), trainable=spec)
+    bundle = axt.adamw_from_plan(
         plan,
         total_steps=3,
         base_lr=1e-2,
         schedule="constant",
-        state_quantization=axft.StateQuantizationConfig(
+        state_quantization=axt.StateQuantizationConfig(
             enabled=True, codec=ax.CompandedCodec(group_size=4, min_size=1)
         ),
     )
-    step = eqx.filter_jit(axft.make_finetune_update_step(retrieval._loss, bundle))
+    step = eqx.filter_jit(axt.make_train_step(retrieval._loss, bundle))
     positive = jnp.array([2, 0, 3, 2])
     ids = jnp.concatenate((positive, jnp.arange(8), jnp.array([0])))
     valid = jnp.arange(len(ids)) < len(ids) - 1
@@ -66,7 +66,7 @@ def _run(directory, platform, resume):
         mesh = Mesh(np.array(jax.local_devices()[:count]), ("model",))
         params = jax.device_put(plan.trainable, NamedSharding(mesh, P("model", None)))
         frozen = jax.device_put(plan.frozen, NamedSharding(mesh, P()))
-        return params, axft.init_finetune_step_state(bundle, params), frozen
+        return params, axt.init_train_state(bundle, params), frozen
 
     params, state, frozen = place(4 if resume else 2)
     if not resume:
@@ -74,21 +74,21 @@ def _run(directory, platform, resume):
             params, state, info = step(params, state, frozen, *batch)
             if not info.update_applied:
                 raise RuntimeError("The warmup update was rejected.")
-        mxft.save_delta(plan.combine(params), delta, base_model=base, spec=spec)
+        mxt.save_delta(plan.combine(params), delta, base_model=base, spec=spec)
 
     model_id = sha256_file(delta / "adapter_config.json")
-    limits = axft.ArrayCheckpointLimits(
+    limits = axt.ArrayCheckpointLimits(
         max_manifest_bytes=2_000_000,
         max_arrays=512,
         max_shards=2048,
         max_array_bytes=1_000_000,
         max_total_bytes=10_000_000,
     )
-    checkpoint = axft.make_step_state_checkpoint(
+    checkpoint = axt.make_step_state_checkpoint(
         bundle, state, model_checkpoint_id=model_id
     )
     if resume:
-        restored = axft.load_array_state_checkpoint(
+        restored = axt.load_array_state_checkpoint(
             path,
             bundle,
             template=checkpoint,
@@ -96,9 +96,9 @@ def _run(directory, platform, resume):
             applied_updates=2,
             limits=limits,
         )
-        state = axft.step_state_from_checkpoint(restored)
+        state = axt.step_state_from_checkpoint(restored)
     else:
-        axft.save_array_state_checkpoint(path, checkpoint, limits=limits)
+        axt.save_array_state_checkpoint(path, checkpoint, limits=limits)
         target, template, frozen = place(4)
 
         # Match the resumed BF16 reduction order without reloading the saved state.

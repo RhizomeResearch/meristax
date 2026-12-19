@@ -13,8 +13,8 @@ import pytest
 from jax.experimental import checkify
 from scipy.optimize import linear_sum_assignment
 
-from meristax.finetune.vision import eomt_full_finetune, pmt_head_finetune
 from meristax.serialization import load_weights, save_model
+from meristax.training.vision import eomt_full_finetune, pmt_head_finetune
 from meristax.vision.models import PMT, EoMT, PMTConfig, VisionTransformer
 from meristax.vision.models.eomt import EoMTOutput, MaskPrediction, anneal_mask_state
 from meristax.vision.models.pmd import anneal_pmt_mask_state

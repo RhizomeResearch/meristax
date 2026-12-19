@@ -26,8 +26,6 @@ from meristax.core.layers import (
 )
 from meristax.core.layers.norm import LayerNorm2d
 from meristax.core.paths import named_arrays
-from meristax.finetune.peft.lora import LoRALinear
-from meristax.finetune.peft.prefix import PrefixAttention
 from meristax.multimodal.models.embeddinggemma2.audio import ClippableLinear
 from meristax.multimodal.models.embeddinggemma2.text import TextMLP
 from meristax.multimodal.models.embeddinggemma2.vision import VisionMLP
@@ -40,6 +38,8 @@ from meristax.quantize._topology import (
     trace_topology,
 )
 from meristax.serialization import _signature
+from meristax.training.peft.lora import LoRALinear
+from meristax.training.peft.prefix import PrefixAttention
 from meristax.vision.layers.attention import MaskedKeyAttention
 from meristax.vision.models.pmd import PMDAttention, ReferenceBatchNorm
 from meristax.vision.models.sam3.detector import GeometryBlock

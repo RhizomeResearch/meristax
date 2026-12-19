@@ -19,10 +19,10 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-from meristax.finetune import LoRALinear, TargetSpec, is_linear, resolve_target
-from meristax.finetune.merging import _solve_regmean_system
-from meristax.finetune.peft.base import map_wrappers
 from meristax.tabular.layers.attention import InContextAttention, SoftmaxScaling
+from meristax.training import LoRALinear, TargetSpec, is_linear, resolve_target
+from meristax.training.merging import _solve_regmean_system
+from meristax.training.peft.base import map_wrappers
 from meristax.vision.layers.attention import PartialFormerBlock
 
 
@@ -153,14 +153,14 @@ def baseline_functions(source_root):
             "PartialFormerBlock",
             ("__call__",),
         ),
-        ("regmean", "meristax.finetune.merging", None, ("_solve_regmean_system",)),
+        ("regmean", "meristax.training.merging", None, ("_solve_regmean_system",)),
         (
             "selectors",
-            "meristax.finetune.selectors",
+            "meristax.training.selectors",
             None,
             ("_resolve_predicate_paths", "resolve_target"),
         ),
-        ("wrappers", "meristax.finetune.peft.base", None, ("map_wrappers",)),
+        ("wrappers", "meristax.training.peft.base", None, ("map_wrappers",)),
     )
     functions = {}
     for label, module_name, class_name, names in specs:

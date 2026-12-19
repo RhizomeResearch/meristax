@@ -196,7 +196,7 @@ measurements do not include writing the files.
 ### Reusing a quantized training step
 
 Construct the optimizer and the jitted step once per training configuration. Pass the frozen base, adapter, optimizer
-state and batches as arguments, as in the [retrieval example](../../examples/finetuning/quantized_retrieval.py). Group
+state and batches as arguments, as in the [retrieval example](../../examples/training/quantized_retrieval.py). Group
 similar input lengths or batch sizes into a few shapes. A single maximum size can be expensive in retrieval because each
 query scores every candidate. Pad and mask the query and document axes independently.
 

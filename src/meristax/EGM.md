@@ -20,7 +20,7 @@ The subpackages layer as follows:
   `[language/models.py:TransformerEncoderStack]`), and registers them in the root registry under its modality name.
   `multimodal` hosts architectures where multiple modalities fuse inside one Equinox PyTree and keeps its host
   preprocessing (`multimodal/preprocessing.py`) lazy and JAX-free outside `multimodal/models/`.
-- `finetune` operates on any of those models: trainable selection, PEFT wrappers, heads, merging, and delta
+- `training` operates on any of those models: trainable selection, PEFT wrappers, heads, merging, and delta
   serialization.
 - `quantize` integrates with `lignax` (`>=0.3.0,<0.4.0`): Equinox-aware `weight_plan`, `activation_plan`,
   `explain_activations`, `prepare_activations`, `strip_activations`, streaming `calibrate_activations`, post-training
@@ -111,7 +111,7 @@ only writer of `_hub_manifest.json`.
     used exclusively by `serialization.py`.
   - `[_checkpoint_limits.py]` holds only `CheckpointLimits` (`max_file_bytes`, `max_shard_count`, `max_metadata_bytes`,
     `max_tensor_count`, `max_tensor_rank`, `max_tensor_dimension`, `max_tensor_bytes`, `max_total_array_bytes`),
-    `DEFAULT_CHECKPOINT_LIMITS` and `resolve_limits`. `serialization.py`, `_safetensors.py`, `finetune/serialization.py`
+    `DEFAULT_CHECKPOINT_LIMITS` and `resolve_limits`. `serialization.py`, `_safetensors.py`, `training/serialization.py`
     and `vision/pmt_checkpoint.py` use it.
   - `[_safetensors.py]`: `read_safetensors_header` (bounded, validates offsets tile the data section exactly),
     `read_tensors` (one handle, one tensor at a time, invoking `put(name, array)`; with `expected_digest` it hashes the
@@ -119,7 +119,7 @@ only writer of `_hub_manifest.json`.
     `write_safetensors(path, tensors, metadata, *, digest=None)`, `_host_array` (non-caching accelerator-to-CPU host
     transfer through a disposable device leaf, supporting `.to_host_array()` writer proxies), `require_storable_dtype`,
     `plan_shards` (validates `max_shard_bytes`), `shard_name` and `tensor_bytes`. `serialization.py` and
-    `finetune/serialization.py` use it.
+    `training/serialization.py` use it.
   - `[_io.py]`: `sha256_file` (`hashlib.file_digest`), `read_verified`, `require_digest` (SHA-256, or a git blob SHA-1
     for small git-stored Hub files), `new_digest`, `validate_sha256`, `require_sha256`, the `.sha256` record helpers
     (`sha256_record_path`, `read_sha256_record`, `write_sha256_record`, `verify_cached_file`, which returns
@@ -129,7 +129,7 @@ only writer of `_hub_manifest.json`.
   - `[_hub.py]`: the checkpoint file names (`CHECKPOINT_CONFIG`, `CHECKPOINT_TENSORS`, `CHECKPOINT_INDEX`,
     `CHECKPOINT_STATE`, which `serialization.py` uses), `CHECKPOINT_PATTERNS` (the glob patterns of the only files
     fetched, overwritten by `save_model` or deleted by a push) and `CHECKPOINT_FILE`; `tensor_file_patterns`,
-    `file_matcher` and `BUNDLE_PATTERNS` for `finetune/serialization.py`; `load_manifest`; `resolve_source` (in order:
+    `file_matcher` and `BUNDLE_PATTERNS` for `training/serialization.py`; `load_manifest`; `resolve_source` (in order:
     an existing local path, a published variant, a manifest repository and subfolder, any `org/name` repository);
     `pinned_source` for factories; `local_source`; `fetch_checkpoint(source, limits) -> FetchedCheckpoint`;
     `download_single_file` for tokenizers; `resolve_verify_mode` and `hashes_on_load`; `render_card`,
@@ -250,7 +250,7 @@ only writer of `_hub_manifest.json`.
   PRNG keys raise `TypeError`, the latter pointing to `jax.random.key_data`
   (`[serialization.py:_require_concrete_unaliased]`, `[serialization.py:_require_storable_dtypes]`,
   `[_safetensors.py:require_storable_dtype]`).
-- `[serialization.py:push_to_hub]` and `finetune.push_bundle_to_hub` write a root card whose front matter sets
+- `[serialization.py:push_to_hub]` and `training.push_bundle_to_hub` write a root card whose front matter sets
   `library_name: meristax` and the tags `jax`, `equinox`, `meristax`, the modality (plus `quantized` iff `weights` or
   `activations` is present under `config["quantization"]`; or the bundle's method), then `card_metadata`'s, without
   repeats (`[_hub.py:render_card]`, `[_hub.py:render_model_card]`); `render_model_card` inspects
@@ -312,7 +312,7 @@ only writer of `_hub_manifest.json`.
 - multimodal: [./multimodal/EGM.md](./multimodal/EGM.md) - fused multimodal models (`EmbeddingGemma2` with selective
   modality loading and its vision/audio towers) and JAX-free host preprocessing (`EmbeddingGemma2Input`,
   `EmbeddingGemma2PreprocessingSpec`, prompts, NaFlex image/video, and HTK log-mel audio).
-- finetune: [./finetune/EGM.md](./finetune/EGM.md) - fine-tuning plans, `TargetSpec` selection, PEFT wrappers, heads and
+- training: [./training/EGM.md](./training/EGM.md) - training plans, `TargetSpec` selection, PEFT wrappers, heads and
   probes, recipes, regularization, calibration, model merging, and delta and bundle serialization.
 - quantize: [./quantize/EGM.md](./quantize/EGM.md) - `lignax` weight, activation, and low-precision hardware compute
   planning (`weight_plan`, `activation_plan`, `explain_activations`, `prepare_activations`, `strip_activations`,
@@ -340,7 +340,7 @@ only writer of `_hub_manifest.json`.
   key through `default_key_for_mode` ([./vision/layers/EGM.md](./vision/layers/EGM.md)), the tabular attention blocks,
   which turn a `None` key into `None` subkeys (`[core/_prng.py:split_optional_key]`) and give their MLPs a fixed key
   (`[tabular/layers/mlp.py:_call_mlp]`), and PEFT prompt features on Meristax ViTs, which use a fixed model key when
-  none is given (`[finetune/peft/prompts.py:_meristax_vit_features]`).
+  none is given (`[training/peft/prompts.py:_meristax_vit_features]`).
 - Numerically sensitive operations (attention logits, softmax, norms, scan exponents, pooling accumulators) compute in
   at least float32 and cast back to the input dtype. Token attention uses `jax.nn.softmax`, while other softmaxes and
   the classification losses use `meristax.core.ops` ([./core/ops/EGM.md](./core/ops/EGM.md)).
@@ -352,9 +352,9 @@ only writer of `_hub_manifest.json`.
   `[tabular/layers/registry.py:_resolve_from_registry]`), and models through `[registry.py:register_model]`. Registering
   a duplicate name raises unless `force=True`.
 - Pretrained weights load only through `[serialization.py:load_weights]` and `from_pretrained`, with digest pinning and
-  `CheckpointLimits`; nothing is unpickled. `finetune` bundles and calibration artifacts use the same layout (a JSON
+  `CheckpointLimits`; nothing is unpickled. `training` bundles and calibration artifacts use the same layout (a JSON
   document beside named `safetensors` files) and the same limit and I/O helpers
-  ([./finetune/EGM.md](./finetune/EGM.md)).
+  ([./training/EGM.md](./training/EGM.md)).
 - Tensor names are PyTree paths (`[core/paths.py:tensor_name]`), so renaming or reshaping an array leaf changes the
   checkpoint signature and breaks every published checkpoint of that model until it is re-converted and republished.
 
@@ -362,13 +362,13 @@ only writer of `_hub_manifest.json`.
 
 - Network: Hugging Face repositories under `RhizomeResearch` at the commits `_hub_manifest.json` pins, for checkpoints
   (`[_hub.py:fetch_checkpoint]`) and published tokenizers (`[_hub.py:download_single_file]`). `from_pretrained` and
-  `load_weights` also read any `org/name` repository, and `push_to_hub` and `finetune.push_bundle_to_hub` upload. The
+  `load_weights` also read any `org/name` repository, and `push_to_hub` and `training.push_bundle_to_hub` upload. The
   tokenizer `url=` reaches any host (lazy `httpx`, following redirects), and
   `[language/tokenizers.py:SentencePieceTokenizer.download]` accepts `http://`. `conversion` may also call `torch.hub`
   or `timm`.
 - Disk: the Hugging Face cache (checkpoints, published tokenizers, and their `.sha256` records),
   `~/.cache/meristax/tokenizers/` for `url=` tokenizers, plus checkpoints and bundles written by `save_model`,
-  `vision/pmt_checkpoint.py` and `finetune/serialization.py`.
+  `vision/pmt_checkpoint.py` and `training/serialization.py`.
 - Import-time global state: importing the `models` and `layers` subpackages fills the layer registries and the root
   model registry. Modality package roots (`vision`, `language`, `audio`, `tabular`, `timeseries`, `multimodal`) register
   nothing and keep host preprocessing/tokenizers free of JAX and Equinox.

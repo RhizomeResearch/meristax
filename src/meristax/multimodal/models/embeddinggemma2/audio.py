@@ -35,7 +35,7 @@ from .text import _check_checkpoint_flag, _check_inference_flag, _check_not_floa
 from .vision import MultimodalProjector
 
 if TYPE_CHECKING:
-    from meristax.finetune.config import FeatureSpec
+    from meristax.training.config import FeatureSpec
 
 __all__ = [
     "AudioSubsampleConvStem",
@@ -845,7 +845,7 @@ class EmbeddingGemma2AudioTower(eqx.Module):
         }
 
     def default_feature_spec(self) -> FeatureSpec:
-        from meristax.finetune.config import FeatureSpec
+        from meristax.training.config import FeatureSpec
 
         return FeatureSpec("__call__", "BTC", "all", None)
 

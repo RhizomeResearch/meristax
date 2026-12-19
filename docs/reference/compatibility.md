@@ -5,6 +5,17 @@ modality subpackages keep their layout. Meristax supplies no `equimo` alias. The
 [installation guide](../getting-started.md) lists supported extras. AST preprocessing now uses NumPy. Tokenizers require
 the `tokenizers` extra and a Hugging Face `tokenizer.json` instead of a binary SentencePiece model.
 
+## Training plans and artifact identities
+
+Use `meristax.training` for model-side training and `auxinax.training` for plan-aware optimizers. The
+[training guide](../how-to/training/index.md) shows how to select all parameters or only an adapter. PEFT bundles retain
+the specialized `FineTuneBundle`, `save_finetune_bundle` and `load_finetune_bundle` APIs.
+
+A format name and its numeric version form a pair. Only `meristax.training.bundle` and `meristax.training.calibration`
+version 1 identify these artifacts. The feature specification codec is `meristax.training.FeatureSpec` version 2. An
+older namespace is incompatible even if the numeric version matches. Recreate artifacts from the base model and original
+inputs using the current writer.
+
 ## Pretrained weights, cache, and environment variables
 
 - **Pretrained weights:** checkpoints are published under the Hugging Face organization
@@ -44,8 +55,8 @@ the `tokenizers` extra and a Hugging Face `tokenizer.json` instead of a binary S
     `max_member_bytes`, `max_tensor_header_bytes`); use `max_file_bytes` and `max_shard_count`.
   - New: `meristax.from_pretrained` and `from_pretrained_with_state` build a model from a checkpoint's `config.json`,
     and `push_to_hub` uploads one. See [checkpoints](../how-to/checkpoints.md).
-- **Breaking: fine-tuning bundles and calibration artifacts (`meristax.finetune`)** are directories too:
-  `adapter_config.json` (format `meristax.finetune.bundle`) beside `adapter_model.safetensors` and, for stateful models,
+- **Breaking: fine-tuning bundles and calibration artifacts (`meristax.training`)** are directories too:
+  `adapter_config.json` (format `meristax.training.bundle`) beside `adapter_model.safetensors` and, for stateful models,
   `state.safetensors`; calibration artifacts are `calibration.json` beside `calibration.safetensors`. `.eqft` archives
   are no longer read. `push_bundle_to_hub` uploads a bundle. Parameter tag metadata keys and auxiliary-loss registry
   keys use the `meristax.` prefix (`meristax.tags`, `meristax.adalora_orthogonality_loss`,
@@ -84,7 +95,7 @@ Beyond the rename, 3.0.0 includes the breaking API and behavioral changes accumu
 - Made silent fine-tuning mistakes raise `ValueError`: `apply_scale_shift` with an `axis` that contradicts the layer's
   registered output axis (use `axis="channel"` or `ScaleShiftConfig.convnet()` on convolutions and 2-D norms), and
   `save_delta` with `base_model` when changed leaves are not selected by `spec` (pass the training `TrainableSpec` as
-  `spec=`), and `save_delta` without `base_model` unless `spec` is the `TrainableSpec` or `FineTunePlan` the model was
+  `spec=`), and `save_delta` without `base_model` unless `spec` is the `TrainableSpec` or `TrainingPlan` the model was
   trained with and selects only the adapter parameters that `method` stores (pass `base_model=`, or
   `spec=TrainableSpec(mode="peft", method_name=..., train_head=False)` for an adapters-only delta; a `TargetSpec` is
   rejected, and so are trained prompts saved under `method="lora"`).

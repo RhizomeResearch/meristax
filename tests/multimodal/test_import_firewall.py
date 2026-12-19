@@ -139,7 +139,7 @@ try:
 except ImportError:
     pass
 def deferred():
-    import meristax.finetune
+    import meristax.training
 """
     found = _top_level_imported_modules_from_source(
         source, pkg_parts=("meristax", "audio")
@@ -147,12 +147,12 @@ def deferred():
     assert "meristax.quantize" not in found
     assert "meristax.vision" in found
     assert "meristax.multimodal.preprocessing" in found
-    assert "meristax.finetune" not in found
+    assert "meristax.training" not in found
 
 
 def test_multimodal_package_never_imports_forbidden_top_level_packages():
     forbidden_roots = {
-        "meristax.finetune",
+        "meristax.training",
         "meristax.quantize",
         "meristax.vision",
         "meristax.tabular",

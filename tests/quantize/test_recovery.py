@@ -7,20 +7,20 @@ import lignax
 import numpy as np
 import pytest
 
-import meristax.finetune as mxft
 import meristax.quantize as mxq
+import meristax.training as mxt
 from meristax._io import sha256_file
 from meristax.serialization import load_weights
 
 
 @pytest.fixture(scope="module")
-def axft():
-    return pytest.importorskip("auxinax.finetune")
+def axt():
+    return pytest.importorskip("auxinax.training")
 
 
-@pytest.mark.usefixtures("axft")
+@pytest.mark.usefixtures("axt")
 def test_trained_image_head_survives_selection_and_fresh_reload(tmp_path):
-    from examples.finetuning.quantized_classifier import (
+    from examples.training.quantized_classifier import (
         Classifier,
         compare,
         images,
@@ -72,7 +72,7 @@ def test_trained_image_head_survives_selection_and_fresh_reload(tmp_path):
 
 
 def test_retrieval_losses_match_compact_rows_and_stop_both_teacher_gradients():
-    from examples.finetuning.quantized_retrieval import distillation_terms, features
+    from examples.training.quantized_retrieval import distillation_terms, features
 
     # The discarded coordinate dominates the norm. The retained squares overflow FP16.
     q_valid = jnp.array([True, False, True, True])
@@ -122,7 +122,7 @@ def test_retrieval_losses_match_compact_rows_and_stop_both_teacher_gradients():
 
 
 def test_rotating_both_towers_hides_a_complete_frozen_index_failure():
-    from examples.finetuning.quantized_retrieval import distillation_terms, ndcg_at_10
+    from examples.training.quantized_retrieval import distillation_terms, ndcg_at_10
 
     index = jnp.eye(12)
     valid = jnp.ones(12, dtype=bool)
@@ -139,9 +139,9 @@ def test_rotating_both_towers_hides_a_complete_frozen_index_failure():
     np.testing.assert_allclose(terms, [4 / 12, 0, 0], atol=1e-7)
 
 
-@pytest.mark.usefixtures("axft")
+@pytest.mark.usefixtures("axt")
 def test_live_and_cached_teacher_recover_the_same_retrieval_outputs():
-    from examples.finetuning.quantized_retrieval import compare
+    from examples.training.quantized_retrieval import compare
 
     scores = compare()
     assert scores["live"] == pytest.approx(scores["cached"])
@@ -149,9 +149,9 @@ def test_live_and_cached_teacher_recover_the_same_retrieval_outputs():
     assert all(np.isfinite(list(metrics.values())).all() for metrics in scores.values())
 
 
-@pytest.mark.usefixtures("axft")
+@pytest.mark.usefixtures("axt")
 def test_recovery_reloads_deployable_students_and_preserves_fixed_codes(tmp_path):
-    from examples.finetuning.quantized_recovery import compare
+    from examples.training.quantized_recovery import compare
 
     scores = compare(tmp_path)
     assert set(scores) == {"ptq", "adapter", "fixed", "immediate", "delayed"}
@@ -170,25 +170,23 @@ def test_recovery_reloads_deployable_students_and_preserves_fixed_codes(tmp_path
         assert isinstance(student.weight, lignax.QArray)
         assert not eqx.tree_equal(student.weight, base.weight)
     assert eqx.tree_equal(load("resumed"), delayed)
-    assert jnp.any(mxft.load_delta(base, tmp_path / "adapter").lora_B != 0)
+    assert jnp.any(mxt.load_delta(base, tmp_path / "adapter").lora_B != 0)
 
 
 def _lookup_adapter(width, rank, nf4):
-    from examples.finetuning.quantized_retrieval import encoder, lookup_adapter
+    from examples.training.quantized_retrieval import encoder, lookup_adapter
 
     return lookup_adapter(encoder(13, width, 3, jnp.bfloat16), rank, nf4)
 
 
 def test_bf16_lora_update_on_packed_nf4_lookup_matches_unpacked_delta(
-    tmp_path, axft, monkeypatch
+    tmp_path, axt, monkeypatch
 ):
     base, packed, trainable, plan = _lookup_adapter(
         16, 2, lignax.presets.make_nf4(block_size=16)
     )
     assert packed.layers[0].weight.packed
-    bundle = axft.adamw_from_plan(
-        plan, total_steps=1, schedule="constant", base_lr=1e-2
-    )
+    bundle = axt.adamw_from_plan(plan, total_steps=1, schedule="constant", base_lr=1e-2)
     ids = jnp.array([2, 0, 9, 2, 12])
 
     def predict(net):
@@ -198,10 +196,10 @@ def test_bf16_lora_update_on_packed_nf4_lookup_matches_unpacked_delta(
         del key
         return jnp.square(predict(net).astype(jnp.float32)).mean(), state
 
-    step = eqx.filter_jit(axft.make_finetune_update_step(loss, bundle))
+    step = eqx.filter_jit(axt.make_train_step(loss, bundle))
     params, _, info = step(
         plan.trainable,
-        axft.init_finetune_step_state(bundle, plan.trainable),
+        axt.init_train_state(bundle, plan.trainable),
         plan.frozen,
     )
     trained = plan.combine(params)
@@ -213,21 +211,21 @@ def test_bf16_lora_update_on_packed_nf4_lookup_matches_unpacked_delta(
     # The frozen codes are identical in the two layouts. Force several
     # row transfers and ensure a changed code in the last one is detected.
     monkeypatch.setattr("meristax._safetensors._HOST_CHUNK_BYTES", 35)
-    mxft.save_delta(trained, tmp_path / "delta", base_model=base, spec=trainable)
+    mxt.save_delta(trained, tmp_path / "delta", base_model=base, spec=trainable)
     modified = eqx.tree_at(
         lambda net: net.layers[0].weight.values,
         trained,
         replace_fn=lambda v: v.at[-1, -1].set(v[-1, -1] ^ jnp.uint8(1)),
     )
     with pytest.raises(ValueError, match=r"not selected by spec.*weight\.values"):
-        mxft.save_delta(modified, tmp_path / "changed", base_model=base, spec=trainable)
-    unpacked = mxft.load_delta(base, tmp_path / "delta")
+        mxt.save_delta(modified, tmp_path / "changed", base_model=base, spec=trainable)
+    unpacked = mxt.load_delta(base, tmp_path / "delta")
     np.testing.assert_array_equal(predict(trained), predict(unpacked))
     with pytest.raises(ValueError, match="quantized"):
-        mxft.merge_lora(trained)
+        mxt.merge_lora(trained)
 
 
-def test_sharded_lora_resumes_with_matching_delta_and_packed_moments(tmp_path, axft):
+def test_sharded_lora_resumes_with_matching_delta_and_packed_moments(tmp_path, axt):
     from auxinax.integrations.lignax import LignaxQSpecCodec
     from auxinax.optim.codecs import EncodedStateLeaf
     from jax.sharding import Mesh, NamedSharding
@@ -238,10 +236,10 @@ def test_sharded_lora_resumes_with_matching_delta_and_packed_moments(tmp_path, a
 
     nf4 = lignax.presets.make_nf4(block_size=64)
     _, base, spec, plan = _lookup_adapter(128, 32, nf4)
-    policy = axft.StateQuantizationConfig(
+    policy = axt.StateQuantizationConfig(
         enabled=True, codec=LignaxQSpecCodec(nf4, nf4, packed=True)
     )
-    bundle = axft.adamw_from_plan(
+    bundle = axt.adamw_from_plan(
         plan, total_steps=4, schedule="constant", state_quantization=policy
     )
 
@@ -251,7 +249,7 @@ def test_sharded_lora_resumes_with_matching_delta_and_packed_moments(tmp_path, a
         target = jax.nn.one_hot(ids % 3, 3)
         return jnp.square(out.astype(jnp.float32) - target).mean(), state
 
-    step = eqx.filter_jit(axft.make_finetune_update_step(loss, bundle))
+    step = eqx.filter_jit(axt.make_train_step(loss, bundle))
     devices = np.asarray(jax.local_devices()[:4])
     data = Mesh(devices[:2], ("data",))
     hybrid = Mesh(devices.reshape(2, 2), ("data", "model"))
@@ -271,15 +269,15 @@ def test_sharded_lora_resumes_with_matching_delta_and_packed_moments(tmp_path, a
         return params, frozen, ids
 
     params, frozen, ids = place(plan, data)
-    state = axft.init_finetune_step_state(bundle, params)
+    state = axt.init_train_state(bundle, params)
     for _ in range(2):
         params, state, info = step(params, state, frozen, ids)
         assert info.update_applied
     assert not np.array_equal(params.layers[1].lora_A, plan.trainable.layers[1].lora_A)
     delta = tmp_path / "adapter"
-    mxft.save_delta(plan.combine(params), delta, base_model=base, spec=spec)
+    mxt.save_delta(plan.combine(params), delta, base_model=base, spec=spec)
     model_id = sha256_file(delta / "adapter_config.json")
-    limits = axft.ArrayCheckpointLimits(
+    limits = axt.ArrayCheckpointLimits(
         max_manifest_bytes=2_000_000,
         max_arrays=512,
         max_shards=2048,
@@ -288,17 +286,17 @@ def test_sharded_lora_resumes_with_matching_delta_and_packed_moments(tmp_path, a
     )
 
     def checkpoint(state):
-        return axft.make_step_state_checkpoint(
+        return axt.make_step_state_checkpoint(
             bundle, state, model_checkpoint_id=model_id
         )
 
     path = tmp_path / "training.axarr"
-    axft.save_array_state_checkpoint(path, checkpoint(state), limits=limits)
-    rebuilt = mxft.prepare_finetune(mxft.load_delta(base, delta), trainable=spec)
+    axt.save_array_state_checkpoint(path, checkpoint(state), limits=limits)
+    rebuilt = mxt.prepare_training(mxt.load_delta(base, delta), trainable=spec)
 
     def restore(template, identifier):
-        return axft.step_state_from_checkpoint(
-            axft.load_array_state_checkpoint(
+        return axt.step_state_from_checkpoint(
+            axt.load_array_state_checkpoint(
                 path,
                 bundle,
                 template=checkpoint(template),
@@ -309,7 +307,7 @@ def test_sharded_lora_resumes_with_matching_delta_and_packed_moments(tmp_path, a
         )
 
     with pytest.raises(
-        axft.OptimizerStateRestoreError, match="model checkpoint mismatch"
+        axt.OptimizerStateRestoreError, match="model checkpoint mismatch"
     ):
         restore(state, "stale-delta")
 
@@ -323,7 +321,7 @@ def test_sharded_lora_resumes_with_matching_delta_and_packed_moments(tmp_path, a
 
     for mesh in (data, hybrid):
         target, frozen, ids = place(rebuilt, mesh)
-        template = axft.init_finetune_step_state(bundle, target)
+        template = axt.init_train_state(bundle, target)
         restored = restore(template, model_id)
         assert eqx.tree_equal(
             jax.device_get((target, restored)), jax.device_get((params, state))

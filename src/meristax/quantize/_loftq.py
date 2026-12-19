@@ -29,7 +29,7 @@ from ._qlora_stream import (
 )
 
 if TYPE_CHECKING:
-    from meristax.finetune.peft.lora import LoRAConfig
+    from meristax.training.peft.lora import LoRAConfig
 
 
 @eqx.filter_jit
@@ -44,7 +44,7 @@ def _fit_adapter(
     key: PRNGKeyArray | None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Fit ``A`` and ``B`` to the error of the deployed base, and report their peak."""
-    from meristax.finetune.peft.lora import _mask_projection_segments
+    from meristax.training.peft.lora import _mask_projection_segments
 
     error = error.T if fan_in_fan_out else error
     error = _mask_projection_segments(error, projection_segments)

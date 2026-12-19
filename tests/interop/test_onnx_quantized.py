@@ -28,13 +28,12 @@ import lignax
 import lignax.export_ops
 from onnx import TensorProto, helper
 
-import meristax.finetune as mxft
 import meristax.onnx as mxonnx
 import meristax.quantize as mxq
+import meristax.training as mxt
 from meristax.core._quantize import resolve_unwrapped
 from meristax.core.layers import Attention, with_attention_implementation
 from meristax.core.layers._quantize import ActQuantized
-from meristax.finetune.peft.lora import LoRAConfig, apply_lora
 from meristax.multimodal.models.embeddinggemma2 import EmbeddingGemma2
 from meristax.multimodal.models.embeddinggemma2.audio import (
     AudioAttention,
@@ -55,6 +54,7 @@ from meristax.quantize._paths import node_at
 from meristax.serialization import load_weights, save_model
 from meristax.tabular.layers.attention import InContextAttention
 from meristax.tabular.layers.decoder import AttentionDecoder
+from meristax.training.peft.lora import LoRAConfig, apply_lora
 from meristax.vision.layers.attention import (
     MMSA,
     SHMA,
@@ -356,7 +356,7 @@ def test_validate_onnx_profile_matrix_and_allow_unconverted():
     ).ok
     lora_w4 = apply_lora(
         w4_model,
-        LoRAConfig(rank=2, target=mxft.TargetSpec(include=("fc1",))),
+        LoRAConfig(rank=2, target=mxt.TargetSpec(include=("fc1",))),
         key=jr.PRNGKey(3),
     )
     assert not mxonnx.validate_onnx_profile(lora_w4, "plain_onnx", opset=18).ok
@@ -2207,7 +2207,7 @@ def test_onnx_compute_layer_fail_closed_and_strip_compute_recovery(
     # 2) Float LoRALinear(ComputeLinear) -> compute_layer only (no spurious unmerged_peft)
     lora_comp = apply_lora(
         comp_blk,
-        LoRAConfig(rank=4, target=mxft.TargetSpec(include=("fc1.weight",))),
+        LoRAConfig(rank=4, target=mxt.TargetSpec(include=("fc1.weight",))),
         key=jr.PRNGKey(81),
     )
     lora_report = mxonnx.validate_onnx_profile(lora_comp, profile="onnx_qdq")

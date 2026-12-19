@@ -14,11 +14,11 @@ import pytest
 import meristax.quantize as mxq
 from meristax.audio.models import AudioSpectrogramTransformer
 from meristax.core.layers.ffn import WeightNormLinear
-from meristax.finetune.config import TargetSpec
-from meristax.finetune.peft.lora import LoRAConfig, apply_lora
 from meristax.language.models import TextTransformerEncoder
 from meristax.tabular.models import TabPFN
 from meristax.timeseries.models import T0
+from meristax.training.config import TargetSpec
+from meristax.training.peft.lora import LoRAConfig, apply_lora
 from meristax.vision.models import ConvNeXt, VisionTransformer
 
 
@@ -332,7 +332,7 @@ def test_weight_plan_compact_rules_glob_escaping_and_guards():
         )
 
 
-def test_weight_plan_does_not_import_finetune_when_target_is_none():
+def test_weight_plan_does_not_import_training_when_target_is_none():
     code = """
 import sys
 import equinox as eqx
@@ -353,7 +353,7 @@ m = _Model(wrapped=_FakePeft(eqx.nn.Linear(32, 32, key=k1)), plain=eqx.nn.Linear
 plan = mxq.weight_plan(m, lignax.presets.make_nf4(block_size=16), min_in_features=16)
 matched = set(lignax.explain(m, plan).matched)
 assert matched == {"plain.weight"}, f"unexpected matched={matched}"
-assert "meristax.finetune" not in sys.modules, "meristax.finetune was eagerly imported"
+assert "meristax.training" not in sys.modules, "meristax.training was eagerly imported"
 """
     proc = subprocess.run(
         [sys.executable, "-c", code],

@@ -96,7 +96,7 @@ from ._topology import (
 if TYPE_CHECKING:
     from lignax.ptq import HessianFactor
 
-    from meristax.finetune.config import TargetSpec
+    from meristax.training.config import TargetSpec
 
 # The specs that each weight can take, by weight path and then by candidate name. ``None``
 # keeps the weight in float.

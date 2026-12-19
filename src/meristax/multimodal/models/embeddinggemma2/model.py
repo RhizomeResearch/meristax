@@ -26,8 +26,8 @@ from .vision import EmbeddingGemma2VisionTower
 if TYPE_CHECKING:
     from meristax._checkpoint_limits import CheckpointLimits
     from meristax._hub import VerifyMode
-    from meristax.finetune.config import FeatureSpec
     from meristax.serialization import Placement
+    from meristax.training.config import FeatureSpec
 
 __all__ = [
     "EmbeddingGemma2",
@@ -210,7 +210,7 @@ class EmbeddingGemma2(eqx.Module):
         }
 
     def default_feature_spec(self) -> FeatureSpec:
-        from meristax.finetune.config import FeatureSpec
+        from meristax.training.config import FeatureSpec
 
         return FeatureSpec("__call__", "BC", "all", None)
 

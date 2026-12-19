@@ -36,7 +36,7 @@ assert grads[0, 0] < 0  # the target logit still receives a gradient
 
 The loss excludes the target from the exponential sum and combines the non-target log-sum-exp with softplus, so it keeps
 a small positive loss and a negative target gradient where ordinary cross-entropy rounds both to zero.
-[Query-segmentation training](../how-to/finetuning/query-training.md) uses this operation for its classification term.
+[Query-segmentation training](../how-to/training/query-training.md) uses this operation for its classification term.
 
 Reductions and weighting belong to the caller. Edge cases:
 
@@ -75,7 +75,7 @@ logits use a log-ratio form that cannot overflow. The forward value is cross-ent
 teacher's entropy rather than zero.
 
 Pass the teacher's logits, not its probabilities: rounded probabilities cannot recover the lost information. Feature
-distillation with MSE or cosine distance (`mxft.feature_distillation_loss`) serves a different objective.
+distillation with MSE or cosine distance (`mxt.feature_distillation_loss`) serves a different objective.
 
 ## Softmax and log-softmax
 

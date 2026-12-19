@@ -66,7 +66,7 @@ lint:
     - uv run ty check src
     - uv run python tests/ci_shards.py validate
 
-docs:finetune:
+docs:training:
   rules: [{when: on_success}]
   stage: test
   needs: ["lint"]
@@ -83,18 +83,18 @@ docs:finetune:
     - MERISTAX_DOCS_STRICT=1 .venv/bin/python -m pytest -n 2 -q tests/test_docs_snippets.py tests/test_docs_links.py tests/test_examples.py
     - XLA_FLAGS=--xla_force_host_platform_device_count=4 .venv/bin/python -m pytest -o addopts="" -q tests/quantize/test_recovery.py -k sharded
 
-test:finetune:
+test:training:
   rules: [{when: on_success}]
   stage: test
   parallel:
     matrix:
       - PYTHON_VERSION: ["3.12", "3.13", "3.14"]
   script:
-    - uv run --python "$PYTHON_VERSION" python tests/ci_shards.py finetune --junitxml=report-finetune.xml
+    - uv run --python "$PYTHON_VERSION" python tests/ci_shards.py training --junitxml=report-training.xml
   artifacts:
     when: always
     reports:
-      junit: report-finetune.xml
+      junit: report-training.xml
 
 test:vision:
   rules: [{when: on_success}]
@@ -253,9 +253,14 @@ verify:release:
     # Job IDs and checksums become available only after the wheel has been checked.
     - |
       . dist/verified.env
+      peer_commit=
+      if [ -z "$CI_COMMIT_TAG" ] && [ "${#AUXINAX_REF}" -eq 40 ] && printf '%s' "$AUXINAX_REF" | grep -Eq '^[0-9a-f]{40}$'; then
+        peer_commit=$AUXINAX_REF
+      fi
       cat > dist/qualify.yml <<EOF
       starter:
         variables:
+          AUXINAX_REF: "$peer_commit"
           CANDIDATE_LIBRARY: "meristax"
           CANDIDATE_COMMIT: "$CI_COMMIT_SHA"
           CANDIDATE_JOB: "$UPSTREAM_JOB_ID"
@@ -291,8 +296,8 @@ publish:
       artifacts: false
     - job: verify:release
       artifacts: false
-    - "docs:finetune"
-    - "test:finetune"
+    - "docs:training"
+    - "test:training"
     - "test:vision"
     - "test:sam3"
     - "test:other"

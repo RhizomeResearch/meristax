@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import jax.random as jr
 import pytest
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 from cases.model_cases import MODEL_CASES, extract_features
 from meristax.core._prng import fold_in_for_mode, site_key, split_for_mode
 from meristax.vision.models import (
@@ -214,9 +214,9 @@ def test_lora_dropout_keeps_static_inference_prng_free():
     ).build(jr.PRNGKey(5))
     adapted = replace(
         invocation,
-        model=mxft.apply_lora(
+        model=mxt.apply_lora(
             invocation.model,
-            mxft.LoRAConfig(rank=2, dropout=0.5),
+            mxt.LoRAConfig(rank=2, dropout=0.5),
             key=jr.PRNGKey(6),
         ),
     )

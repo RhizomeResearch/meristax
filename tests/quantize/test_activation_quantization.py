@@ -34,8 +34,6 @@ from meristax.core.layers.attention import chunked_attention
 from meristax.core.layers.ffn import WeightNormLinear
 from meristax.core.layers.rotary import make_1d_rotary_factors
 from meristax.core.ops import softmax
-from meristax.finetune.config import TargetSpec
-from meristax.finetune.peft.prefix import PrefixAttention
 from meristax.multimodal.models.embeddinggemma2.audio import (
     AudioAttention,
     AudioFeedForward,
@@ -61,6 +59,8 @@ from meristax.tabular.layers.attention import (
     _scaled_dot_product_attention,
 )
 from meristax.tabular.layers.decoder import AttentionDecoder
+from meristax.training.config import TargetSpec
+from meristax.training.peft.prefix import PrefixAttention
 from meristax.vision.layers.attention import (
     MMSA,
     SHMA,

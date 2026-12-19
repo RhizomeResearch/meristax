@@ -20,7 +20,7 @@ module/package via `pkgutil.iter_modules` and re-exports their `__all__` symbols
 - Importing `meristax.multimodal.models` registers every built-in multimodal model under `modality="multimodal"` in the
   global model registry; `meristax.registry._import_builtin_models` imports this package on demand for
   `modality in (None, "multimodal")` [../../registry.py:\_import_builtin_models].
-- Never imports `meristax.finetune`, `meristax.quantize`, `meristax.vision`, `meristax.tabular`, `meristax.timeseries`,
+- Never imports `meristax.training`, `meristax.quantize`, `meristax.vision`, `meristax.tabular`, `meristax.timeseries`,
   or `jax2onnx` at module import time.
 
 ## Side Effects

@@ -369,7 +369,7 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
   checks forward and backward passes with `float32` input, `bfloat16` weights, and an all-padded batch member.
 - `upsample_twofold` and `ConvNeXtOverlapStem` have no direct test. `MaskedKeyAttention` is covered by
   `tests/vision/test_attention.py::TestAttentionLayers::test_masked_key_attention_drops_only_the_key_bias`, and PEFT on
-  its `qkv` by the `masked_key` tests in `tests/finetune/test_real_model_strategy_coverage.py`. EoMT's `ScaleBlock` test
+  its `qkv` by the `masked_key` tests in `tests/training/test_real_model_strategy_coverage.py`. EoMT's `ScaleBlock` test
   checks `upsample_twofold` against the transposed convolution, but its `AssertionError` is untested;
   `tests/conversion/test_optional.py` builds a `ConvNeXtOverlapStem` only when the `torch` extra is installed.
 - The computed position-embedding tables are also covered by

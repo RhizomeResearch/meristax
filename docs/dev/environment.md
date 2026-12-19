@@ -13,7 +13,7 @@
   (`tests/ci_shards.py`), so new files need no shard edit.
 - **Ruff import sorting:** Ruff sorts imports everywhere, including package `__init__.py` files, so a module must not
   rely on import order to dodge a cycle; move a shared name to a lower-level module instead (e.g.
-  `meristax.finetune._typing`). `src = ["src", "tests"]` makes test helper packages (`cases`, `support`) first-party.
+  `meristax.training._typing`). `src = ["src", "tests"]` makes test helper packages (`cases`, `support`) first-party.
 - **`jax` and `jax2onnx` coupling:** Do not work around `jax2onnx` bugs in Meristax; fix them upstream. Upgrade `jax` in
   `uv.lock` only alongside a compatible `jax2onnx` release and verify `tests/interop/test_onnx_export.py` and
   `tests/interop/test_onnx_quantized.py`. Keep `meristax.onnx` lazy (no eager `jax2onnx`/`onnx`/`onnx_ir`/`onnxruntime`

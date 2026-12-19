@@ -1,10 +1,10 @@
 # Model Merging
 
-`meristax.finetune` merges models as plain PyTrees: weight interpolation (WiSE-FT), model soups, task vectors and their
+`meristax.training` merges models as plain PyTrees: weight interpolation (WiSE-FT), model soups, task vectors and their
 sparsifying transforms (TIES, DARE, Model Breadcrumbs, KnOTS), and statistics-weighted merges (Fisher, RegMean). Every
 function touches only floating-point array leaves and returns a new model; none of them trains or evaluates anything
 except the scoring function you hand to `greedy_soup`. Use this page after fine-tuning several models from one base; to
-fold PEFT wrappers into their base weights instead, see [PEFT methods](../how-to/finetuning/peft-methods.md).
+fold PEFT wrappers into their base weights instead, see [PEFT methods](../how-to/training/peft-methods.md).
 
 ## Setup
 
@@ -18,7 +18,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 
 
 class Classifier(eqx.Module):
@@ -76,10 +76,10 @@ different label spaces.
 `include_head=True`:
 
 ```python
-wise = mxft.interpolate_models(base, tuned_a, alpha=0.5)
+wise = mxt.interpolate_models(base, tuned_a, alpha=0.5)
 assert jnp.array_equal(wise.head.weight, base.head.weight)
 
-wise_with_head = mxft.interpolate_models(base, tuned_a, alpha=0.5, include_head=True)
+wise_with_head = mxt.interpolate_models(base, tuned_a, alpha=0.5, include_head=True)
 ```
 
 For a zero-shot base whose head differs from the fine-tuned one, `WiSEFTConfig.head_policy` chooses between `"exclude"`
@@ -87,15 +87,15 @@ For a zero-shot base whose head differs from the fine-tuned one, `WiSEFTConfig.h
 both models have the same architecture hash:
 
 ```python
-wise_ft = mxft.interpolate_models(
+wise_ft = mxt.interpolate_models(
     base,
     tuned_a,
-    config=mxft.WiSEFTConfig(alpha=0.3, head_policy="use_finetuned"),
+    config=mxt.WiSEFTConfig(alpha=0.3, head_policy="use_finetuned"),
 )
 assert jnp.array_equal(wise_ft.head.weight, tuned_a.head.weight)
 ```
 
-[`examples/finetuning/wise_ft.py`](../../examples/finetuning/wise_ft.py) is a standalone version.
+[`examples/training/wise_ft.py`](../../examples/training/wise_ft.py) is a standalone version.
 
 ## Model soups
 
@@ -103,19 +103,19 @@ assert jnp.array_equal(wise_ft.head.weight, tuned_a.head.weight)
 `"equal"` or one weight per model (normalized to sum to one):
 
 ```python
-soup = mxft.uniform_soup([tuned_a, tuned_b, tuned_c])
-weighted = mxft.uniform_soup([tuned_a, tuned_b], weights=(3.0, 1.0))
+soup = mxt.uniform_soup([tuned_a, tuned_b, tuned_c])
+weighted = mxt.uniform_soup([tuned_a, tuned_b], weights=(3.0, 1.0))
 ```
 
 `greedy_soup` adds a model only when the soup's score does not get worse. It calls your `score_fn` on candidate soups
 (on held-out data in practice) and returns the soup with the indices of the models it kept:
 
 ```python
-greedy, kept = mxft.greedy_soup([tuned_a, tuned_b, tuned_c], accuracy)
+greedy, kept = mxt.greedy_soup([tuned_a, tuned_b, tuned_c], accuracy)
 print(kept)  # input indices of the selected models, starting with 0
 ```
 
-Without a config it starts from the first model and tries the others in input order. With `mxft.GreedySoupConfig()` it
+Without a config it starts from the first model and tries the others in input order. With `mxt.GreedySoupConfig()` it
 scores every model first, starts from the best one, and tries the rest in score order (the recipe of Wortsman et al.).
 Pass `higher_is_better=False` for a loss.
 
@@ -126,11 +126,11 @@ A `TaskVector` is the difference `tuned - base`, plus hashes of the base's archi
 zero unless `include_head=True`:
 
 ```python
-vector_a = mxft.task_vector(base, tuned_a)
-vector_b = mxft.task_vector(base, tuned_b)
+vector_a = mxt.task_vector(base, tuned_a)
+vector_b = mxt.task_vector(base, tuned_b)
 
-restored = mxft.apply_task_vector(base, vector_a)  # equals tuned_a outside the head
-forgetting = mxft.apply_task_vector(base, vector_a, scale=-1.0)  # task negation
+restored = mxt.apply_task_vector(base, vector_a)  # equals tuned_a outside the head
+forgetting = mxt.apply_task_vector(base, vector_a, scale=-1.0)  # task negation
 ```
 
 The merge transforms below take and return task vectors; apply the result to the base.
@@ -141,8 +141,8 @@ The merge transforms below take and return task vectors; apply the result to the
 vector by default), elects a sign per entry by summed mass, and averages the entries that agree with it:
 
 ```python
-ties = mxft.ties_merge([vector_a, vector_b], density=0.2)
-ties_model = mxft.apply_task_vector(base, ties)
+ties = mxt.ties_merge([vector_a, vector_b], density=0.2)
+ties_model = mxt.apply_task_vector(base, ties)
 ```
 
 `TIESConfig(density_scope="per_tensor")` trims each tensor separately, and `final_scale` scales the merged delta.
@@ -154,9 +154,9 @@ ties_model = mxft.apply_task_vector(base, ties)
 combined with another merge:
 
 ```python
-dare_a = mxft.dare_task_vector(vector_a, drop_rate=0.9, key=jr.PRNGKey(5))
-dare_b = mxft.dare_task_vector(vector_b, config=mxft.DARETransform(drop_rate=0.9, seed=6))
-dare_ties = mxft.apply_task_vector(base, mxft.ties_merge([dare_a, dare_b]))
+dare_a = mxt.dare_task_vector(vector_a, drop_rate=0.9, key=jr.PRNGKey(5))
+dare_b = mxt.dare_task_vector(vector_b, config=mxt.DARETransform(drop_rate=0.9, seed=6))
+dare_ties = mxt.apply_task_vector(base, mxt.ties_merge([dare_a, dare_b]))
 ```
 
 ### Model Breadcrumbs
@@ -165,8 +165,8 @@ dare_ties = mxft.apply_task_vector(base, mxft.ties_merge([dare_a, dare_b]))
 1 percent) of each tensor's deltas by magnitude:
 
 ```python
-crumbs = mxft.breadcrumbs_task_vector(vector_a, bottom_fraction=0.05, top_fraction=0.01)
-crumbs_model = mxft.apply_task_vector(base, crumbs)
+crumbs = mxt.breadcrumbs_task_vector(vector_a, bottom_fraction=0.05, top_fraction=0.01)
+crumbs_model = mxt.apply_task_vector(base, crumbs)
 ```
 
 `apply_task_vector` checks the base hashes, so apply every vector to the original base: combine several sparsified
@@ -178,11 +178,11 @@ vectors with `ties_merge` (or add their deltas) and apply the result once.
 (KnOTS, intended for low-rank deltas such as merged LoRA updates). Non-matrix leaves are averaged:
 
 ```python
-knots = mxft.knots_task_vector([vector_a, vector_b], config=mxft.KnOTSConfig(rank=8))
-knots_model = mxft.apply_task_vector(base, knots)
+knots = mxt.knots_task_vector([vector_a, vector_b], config=mxt.KnOTSConfig(rank=8))
+knots_model = mxt.apply_task_vector(base, knots)
 ```
 
-`mxft.task_vector_bundle(vector, method=...)` packages a vector as an in-memory `FineTuneBundle` with its lineage. Its
+`mxt.task_vector_bundle(vector, method=...)` packages a vector as an in-memory `FineTuneBundle` with its lineage. Its
 delta keeps the module layout, so `save_finetune_bundle` rejects it; save the merged model with
 `meristax.serialization.save_model` instead.
 
@@ -202,13 +202,13 @@ def diagonal_fisher(model):
     return jax.tree.map(lambda g: jnp.mean(g**2, axis=0), grads)
 
 
-fisher_model = mxft.fisher_merge(
+fisher_model = mxt.fisher_merge(
     [tuned_a, tuned_b],
     [diagonal_fisher(tuned_a), diagonal_fisher(tuned_b)],
 )
 ```
 
-Each Fisher tree is divided by its global L2 norm first; pass `config=mxft.FisherMergeConfig(normalize_fisher=False)` to
+Each Fisher tree is divided by its global L2 norm first; pass `config=mxt.FisherMergeConfig(normalize_fisher=False)` to
 use the raw values. Head leaves are merged like any other.
 
 ## RegMean
@@ -236,14 +236,14 @@ def covariance_tree(model):
     return eqx.tree_at(weights, model, grams)
 
 
-regmean_model = mxft.regmean_merge(
+regmean_model = mxt.regmean_merge(
     [tuned_a, tuned_b],
     [covariance_tree(tuned_a), covariance_tree(tuned_b)],
     ridge=1e-5,
 )
 ```
 
-The [calibration collectors](../how-to/finetuning/calibration-collectors.md) accumulate these Gram matrices in bounded
+The [calibration collectors](../how-to/training/calibration-collectors.md) accumulate these Gram matrices in bounded
 memory over many batches; their `input_covariance` artifacts can stand in for the matrices above. `RegMeanConfig`
 selects the solver (`"solve"`, `"cholesky"`, `"svd"`) and makes leaves without covariances an error
 (`non_matrix_policy="error"`).
@@ -252,7 +252,7 @@ selects the solver (`"solve"`, `"cholesky"`, `"svd"`) and makes leaves without c
 
 Head leaves are those on a `head` or `classifier` path part. For a model whose head has another name, declare a
 `parameter_tags` method on the model, or pass `tagger=`, so that the head leaves get the `head` tag (see
-[selectors](../how-to/finetuning/selectors.md)). `interpolate_models`, `uniform_soup`, `task_vector`, and
+[selectors](../how-to/training/selectors.md)). `interpolate_models`, `uniform_soup`, `task_vector`, and
 `apply_task_vector` take `tagger`. Pass the same tagger to `task_vector` and `apply_task_vector`: the base hashes a
 vector records skip head leaves by that rule, so a vector extracted with a tagger fails the hash check when applied
 without it.
@@ -260,8 +260,8 @@ without it.
 ## PEFT merges
 
 Folding a LoRA, DoRA, IA3, VeRA, or scale/shift delta into its base layer is a different operation from merging models:
-use `mxft.merge_peft(model)` or the per-method `merge_*` functions described in
-[PEFT methods](../how-to/finetuning/peft-methods.md) and [LoRA](../how-to/finetuning/lora.md). To merge several PEFT
+use `mxt.merge_peft(model)` or the per-method `merge_*` functions described in
+[PEFT methods](../how-to/training/peft-methods.md) and [LoRA](../how-to/training/lora.md). To merge several PEFT
 fine-tunes, fold each into a plain model with `merge_peft` first, then use the functions on this page.
 
 ## Related regularizers
@@ -274,12 +274,12 @@ features you capture, either as arrays or as tap dictionaries selected by `Featu
 student_taps = {f"encoder.{i}": jr.normal(jr.PRNGKey(10 + i), (17, 32)) for i in range(4)}
 teacher_taps = {name: tap + 0.1 for name, tap in student_taps.items()}
 
-loss = mxft.feature_distillation_loss_from_taps(
+loss = mxt.feature_distillation_loss_from_taps(
     student_taps,
     teacher_taps,
-    config=mxft.FeatureDistillationConfig(layers=("50%", "100%")),
+    config=mxt.FeatureDistillationConfig(layers=("50%", "100%")),
 )
-selected = mxft.select_feature_taps(student_taps, ("encoder.3", "100%"))
+selected = mxt.select_feature_taps(student_taps, ("encoder.3", "100%"))
 ```
 
 See [regularization](regularization.md) for L2-SP, EWC, Mixout, and the other penalties.

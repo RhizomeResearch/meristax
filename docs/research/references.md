@@ -1,6 +1,6 @@
 # Reference Anchors
 
-These are the papers the fine-tuning APIs and recipes follow. They are not a complete bibliography;
+These are the papers the training APIs and recipes follow. They are not a complete bibliography;
 [method defaults](../reference/method-defaults.md) records where Meristax's defaults deviate from them.
 
 ## Transfer recipes and regularization

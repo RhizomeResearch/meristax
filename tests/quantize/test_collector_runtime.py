@@ -20,8 +20,8 @@ import meristax.quantize._collector_rt as rt
 from meristax.core.implicit import DEQBlock
 from meristax.core.layers import with_attention_implementation
 from meristax.core.layers.attention import Attention
-from meristax.finetune.config import TargetSpec
-from meristax.finetune.peft.lora import LoRAConfig
+from meristax.training.config import TargetSpec
+from meristax.training.peft.lora import LoRAConfig
 from meristax.vision.layers.convolution import GenericGhostModule
 from support.deq import DEQStep, affine_deq, deq_block
 from support.jaxpr import primitive_names

@@ -10,7 +10,7 @@ Dataset pipelines, shuffling, Arrow caching, Grain worker pools, and compressed 
 stay outside Meristax—owned by your data loader (for example Hugging Face `datasets` or sibling library `xylax`). This
 guide shows how to run EmbeddingGemma 2 offline and with pretrained weights, format prompts, preprocess
 images/audio/video on the host, load datasets into batched `EmbeddingGemma2Input` streams, fine-tune multiple towers
-with `meristax.finetune` (`mxft`), and quantize weights with `meristax.quantize` (`mxq`).
+with `meristax.training` (`mxt`), and quantize weights with `meristax.quantize` (`mxq`).
 
 ## Install
 
@@ -403,51 +403,51 @@ with tempfile.TemporaryDirectory() as worker_tmp:
     assert worker_batch.audio_features.shape == (5, 1, 128, 128)
 ```
 
-## Multi-Tower Fine-Tuning (`mxft`) and Weight Quantization (`mxq`)
+## Multi-Tower Fine-Tuning (`mxt`) and Weight Quantization (`mxq`)
 
 `EmbeddingGemma2` tags its towers (`multimodal.text`, `multimodal.vision`, `multimodal.audio`) and inner projectors
-(`multimodal.projector`) so `meristax.finetune` scopes LLRD depths, uniform-LR PEFT groups, and partial unfreezing
+(`multimodal.projector`) so `meristax.training` scopes LLRD depths, uniform-LR PEFT groups, and partial unfreezing
 independently per tower:
 
 ```python
 import lignax
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 import meristax.quantize as mxq
 from meristax.serialization import from_pretrained, save_model
 
 # 1. Per-tower LLRD: text, vision, and audio blocks/projectors receive independent depth schedules.
-llrd_plan = mxft.prepare_finetune(
+llrd_plan = mxt.prepare_training(
     model,
-    trainable=mxft.TrainableSpec(mode="full"),
-    labels=mxft.LLRDConfig(decay=0.8),
+    trainable=mxt.TrainableSpec(mode="full"),
+    labels=mxt.LLRDConfig(decay=0.8),
 )
 print(sorted(k for k in llrd_plan.group_specs if "projector" in k or "block_00" in k)[:6])
 
 # 2. Tower-scoped LoRA (e.g. adapt vision + text attention projections with uniform LR).
-lora_model = mxft.apply_lora(
+lora_model = mxt.apply_lora(
     model,
-    mxft.LoRAConfig(
+    mxt.LoRAConfig(
         rank=2,
         alpha=4.0,
-        target=mxft.TargetSpec(tags_any=("attention.q", "attention.proj")),
+        target=mxt.TargetSpec(tags_any=("attention.q", "attention.proj")),
     ),
     key=jr.PRNGKey(10),
 )
-lora_plan = mxft.prepare_finetune(
+lora_plan = mxt.prepare_training(
     lora_model,
-    trainable=mxft.TrainableSpec(mode="peft"),
-    labels=mxft.LLRDConfig.uniform(),
+    trainable=mxt.TrainableSpec(mode="peft"),
+    labels=mxt.LLRDConfig.uniform(),
 )
 assert "lora_A_text_decay" in lora_plan.group_specs
 assert "lora_A_vision_decay" in lora_plan.group_specs
 assert "lora_B_audio_decay" in lora_plan.group_specs
 
 # 3. Linear probe keeps embedding_projection intact; token-level FeatureSpec supports dotted mask_field + mask_polarity.
-probe = mxft.make_linear_probe(model, in_features=16, out_features=5, key=jr.PRNGKey(11))
+probe = mxt.make_linear_probe(model, in_features=16, out_features=5, key=jr.PRNGKey(11))
 assert probe(example, inference=True).shape == (5,)
 
-token_spec = mxft.FeatureSpec(
+token_spec = mxt.FeatureSpec(
     endpoint="features",
     output_layout="BTC",
     token_selection="all",
@@ -455,14 +455,14 @@ token_spec = mxft.FeatureSpec(
     mask_field="inputs.attention_mask",
     mask_polarity="valid",
 )
-pooled_tokens = mxft.extract_features(model, example, feature_spec=token_spec, inference=True)
+pooled_tokens = mxt.extract_features(model, example, feature_spec=token_spec, inference=True)
 assert pooled_tokens.shape == (16,)
 
 # 4. Weight quantization with rematerialized forward resolution and single-directory checkpoint round-trip.
 q_plan = mxq.weight_plan(
     model,
     lignax.presets.w8_per_channel,
-    target=mxft.TargetSpec(tags_any=("multimodal.text", "multimodal.audio")),
+    target=mxt.TargetSpec(tags_any=("multimodal.text", "multimodal.audio")),
     min_in_features=4,
 )
 q_model = lignax.convert(lignax.prepare(model, q_plan))

@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 
 import auxinax
-import auxinax.finetune as axft
+import auxinax.training as axt
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -22,11 +22,11 @@ import numpy as np
 import optax
 from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 from meristax.serialization import load_weights, save_model
 from meristax.vision.models import VisionTransformer
 
-CHECKPOINT_LIMITS = axft.ArrayCheckpointLimits(
+CHECKPOINT_LIMITS = axt.ArrayCheckpointLimits(
     max_manifest_bytes=128 << 20,
     max_arrays=20000,
     max_shards=100000,
@@ -122,26 +122,26 @@ def build_plan(args):
         if args.base:
             model = load_weights(model, path=args.base, inference_mode=False)
         if args.mode == "lora":
-            model = mxft.apply_lora(
+            model = mxt.apply_lora(
                 model,
-                mxft.LoRAConfig(
+                mxt.LoRAConfig(
                     rank=8,
-                    target=mxft.TargetSpec(
-                        predicate=mxft.is_linear, exclude=("head.*",)
+                    target=mxt.TargetSpec(
+                        predicate=mxt.is_linear, exclude=("head.*",)
                     ),
                 ),
                 key=jr.key(args.seed),
             )
-        spec = mxft.TrainableSpec(
+        spec = mxt.TrainableSpec(
             mode={"full": "full", "head": "head", "lora": "peft"}[args.mode]
         )
-        plan = mxft.prepare_finetune(model, trainable=spec)
+        plan = mxt.prepare_training(model, trainable=spec)
         precision = (
-            axft.PrecisionConfig(loss_scale="dynamic", static_loss_scale=32768.0)
+            axt.PrecisionConfig(loss_scale="dynamic", static_loss_scale=32768.0)
             if args.dtype == "float16"
-            else axft.PrecisionConfig()
+            else axt.PrecisionConfig()
         )
-        optim = axft.adamw_from_plan(
+        optim = axt.adamw_from_plan(
             plan,
             total_steps=args.steps,
             base_lr=3e-4,
@@ -172,7 +172,7 @@ def training_functions(size, dtype, optim):
         ).mean()
 
     if dtype == jnp.float16:
-        scaled = axft.make_loss_scaled_master_update_step(loss, optim)
+        scaled = axt.make_loss_scaled_master_update_step(loss, optim)
 
     @partial(eqx.filter_jit, donate="all-except-first")
     def step(data, training):
@@ -225,14 +225,14 @@ def save_checkpoint(root, training, frozen, config, optim, args):
     save_model(root / "model", eqx.combine(params, frozen), config)
     with (root / "model" / "model.safetensors").open("rb") as stream:
         identifier = hashlib.file_digest(stream, "sha256").hexdigest()
-    checkpoint = axft.make_state_checkpoint(
+    checkpoint = axt.make_state_checkpoint(
         optim,
         state,
         model_checkpoint_id=identifier,
         loss_scale=scale,
         metadata={"batch_cursor": args.steps, "seed": args.seed},
     )
-    axft.save_array_state_checkpoint(
+    axt.save_array_state_checkpoint(
         root / "optimizer", checkpoint, limits=CHECKPOINT_LIMITS
     )
 
@@ -243,7 +243,7 @@ def save_checkpoint(root, training, frozen, config, optim, args):
             else x
         )
 
-    template = axft.make_state_checkpoint(
+    template = axt.make_state_checkpoint(
         optim,
         jax.tree.map(abstract, state),
         model_checkpoint_id=identifier,
@@ -263,7 +263,7 @@ def restore_checkpoint(root, plan, cast, replica, optim, identifier, template):
         eqx.is_array, plan.trainable, is_leaf=lambda x: x is None
     )
     params, frozen = eqx.partition(model, trainable_mask)
-    checkpoint = axft.load_array_state_checkpoint(
+    checkpoint = axt.load_array_state_checkpoint(
         root / "optimizer",
         optim,
         template=template,
@@ -306,7 +306,7 @@ def run(args):
     frozen = jax.tree.map(lambda x: place(cast(x)), plan.frozen)
     # Adam creates zero moments from shapes. Give those new arrays the model's placement.
     state = jax.jit(optim.init, out_shardings=replica)(params)
-    scale = jax.tree.map(place, axft.init_loss_scale_state(precision))
+    scale = jax.tree.map(place, axt.init_loss_scale_state(precision))
     jax.block_until_ready((params, frozen, state, scale))
     snapshots = {"init": memory(devices)}
 

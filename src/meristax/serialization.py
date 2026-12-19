@@ -1983,8 +1983,8 @@ def _validate_quantized_model_for_save(model: Any) -> None:
     if has_peft_wrappers(model):
         raise ValueError(
             "Cannot save a quantized model holding PEFT wrappers via save_model; "
-            "strip wrappers (e.g. meristax.finetune.strip_lora) before save_model "
-            "and save the adapter with meristax.finetune.save_delta."
+            "strip wrappers (e.g. meristax.training.strip_lora) before save_model "
+            "and save the adapter with meristax.training.save_delta."
         )
     for key_path, lignax_path, leaf, _ancestors in lignax.paths.iter_tree_leaves(model):
         if isinstance(leaf, lignax.QArray):

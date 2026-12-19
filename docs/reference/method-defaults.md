@@ -1,7 +1,7 @@
 # Method Defaults
 
-Use this table to choose a starting configuration in `meristax.finetune`. For research comparisons, check the
-[method fidelity notes](#method-fidelity-notes) and [full signatures](api/finetuning/index.md).
+Use this table to choose a starting configuration in `meristax.training`. For research comparisons, check the
+[method fidelity notes](#method-fidelity-notes) and [full signatures](api/training/index.md).
 
 | Method                                           | Default                                                                                 |
 | ------------------------------------------------ | --------------------------------------------------------------------------------------- |
@@ -48,22 +48,22 @@ Use this table to choose a starting configuration in `meristax.finetune`. For re
 | Model breadcrumbs                                | drop bottom 5 percent and top 1 percent deltas                                          |
 | Fisher merge                                     | diagonal Fisher-weighted averaging, each Fisher tree L2-normalized                      |
 | RegMean                                          | ridge 1e-5, external input covariances, non-matrix leaves averaged                      |
-| SAM/ASAM                                         | optimizer-side methods in [Auxinax](../how-to/finetuning/with-auxinax.md)               |
+| SAM/ASAM                                         | optimizer-side methods in [Auxinax](../how-to/training/with-auxinax.md)                 |
 
 LoRA+ needs no model change. The optimizer can identify the `B` factors by their `lora_B` label prefix or
-`lora.factor_B` tag. Set `lora_b_lr_ratio` in [Auxinax](../how-to/finetuning/with-auxinax.md#lora) to multiply their
+`lora.factor_B` tag. Set `lora_b_lr_ratio` in [Auxinax](../how-to/training/with-auxinax.md#lora) to multiply their
 learning rate. The default `None` leaves the ratio unchanged.
 
 ## Method fidelity notes
 
 Match the target modules, initialization, scaling and gradient rule before comparing a run with a published result. The
-links below pair the papers with code you can inspect. The [examples](../how-to/finetuning/peft-methods.md) use small
+links below pair the papers with code you can inspect. The [examples](../how-to/training/peft-methods.md) use small
 models so you can check the initial function and trainable parameter counts locally.
 
 ### Low-rank updates and initialization
 
 - [LoRA](https://arxiv.org/abs/2106.09685) uses `alpha / rank` and zero `B`. Meristax targets the full fused QKV and
-  output projections. For a Q,V-only comparison, select [projection segments](../how-to/finetuning/selectors.md). The
+  output projections. For a Q,V-only comparison, select [projection segments](../how-to/training/selectors.md). The
   uniform bound for `A` is `sqrt(6 / in_features)` here. Microsoft's
   [loralib](https://github.com/microsoft/LoRA/blob/main/loralib/layers.py) uses `1 / sqrt(in_features)`.
 - [rsLoRA](https://arxiv.org/abs/2312.03732) changes the denominator to `sqrt(rank)`, as in
@@ -73,7 +73,7 @@ models so you can check the initial function and trainable parameter counts loca
 - [QLoRA](https://arxiv.org/abs/2305.14314) combines several choices. A frozen `QArray` and a LoRA wrapper supply the
   model path. Match the [authors' recipe](https://github.com/artidoro/qlora) separately for NF4, double quantization,
   all-linear targeting and optimizer memory management. See
-  [quantized adapters](../how-to/finetuning/lora.md#qlora-qdora-and-loftq).
+  [quantized adapters](../how-to/training/lora.md#qlora-qdora-and-loftq).
 - [PiSSA](https://arxiv.org/abs/2404.02948) splits the scaled principal singular values between the two factors, as in
   [PEFT's decomposition](https://github.com/huggingface/peft/blob/main/src/peft/utils/loftq_utils.py). All accepted
   `svd` settings use a dense economy SVD. `niter` is metadata. Meristax clips the rank before computing the scale and
@@ -81,7 +81,7 @@ models so you can check the initial function and trainable parameter counts loca
 - [EVA](https://arxiv.org/html/2410.07170v5) redistributes ranks by explained variance. Meristax uses
   [PEFT's variance ratio](https://github.com/huggingface/peft/blob/main/src/peft/utils/incremental_pca.py), squared
   singular value divided by total layer variance. It uses a dense decomposition or
-  [saved statistics](../how-to/finetuning/calibration-collectors.md#initialize-lora-with-eva). The
+  [saved statistics](../how-to/training/calibration-collectors.md#initialize-lora-with-eva). The
   [reference implementation](https://github.com/huggingface/peft/blob/main/src/peft/tuners/lora/eva.py) fits centered
   incremental PCA. Meristax defaults to uncentered raw inputs, no per-layer cap and a fixed `lora_alpha=16`. The paper
   rescales alpha when ranks change to keep alpha over rank constant.

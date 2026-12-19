@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 from meristax.audio.models import AudioSpectrogramTransformer
 from meristax.language.models import CausalTextTransformer, TextTransformerEncoder
 from meristax.multimodal.models import EmbeddingGemma2, EmbeddingGemma2Input
@@ -48,7 +48,7 @@ class ModelInvocation:
     model: Any
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
-    spec: mxft.FeatureSpec
+    spec: mxt.FeatureSpec
     native_features: Callable[[], jax.Array]
     key: jax.Array
 
@@ -92,7 +92,7 @@ def _token_invocation(
         model=model,
         args=(sample,),
         kwargs={},
-        spec=mxft.FeatureSpec("features", "BNC", "all", "global_avg"),
+        spec=mxt.FeatureSpec("features", "BNC", "all", "global_avg"),
         native_features=lambda: jnp.mean(
             model.features(sample, key=key, inference=True), axis=0
         ),
@@ -116,7 +116,7 @@ def _spatial_invocation(
         model=model,
         args=(sample,),
         kwargs={},
-        spec=mxft.FeatureSpec("features", "BCHW", "all", "global_avg"),
+        spec=mxt.FeatureSpec("features", "BCHW", "all", "global_avg"),
         native_features=lambda: jnp.mean(
             model.features(sample, key=key, inference=True), axis=(1, 2)
         ),
@@ -142,7 +142,7 @@ def _build_vit(key: jax.Array) -> ModelInvocation:
         model=model,
         args=(sample,),
         kwargs={},
-        spec=mxft.FeatureSpec(
+        spec=mxt.FeatureSpec(
             "forward_features",
             "BNC",
             "patches",
@@ -180,7 +180,7 @@ def _build_eomt(key: jax.Array) -> ModelInvocation:
         model=model,
         args=(sample,),
         kwargs={},
-        spec=mxft.FeatureSpec("features", "BNC", "all", "global_avg"),
+        spec=mxt.FeatureSpec("features", "BNC", "all", "global_avg"),
         native_features=lambda: jnp.mean(
             model.features(sample, key=model_key, inference=True), axis=0
         ),
@@ -222,7 +222,7 @@ def _build_pmt(key: jax.Array) -> ModelInvocation:
         model=model,
         args=(sample,),
         kwargs={},
-        spec=mxft.FeatureSpec("features", "BNC", "all", "global_avg"),
+        spec=mxt.FeatureSpec("features", "BNC", "all", "global_avg"),
         native_features=lambda: jnp.mean(model.features(sample), axis=0),
         key=model_key,
     )
@@ -247,7 +247,7 @@ def _build_ast(key: jax.Array) -> ModelInvocation:
         model=model,
         args=(sample,),
         kwargs={},
-        spec=mxft.FeatureSpec(
+        spec=mxt.FeatureSpec(
             "forward_features",
             "BNC",
             "frames",
@@ -548,7 +548,7 @@ def _build_text_transformer(key: jax.Array) -> ModelInvocation:
         model=model,
         args=(ids, padding_mask),
         kwargs={},
-        spec=mxft.FeatureSpec(
+        spec=mxt.FeatureSpec(
             "features",
             "BTC",
             "all",
@@ -584,7 +584,7 @@ def _build_tabpfn(key: jax.Array) -> ModelInvocation:
         model=model,
         args=(x, y),
         kwargs={"n_train": 3},
-        spec=mxft.FeatureSpec("__call__", "BC", "all", None),
+        spec=mxt.FeatureSpec("__call__", "BC", "all", None),
         native_features=lambda: model(x, y, n_train=3, key=model_key, inference=True),
         key=model_key,
     )
@@ -611,7 +611,7 @@ def _build_t0(key: jax.Array) -> ModelInvocation:
         model=model,
         args=(values, mask, group_ids, variate_type),
         kwargs={},
-        spec=mxft.FeatureSpec("features", "BNC", "all", "mean_token"),
+        spec=mxt.FeatureSpec("features", "BNC", "all", "mean_token"),
         native_features=lambda: jnp.mean(
             model.features(
                 values, mask, group_ids, variate_type, key=model_key, inference=True
@@ -647,7 +647,7 @@ def _build_deq(key: jax.Array) -> ModelInvocation:
         model=model,
         args=(sample,),
         kwargs={"n_last_blocks": 1},
-        spec=mxft.FeatureSpec(
+        spec=mxt.FeatureSpec(
             "intermediate_features",
             "BCHW",
             "all",
@@ -683,7 +683,7 @@ def _build_causal_text_transformer(key: jax.Array) -> ModelInvocation:
         model=model,
         args=(ids, padding_mask),
         kwargs={},
-        spec=mxft.FeatureSpec(
+        spec=mxt.FeatureSpec(
             "features",
             "BTC",
             "all",
@@ -835,7 +835,7 @@ def _build_embeddinggemma2_vision_tower(key: jax.Array) -> ModelInvocation:
         model=model,
         args=(pv, pos),
         kwargs={},
-        spec=mxft.FeatureSpec("__call__", "BTC", "all", "mean_token"),
+        spec=mxt.FeatureSpec("__call__", "BTC", "all", "mean_token"),
         native_features=lambda: jnp.mean(
             model(pv, pos, key=model_key, inference=True), axis=0
         ),
@@ -866,7 +866,7 @@ def _build_embeddinggemma2_audio_tower(key: jax.Array) -> ModelInvocation:
         model=model,
         args=(feats, mask),
         kwargs={},
-        spec=mxft.FeatureSpec("__call__", "BTC", "all", "mean_token"),
+        spec=mxt.FeatureSpec("__call__", "BTC", "all", "mean_token"),
         native_features=lambda: jnp.mean(
             model(feats, mask, key=model_key, inference=True), axis=0
         ),
@@ -915,7 +915,7 @@ def extract_features(
     *args: Any,
     key: jax.Array | None,
 ) -> jax.Array:
-    return mxft.extract_features(
+    return mxt.extract_features(
         invocation.model,
         *args,
         feature_spec=invocation.spec,

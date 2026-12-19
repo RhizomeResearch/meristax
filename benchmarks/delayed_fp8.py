@@ -2,7 +2,7 @@
 
 Run from the Meristax checkout alongside matching Lignax and Auxinax sources.
 
-    devenv shell -- env PYTHONPATH=src:../lignax/src:../lignax/benchmarks:../auxinax/src:../auxinax/benchmarks/finetuning python benchmarks/delayed_fp8.py
+    devenv shell -- env PYTHONPATH=src:../lignax/src:../lignax/benchmarks:../auxinax/src:../auxinax/benchmarks/training python benchmarks/delayed_fp8.py
 
 Both FP8 arms use a single scale per operand over the global microbatch.
 Set --devices to split rows across local devices and --backend native to
@@ -24,7 +24,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
-import auxinax.finetune as axft
+import auxinax.training as axt
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -35,8 +35,8 @@ from jax.sharding import PartitionSpec as P
 from lignax import compute
 from observed import ObservedWindow, init_observed_state, make_observed_step
 
-import meristax.finetune as mxft
 import meristax.quantize as mxq
+import meristax.training as mxt
 from meristax._io import sha256_file
 from meristax.core.layers._apply import _apply_linear
 
@@ -67,7 +67,7 @@ def _loss(model, state, key, reference, x, target):
 class _Program(NamedTuple):
     run: Callable
     params: Any
-    state: axft.FineTuneStepState
+    state: axt.TrainState
     batch: jax.Array
     metrics: dict[str, int | float]
 
@@ -75,7 +75,7 @@ class _Program(NamedTuple):
 def _check_restart(bundle, destination: _Program, params, state):
     """Compare a restored window with an in-memory transfer to the same mesh."""
     replica = NamedSharding(destination.batch.sharding.mesh, P())
-    limits = axft.ArrayCheckpointLimits(
+    limits = axt.ArrayCheckpointLimits(
         max_manifest_bytes=2_000_000,
         max_arrays=256,
         max_shards=512,
@@ -88,17 +88,17 @@ def _check_restart(bundle, destination: _Program, params, state):
         path = Path(directory) / "training.axarr"
         eqx.tree_serialise_leaves(weights, params)
         model_id = sha256_file(weights)
-        snapshot = axft.make_step_state_checkpoint(
+        snapshot = axt.make_step_state_checkpoint(
             bundle,
             state,
             model_checkpoint_id=model_id,
             metadata=schema,
         )
-        axft.save_array_state_checkpoint(path, snapshot, limits=limits)
-        loaded = axft.load_array_state_checkpoint(
+        axt.save_array_state_checkpoint(path, snapshot, limits=limits)
+        loaded = axt.load_array_state_checkpoint(
             path,
             bundle,
-            template=axft.make_step_state_checkpoint(
+            template=axt.make_step_state_checkpoint(
                 bundle, destination.state, model_checkpoint_id=model_id
             ),
             model_checkpoint_id=sha256_file(weights),
@@ -107,7 +107,7 @@ def _check_restart(bundle, destination: _Program, params, state):
         )
         if loaded.metadata != schema:
             raise ValueError("The projection order or FP8 scaling contract changed")
-        restored = axft.step_state_from_checkpoint(loaded)
+        restored = axt.step_state_from_checkpoint(loaded)
         trained = jax.device_put(eqx.tree_deserialise_leaves(weights, params), replica)
 
     for value in jax.tree.leaves(restored):
@@ -219,21 +219,21 @@ def _compile(step, params, state, frozen, x, target, *, arm, mesh, native):
 def _run(
     model, x, target, *, arm, steps, mesh, native, resume_mesh, flora_rank, isolated
 ):
-    plan = mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="full"))
-    bundle = axft.adamw_from_plan(
+    plan = mxt.prepare_training(model, trainable=mxt.TrainableSpec(mode="full"))
+    bundle = axt.adamw_from_plan(
         plan,
         total_steps=steps,
         schedule="constant",
         base_lr=1e-3,
-        accumulation=axft.AccumulationConfig(
+        accumulation=axt.AccumulationConfig(
             steps=_ACCUMULATION, flora_rank=flora_rank
         ),
     )
     params = plan.trainable
     delayed = arm == "delayed"
     if arm == "bf16":
-        state = axft.init_finetune_step_state(bundle, params)
-        step = axft.make_finetune_update_step(
+        state = axt.init_train_state(bundle, params)
+        step = axt.make_train_step(
             lambda m, s, k, a, b: _loss(m, s, k, None, a, b),
             bundle,
         )

@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-from meristax.finetune.vision import eomt_full_finetune
+from meristax.training.vision import eomt_full_finetune
 from meristax.vision.models import EoMT, VisionTransformer
 from meristax.vision.query_training import (
     QueryLossConfig,

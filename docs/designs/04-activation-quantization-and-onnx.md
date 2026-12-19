@@ -12,7 +12,7 @@ This specification extends Meristax's quantization stack (built on `lignax` in
 [docs/designs/03-core-qat-and-qlora.md](03-core-qat-and-qlora.md)) with activation quantization, single-pass streaming
 activation range calibration, quantized activation checkpoints, and a lazy ONNX export and verification subpackage
 (`meristax.onnx`, aliased as `mxonnx`), using `lignax>=0.3.0,<0.4.0`. Throughout this document, `mxq` denotes
-`meristax.quantize`, `mxft` denotes `meristax.finetune`, and `mxonnx` denotes `meristax.onnx`.
+`meristax.quantize`, `mxt` denotes `meristax.training`, and `mxonnx` denotes `meristax.onnx`.
 
 Background conventions across Meristax and its companion libraries:
 
@@ -137,7 +137,7 @@ quantization and ONNX deployment. The [technical plan](#technical-plan-architect
     conversion in `lignax.convert(model)`.
 - **Scoped XLA attention consolidation and `meristax.core` activation containers:**
   - Share `_unfused_dot_product_attention` across `core.Attention`, `core.CrossAttention`, and
-    `finetune.peft.prefix.PrefixAttention`, wire `_apply_act_quant` directly at the four sites in `chunked_attention`
+    `training.peft.prefix.PrefixAttention`, wire `_apply_act_quant` directly at the four sites in `chunked_attention`
     and `EmbeddingGemma2` `_block_local_sliding_attention` (the vision, tabular and audio attention layers with their
     own bodies use `_quantize_attention_operands` / `_quantize_attention_probs`), preserve string-identical lowered
     StableHLO when `act_quant is None`, and fail fast with `ValueError` when `implementation="cudnn"` meets active
@@ -281,12 +281,12 @@ All five architectural questions were resolved prior to implementation:
 ### CUJ 3: Joint Weight + Activation LSQ/LSQ+ QAT and Hybrid PEFT + Activation QAT
 
 - **Given:** A researcher wants to run joint `W4A8` or `W8A8` `LSQ`/`LSQ+` QAT (using `lignax.prepare` on weights) or
-  `QLoRA`/`QDoRA` + learned activation scales (using `lignax.convert` followed by `mxft.apply_lora` / `apply_dora`) on a
+  `QLoRA`/`QDoRA` + learned activation scales (using `lignax.convert` followed by `mxt.apply_lora` / `apply_dora`) on a
   Vision Transformer with `auxinax` (`v3.0.0`) and layer-wise learning-rate decay (`LLRD`).
 - **When:** The researcher warm-starts activation quantizers via
   `qat_model, report = mxq.calibrate_activations(prepared_model, a_plan, fn, init_batches, mode="learned")`, builds
-  `ft_plan = mxft.prepare_finetune(qat_model, ...)`, compiles the optimizer via
-  `auxinax.finetune.compile_optimizer(ft_plan, total_steps=steps, project_params_fn=lignax.clip_latent, project_params_takes_frozen=True)`
+  `ft_plan = mxt.prepare_training(qat_model, ...)`, compiles the optimizer via
+  `auxinax.training.compile_optimizer(ft_plan, total_steps=steps, project_params_fn=lignax.clip_latent, project_params_takes_frozen=True)`
   with optional `GroupRule(tag="quant.activation", lr_multiplier=...)`, passes `ft_plan.frozen` to the step, trains via
   `mxq.call_resolved(qat_model, loss_fn, key=quant_key, checkpoint=True)`, and converts the trained model with
   `lignax.convert`. For adapters follow the
@@ -378,8 +378,8 @@ module invariants implementing this design. This specification does not repeat t
 - [src/meristax/onnx/EGM.md](../../src/meristax/onnx/EGM.md): lazy `meristax.onnx` (`mxonnx`) facade,
   `validate_onnx_profile`, `StateInput`-lifted `export_onnx` with >2 GiB external-data staging, and dual-pass
   `verify_onnx` with ORT profiler `Q/DQ` fusion telemetry.
-- [src/meristax/finetune/EGM.md](../../src/meristax/finetune/EGM.md) and
-  [src/meristax/finetune/peft/EGM.md](../../src/meristax/finetune/peft/EGM.md): disjoint `quant_act_scale` /
+- [src/meristax/training/EGM.md](../../src/meristax/training/EGM.md) and
+  [src/meristax/training/peft/EGM.md](../../src/meristax/training/peft/EGM.md): disjoint `quant_act_scale` /
   `quant_act_zero_point` optimizer labels, regularizer quant-scale exclusions, `_BatchedQuantHeadMixin`,
   `TrainableReport` conservation, `ActQuantized`-aware PEFT/surgery/delta serialization, and `PrefixAttention`
   delegation.
@@ -415,7 +415,7 @@ float or W-quantized model
   │     mxq.calibrate_activations(model, plan, fn, batches, mode="static" | "learned", method="minmax")
   │       ├─ mode="static"  ─► StaticQuantizer (0D/keepdims FP32 scales) + CalibrationReport
   │       └─ mode="learned" ─► LearnedQuantizer (LSQ/LSQ+) + CalibrationReport
-  │              └─ mxft.prepare_finetune ─► auxinax.finetune.compile_optimizer(..., total_steps=steps, project_params_fn=lignax.clip_latent, project_params_takes_frozen=True)
+  │              └─ mxt.prepare_training ─► auxinax.training.compile_optimizer(..., total_steps=steps, project_params_fn=lignax.clip_latent, project_params_takes_frozen=True)
   │                   └─ mxq.call_resolved(..., key=quant_key, checkpoint=True) ─► lignax.convert ─► StaticQuantizer
   │
   ├── Checkpoint I/O (format_version=1, symmetric optional "weights" & "activations"):
@@ -439,15 +439,15 @@ meristax.onnx (mxonnx: lazy leaf; NEVER imported by top-level meristax or quanti
 meristax.quantize (mxq: weight_plan, activation_plan, explain_activations, prepare_activations,
                    strip_activations, calibrate_activations, call_resolved, apply_loftq)
   ├──► lignax
-  ├──(lazy)──► meristax.finetune.peft.{_common, _compat, lora}
+  ├──(lazy)──► meristax.training.peft.{_common, _compat, lora}
   ├──(lazy)──► meristax.serialization (compare_ptq)
   └──► meristax.core.{layers._quantize, layers.activation, _quantize, parameters, tags} ──(lazy)──► lignax
 
-meristax.finetune.*
+meristax.training.*
   └──► meristax.core.{layers._quantize, layers._apply, layers.attention, parameters, tags, _quantize}
 
 meristax.serialization / _safetensors / _hub / utils
-  └──► meristax.core.{layers._quantize, paths, tags, _quantize}      (NEVER imports finetune, quantize, or onnx)
+  └──► meristax.core.{layers._quantize, paths, tags, _quantize}      (NEVER imports training, quantize, or onnx)
 
 meristax.core.layers.{_quantize, _apply, activation, attention, ffn}
   └──► equinox, jax only                                             (ZERO lignax, vision, or multimodal imports)
@@ -692,7 +692,7 @@ PRNG subkeys via `site_key`):
 1. `_ResolvedLayer`, `ClippableLinear` (`EmbeddingGemma2` audio, which also declares `_act_quant_target_attr = "linear"`
    so `activation_plan` wraps `ClippableLinear.linear` after input clipping), and a shared field-free
    `_BatchedQuantHeadMixin` on the seven non-identity vector readout heads and `DenseFeatureAdapter` in
-   `meristax.finetune.heads` (`_is_batched_dispatch` returning
+   `meristax.training.heads` (`_is_batched_dispatch` returning
    `has_quantized_activations(self) or has_compute_layers(self)`, folding `site_key(key, site, inference=inference)`,
    and delegating to `self(x, key=call_key, inference=inference)` through `peft/_common.py:apply_last_axis`) implement
    `_call_batched` without altering pure-float head traces or dropout PRNG splits.
@@ -724,7 +724,7 @@ quantization (`W <-> A`) and all 15 first-stage PEFT `apply_*` methods (`PEFT <-
   and projection-slot tags (`"attention.*"`, `"block.attention.*"`, `"mlp.*"`, `"block.mlp.*"`) so structural projection
   tags stay exclusively on projection weights while preserving block-depth (`"block"`, `"block.<N>"`), `"head"`,
   `"multimodal.*"`, and `"quant.*"` tags.
-- **Disjoint LLRD-safe optimizer labels (`meristax.finetune.labels`):** Because Meristax's optimizer-group builder
+- **Disjoint LLRD-safe optimizer labels (`meristax.training.labels`):** Because Meristax's optimizer-group builder
   intersects `GroupSpec.tags` across leaves sharing a label, activation quantizer leaves receive dedicated label bases
   so `"quant.activation"` survives tag intersection on joint weight-and-activation QAT models:
 
@@ -747,15 +747,15 @@ quantization (`W <-> A`) and all 15 first-stage PEFT `apply_*` methods (`PEFT <-
     value-bearing `hash_inexact_pytree`, Parameterized Multi-Task (`PMT`) vision encoder feature-cache digests
     (`vision/_encoder_identity.py:encoder_array_digest`), and `utils.cost_analysis` (`merging` routines inherit
     rejection automatically via `has_quantized_nodes`).
-  - For hybrid PEFT + activation QAT, both `mxft.save_delta` and `save_model` reject unconverted `LearnedQuantizer`
-    leaves. With mergeable LoRA or DoRA on floating weights use `lignax.convert(mxft.merge_peft(trained))` before
+  - For hybrid PEFT + activation QAT, both `mxt.save_delta` and `save_model` reject unconverted `LearnedQuantizer`
+    leaves. With mergeable LoRA or DoRA on floating weights use `lignax.convert(mxt.merge_peft(trained))` before
     `save_model`. A merged wrapper left in place by `merge_lora` still prevents saving a quantized model.
   - For frozen `QArray` weights, use `converted = lignax.convert(trained)` and save a separate adapter delta. Preserve
-    the final activation grids in the base. For QLoRA use `q_base = mxft.strip_lora(converted)` and `method="lora"`. For
-    QDoRA replace each `mxft.DoRALinear` with its `.base` and use `method="dora"`. For either single-method model, call
+    the final activation grids in the base. For QLoRA use `q_base = mxt.strip_lora(converted)` and `method="lora"`. For
+    QDoRA replace each `mxt.DoRALinear` with its `.base` and use `method="dora"`. For either single-method model, call
     `save_model(base_dir, q_base, model_config)` and
-    `mxft.save_delta(converted, delta_dir, base_model=q_base, method=method)`. Verify
-    `mxft.load_delta(reloaded_q_base, delta_dir)` against the converted predictions. See the
+    `mxt.save_delta(converted, delta_dir, base_model=q_base, method=method)`. Verify
+    `mxt.load_delta(reloaded_q_base, delta_dir)` against the converted predictions. See the
     [adapter round trips](../../tests/quantize/test_peft.py).
 
 ### 3. Scoped Unfused XLA Attention Consolidation and Asymmetry Policy
@@ -780,7 +780,7 @@ v (pre-padding in sliding attn) ─► [act_quant.v] ─┴──► einsum(prob
 
 - **Shared non-chunked helper (`_unfused_dot_product_attention` in `core.layers.attention`):** Shared strictly across
   `core.Attention` (including `MaskedKeyAttention` and `PMDAttention`), `core.CrossAttention`, and
-  `finetune.peft.prefix.PrefixAttention` (preserving `PrefixAttention`'s `jnp.promote_types(..., jnp.float32)` `float64`
+  `training.peft.prefix.PrefixAttention` (preserving `PrefixAttention`'s `jnp.promote_types(..., jnp.float32)` `float64`
   accumulation dtype and rejecting `implementation == "cudnn"` when `self.base.act_quant` is active).
 - **Direct chunked sites (`chunked_attention` and `EmbeddingGemma2` `_block_local_sliding_attention`):** Call
   `_apply_act_quant` directly at the four sites without forcing divergent loop shapes through
@@ -1505,14 +1505,14 @@ instruction sequence or predict end-to-end speed.
 
 ### Consolidated Public API Surface Across Packages
 
-| Package                      | Public Addition / Change                                                                                                                                                                                                                                                                                                                                                     | Responsibility                                                                                                                              |
-| :--------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------ |
-| `lignax` (`v0.3.0`)          | `presets.{a8_dynamic_per_token, a8_static_per_tensor, a8_learned_per_tensor}`, `export_ops.{lowering_context(mode="qdq"), dequantize_linear_p, quantize_dequantize_linear_p, onnx_lowering_params(..., scale_ndim=...), MIN_ONNX_OPSET}`, `StaticQuantizer.from_range`, `LearnedQuantizer.from_range`, `LearnedQuantizer.__call__(..., n_group=...)`, standalone `convert()` | Shared activation `QSpec` presets, fail-closed ONNX `Q/DQ` JAX primitives with `vmap` batchers & symbolic `"B"`, and standalone QAT freeze. |
-| `meristax.core`              | `ActQuantized`, `AttentionActQuant`, `_call_batched`, `is_one_sided_activation`, `_one_sided_input_children`, `"quant.activation*"` tags, `has_quantized_weights` / `has_quantized_activations` / `has_quantized_nodes`                                                                                                                                                      | `lignax`-free activation containers, batched dispatch, IoC one-sided topology hook, non-chunked SDPA helper, and lazy predicates.           |
-| `meristax.quantize` (`mxq`)  | `ActivationSite`, `ActivationPlan`, `ActivationPlanReport`, `CalibrationReport`, `SiteCalibrationStats`, `activation_plan`, `explain_activations`, `prepare_activations`, `strip_activations`, `calibrate_activations`, `align_biases`                                                                                                                                       | Modality-agnostic activation planning, dry-run reports, O(1)-memory public-API `DebugEffect` calibration, and unwrapping.                   |
-| `meristax.finetune` (`mxft`) | `quant_act_scale` / `quant_act_zero_point` optimizer labels, regularizer quant-scale exclusions, `ActQuantized`-aware PEFT/heads/surgery/accounting/digests                                                                                                                                                                                                                  | Disjoint LLRD + Auxinax routing for activation scales, bidirectional PEFT order-invariance, and conserved `TrainableReport` accounting.     |
-| `meristax.serialization`     | Symmetric optional `"weights"` & `"activations"` in `config.json["quantization"]`, `StaticQuantizer` host codecs, `dtype=` scale protection, and `ignore_mismatched_head` pruning                                                                                                                                                                                            | Cohesive activation manifest persistence, float/weight-only byte compatibility, and activation-only / joint `W+A` reload.                   |
-| `meristax.onnx` (`mxonnx`)   | `OnnxProfileName`, `OnnxProfileIssue`, `OnnxProfileReport`, `OnnxVerificationReport`, `OutputDiffStats`, `validate_onnx_profile`, `export_onnx`, `verify_onnx`, `meristax[onnx]` extra                                                                                                                                                                                       | Offline pre-QAT/pre-export validation, `StateInput`-lifted `Q/DQ` & float export with >2 GiB external data, and dual-pass ORT verification. |
+| Package                     | Public Addition / Change                                                                                                                                                                                                                                                                                                                                                     | Responsibility                                                                                                                              |
+| :-------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------ |
+| `lignax` (`v0.3.0`)         | `presets.{a8_dynamic_per_token, a8_static_per_tensor, a8_learned_per_tensor}`, `export_ops.{lowering_context(mode="qdq"), dequantize_linear_p, quantize_dequantize_linear_p, onnx_lowering_params(..., scale_ndim=...), MIN_ONNX_OPSET}`, `StaticQuantizer.from_range`, `LearnedQuantizer.from_range`, `LearnedQuantizer.__call__(..., n_group=...)`, standalone `convert()` | Shared activation `QSpec` presets, fail-closed ONNX `Q/DQ` JAX primitives with `vmap` batchers & symbolic `"B"`, and standalone QAT freeze. |
+| `meristax.core`             | `ActQuantized`, `AttentionActQuant`, `_call_batched`, `is_one_sided_activation`, `_one_sided_input_children`, `"quant.activation*"` tags, `has_quantized_weights` / `has_quantized_activations` / `has_quantized_nodes`                                                                                                                                                      | `lignax`-free activation containers, batched dispatch, IoC one-sided topology hook, non-chunked SDPA helper, and lazy predicates.           |
+| `meristax.quantize` (`mxq`) | `ActivationSite`, `ActivationPlan`, `ActivationPlanReport`, `CalibrationReport`, `SiteCalibrationStats`, `activation_plan`, `explain_activations`, `prepare_activations`, `strip_activations`, `calibrate_activations`, `align_biases`                                                                                                                                       | Modality-agnostic activation planning, dry-run reports, O(1)-memory public-API `DebugEffect` calibration, and unwrapping.                   |
+| `meristax.training` (`mxt`) | `quant_act_scale` / `quant_act_zero_point` optimizer labels, regularizer quant-scale exclusions, `ActQuantized`-aware PEFT/heads/surgery/accounting/digests                                                                                                                                                                                                                  | Disjoint LLRD + Auxinax routing for activation scales, bidirectional PEFT order-invariance, and conserved `TrainableReport` accounting.     |
+| `meristax.serialization`    | Symmetric optional `"weights"` & `"activations"` in `config.json["quantization"]`, `StaticQuantizer` host codecs, `dtype=` scale protection, and `ignore_mismatched_head` pruning                                                                                                                                                                                            | Cohesive activation manifest persistence, float/weight-only byte compatibility, and activation-only / joint `W+A` reload.                   |
+| `meristax.onnx` (`mxonnx`)  | `OnnxProfileName`, `OnnxProfileIssue`, `OnnxProfileReport`, `OnnxVerificationReport`, `OutputDiffStats`, `validate_onnx_profile`, `export_onnx`, `verify_onnx`, `meristax[onnx]` extra                                                                                                                                                                                       | Offline pre-QAT/pre-export validation, `StateInput`-lifted `Q/DQ` & float export with >2 GiB external data, and dual-pass ORT verification. |
 
 ## Alternatives Considered
 

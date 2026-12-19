@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import meristax.audio.models as am
-import meristax.finetune as mxft
+import meristax.training as mxt
 from meristax.registry import get_model_cls
 from support.hub import use_manifest
 from support.init_stats import assert_normal
@@ -128,7 +128,7 @@ def test_ast_intermediate_features():
 
 def test_ast_intermediate_features_apply_the_final_norm_on_request():
     model = _small_ast(depths=[2])
-    spec = mxft.FeatureSpec(
+    spec = mxt.FeatureSpec(
         "intermediate_features",
         "BNC",
         "all",
@@ -141,7 +141,7 @@ def test_ast_intermediate_features_apply_the_final_norm_on_request():
     normed = model.intermediate_features(
         SPEC, inference=True, indices=(0, 1), apply_norm=True
     )
-    from_spec = mxft.extract_features(model, SPEC, feature_spec=spec)
+    from_spec = mxt.extract_features(model, SPEC, feature_spec=spec)
     final = model.forward_features(SPEC, inference=True)
 
     # As ViT's apply_norm, every output goes through the final norm, so the

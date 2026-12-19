@@ -1,7 +1,7 @@
 # Meristax 3.0.0 Documentation
 
 Meristax implements recent vision, language, audio, multimodal, tabular, and time-series architectures in JAX and
-Equinox, ships converted pretrained weights for many of them, and provides model-side fine-tuning tools that work on any
+Equinox, ships converted pretrained weights for many of them, and provides model-side training plans that work on any
 Equinox model. This page maps the guides by task. Every Python example in these guides runs as part of the test suite.
 
 ## Start Here
@@ -11,6 +11,7 @@ checkpoint download is required.
 
 | Goal                     | Start here                                              | Check your result                                                                    |
 | ------------------------ | ------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Train a new model        | [Start from scratch](tutorials/train-from-scratch.md)   | [Inspect the partition](concepts/training.md#trainable-and-frozen-partitions)        |
 | Ship a classifier        | [Train an adapter](tutorials/lora.md)                   | [Reload the checkpoint](how-to/checkpoints.md)                                       |
 | Use pretrained features  | [Select a licensed checkpoint](reference/pretrained.md) | [Inspect feature shapes](concepts/feature-specs.md)                                  |
 | Compare retrieval models | [Score a gallery](tutorials/retrieval.md)               | [Test a frozen index](research/quantized-recovery.md#check-a-frozen-retrieval-index) |
@@ -35,20 +36,21 @@ scripts.
 | [Tabular](how-to/tabular.md)           | TabPFN-3 in-context classification and regression                                                                                                        |
 | [Time series](how-to/timeseries.md)    | T0 quantile forecasting with `predict()` and the raw patch-transformer contract (experimental)                                                           |
 
-## Fine-Tuning
+## Training
 
-Start with the [fine-tuning overview](how-to/finetuning/index.md) and the end-to-end [tutorial](tutorials/lora.md), then
-pick a method:
+The [training overview](how-to/training/index.md) covers parameter selection for any Equinox model.
+[Train from scratch](tutorials/train-from-scratch.md) to check gradients and the update loop, or
+[adapt a backbone](tutorials/lora.md) to train a small delta. Choose a method based on what you can update and store.
 
-- [Choosing a PEFT method](how-to/finetuning/peft-methods.md), [LoRA](how-to/finetuning/lora.md),
-  [adapters](how-to/finetuning/adapters.md), and [prompts](how-to/finetuning/prompts.md).
-- [Linear probes](how-to/finetuning/linear-probe.md), [spatial probes](how-to/finetuning/dense-probe.md), and
-  [heads and pooling](how-to/finetuning/heads.md).
-- [Recipes](how-to/finetuning/recipes.md), [LP-FT](research/lpft.md), [LLRD](how-to/finetuning/llrd.md), and
-  [full and partial fine-tuning](how-to/finetuning/partial-full.md).
+- [Choosing a PEFT method](how-to/training/peft-methods.md), [LoRA](how-to/training/lora.md),
+  [adapters](how-to/training/adapters.md), and [prompts](how-to/training/prompts.md).
+- [Linear probes](how-to/training/linear-probe.md), [spatial probes](how-to/training/dense-probe.md), and
+  [heads and pooling](how-to/training/heads.md).
+- [Recipes](how-to/training/recipes.md), [LP-FT](research/lpft.md), [LLRD](how-to/training/llrd.md), and
+  [full and partial fine-tuning](how-to/training/partial-full.md).
 - [Regularization](research/regularization.md) and [model merging](research/model-merging.md).
-- Optimizers: [Optax](how-to/finetuning/with-optax.md) and [Auxinax](how-to/finetuning/with-auxinax.md).
-- The generated [`meristax.finetune` API reference](reference/api/finetuning/index.md).
+- Optimizers: [Optax](how-to/training/with-optax.md) and [Auxinax](how-to/training/with-auxinax.md).
+- The generated [`meristax.training` API reference](reference/api/training/index.md).
 
 ## Infrastructure
 

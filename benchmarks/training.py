@@ -16,7 +16,7 @@ import jax.random as jr
 import numpy as np
 from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 from meristax.audio.models import AudioSpectrogramTransformer
 from meristax.language.models import TextTransformerEncoder
 from meristax.tabular.models import TabPFN
@@ -135,31 +135,31 @@ def prepare(args):
         lambda m: m(*sample, key=jr.key(9), inference=False, **kwargs), model
     )
     adapters = {
-        "lora": (mxft.apply_lora, mxft.LoRAConfig),
-        "adalora": (mxft.apply_adalora, mxft.AdaLoRAConfig),
-        "randlora": (mxft.apply_randlora, mxft.RandLoRAConfig),
+        "lora": (mxt.apply_lora, mxt.LoRAConfig),
+        "adalora": (mxt.apply_adalora, mxt.AdaLoRAConfig),
+        "randlora": (mxt.apply_randlora, mxt.RandLoRAConfig),
     }
     if args.mode in adapters:
         apply, config = adapters[args.mode]
         model = apply(
             model,
-            config(rank=8, target=mxft.TargetSpec(predicate=mxft.is_linear)),
+            config(rank=8, target=mxt.TargetSpec(predicate=mxt.is_linear)),
             key=jr.key(33),
         )
     model = Regression(model, eqx.nn.Linear(output.shape[-1], 1, key=jr.key(19)))
     if args.mode == "head":
         # Modality models may have their own heads. Freeze the entire backbone for this case.
-        spec = mxft.TrainableSpec(
+        spec = mxt.TrainableSpec(
             mode="surgical",
-            target=mxft.TargetSpec(include=("head.*",)),
+            target=mxt.TargetSpec(include=("head.*",)),
             train_head=False,
         )
     elif args.mode == "full":
-        spec = mxft.TrainableSpec(mode="full")
+        spec = mxt.TrainableSpec(mode="full")
     else:
-        spec = mxft.TrainableSpec(mode="peft", train_head=True)
+        spec = mxt.TrainableSpec(mode="peft", train_head=True)
     start = time.perf_counter()
-    plan = mxft.prepare_finetune(model, trainable=spec)
+    plan = mxt.prepare_training(model, trainable=spec)
     setup_ms = 1000 * (time.perf_counter() - start)
     return plan, inputs, kwargs, setup_ms
 

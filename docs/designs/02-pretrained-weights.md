@@ -14,7 +14,7 @@ connected surfaces:
 
 - **Checkpoint format:** An uncompressed directory layout (`config.json` plus named `model.safetensors`, sharded past
   `max_shard_bytes`, 4 GiB by default) used uniformly across pretrained Hub repositories, local `save_model`
-  checkpoints, stateful Equinox models (`eqx.nn.State`), PMT checkpoints, and `meristax.finetune` delta and calibration
+  checkpoints, stateful Equinox models (`eqx.nn.State`), PMT checkpoints, and `meristax.training` delta and calibration
   artifacts.
 - **Hugging Face Hub organization:** The `RhizomeResearch` organization (`https://huggingface.co/RhizomeResearch`)
   hosting ungated per-variant repositories (with component subfolders for multi-component systems such as SAM 3.1 and
@@ -216,7 +216,7 @@ helper modules, and the checks each function makes. This document does not repea
   `meristax._io`, `CheckpointLimits`, and `_hub_manifest.json`.
 - [src/meristax/core/EGM.md](../../src/meristax/core/EGM.md): pretrained factory loading (`build_model_variant`) and
   tensor names and state binding (`meristax.core.paths`).
-- [src/meristax/finetune/EGM.md](../../src/meristax/finetune/EGM.md): fine-tuning bundles, calibration artifacts, and
+- [src/meristax/training/EGM.md](../../src/meristax/training/EGM.md): fine-tuning bundles, calibration artifacts, and
   `push_bundle_to_hub`.
 - [src/meristax/vision/EGM.md](../../src/meristax/vision/EGM.md): PMT checkpoints.
 - [src/meristax/language/EGM.md](../../src/meristax/language/EGM.md): the manifest-pinned SentencePiece tokenizer.
@@ -399,20 +399,20 @@ running mean and variance), and `config.json` sets `"has_state": true`.
   `save_model`, with the PMT configuration (`kind`, `base_digest`, `class_ontology`, ...) as the checkpoint's
   `model_config`, checked before any tensor is read; a full checkpoint's recorded `base_digest` is then checked against
   the loaded encoder arrays.
-- **Fine-tuning / PEFT bundles (`meristax.finetune.serialization`):** A directory containing `adapter_config.json`
-  (format `"meristax.finetune.bundle"`, version `1`, `base_model`, `base_digest`, `peft_config` / `trainable_spec`,
+- **Fine-tuning / PEFT bundles (`meristax.training.serialization`):** A directory containing `adapter_config.json`
+  (format `"meristax.training.bundle"`, version `1`, `base_model`, `base_digest`, `peft_config` / `trainable_spec`,
   `has_state`, and `files`, the SHA-256 of every tensor file) plus `adapter_model.safetensors` (delta tensors named by
   path) and an optional `state.safetensors` when adapting a stateful model. Tensor files larger than `max_shard_bytes`
   (4 GiB by default) are split into numbered shards such as `adapter_model-00001-of-00002.safetensors`.
-- **Calibration artifacts (`meristax.finetune.serialization`):** A directory containing `calibration.json` (format
-  `"meristax.finetune.calibration"`, version `1`) plus `calibration.safetensors`.
+- **Calibration artifacts (`meristax.training.serialization`):** A directory containing `calibration.json` (format
+  `"meristax.training.calibration"`, version `1`) plus `calibration.safetensors`.
 
 ### 2. Public API and Zero-Allocation Loading
 
 The public entry points are `meristax.serialization.save_model`, `load_weights` (into a given model template, returning
 `(model, state)` when `state=` is given), `from_pretrained` and `from_pretrained_with_state` (rebuilding the registered
 architecture from `config.json`), `inspect_checkpoint` (documents and headers only, without tensors), and `push_to_hub`,
-plus `meristax.finetune.push_bundle_to_hub`. Every pretrained factory takes `pretrained=True` with the loading options
+plus `meristax.training.push_bundle_to_hub`. Every pretrained factory takes `pretrained=True` with the loading options
 `dtype`, `device`, `ignore_mismatched_head`, `verify`, `revision`, and `limits`, and passing any of them without
 `pretrained=True` is an error. Every load checks all of its options, including `expected_model_config` and the type of
 `state=`, before anything is fetched, so a bad argument never costs a download; the model and state are then matched

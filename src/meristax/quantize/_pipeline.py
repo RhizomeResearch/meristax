@@ -81,7 +81,7 @@ from ._topology import (
 )
 
 if TYPE_CHECKING:
-    from meristax.finetune.config import TargetSpec
+    from meristax.training.config import TargetSpec
 
 type _WeightOptions = (
     lignax.QSpec | lignax.QuantPlan | WeightPTQConfig | MixedPrecisionConfig

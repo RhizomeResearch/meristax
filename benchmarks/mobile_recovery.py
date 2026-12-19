@@ -18,7 +18,7 @@ from pathlib import Path
 from time import perf_counter
 
 import auxinax
-import auxinax.finetune as axft
+import auxinax.training as axt
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -28,8 +28,8 @@ from benchmarks import mobile_cifar10 as mobile
 from benchmarks.onnx_quantized import _emit
 
 import meristax
-import meristax.finetune as mxft
 import meristax.quantize as mxq
+import meristax.training as mxt
 from meristax.core.ops import (
     softmax_cross_entropy_with_integer_labels,
     softmax_cross_entropy_with_logit_targets,
@@ -99,23 +99,23 @@ def optimizer(net, mode):
     qat = mode == "qat"
     fixed = mode == "fixed"
     spec = (
-        mxft.quant_scales_trainable_spec() if fixed else mxft.TrainableSpec(mode="full")
+        mxt.quant_scales_trainable_spec() if fixed else mxt.TrainableSpec(mode="full")
     )
-    plan = mxft.prepare_finetune(net, trainable=spec)
-    bundle = axft.compile_optimizer(
+    plan = mxt.prepare_training(net, trainable=spec)
+    bundle = axt.compile_optimizer(
         plan,
-        optimizer=axft.OptimizerConfig(
+        optimizer=axt.OptimizerConfig(
             name="adamw", base_lr=2e-5 if fixed else 1e-4, weight_decay=0.0
         ),
-        schedule=axft.ScheduleConfig(kind="constant", total_steps=STEPS),
-        group_rules=axft.qat_group_rules(
+        schedule=axt.ScheduleConfig(kind="constant", total_steps=STEPS),
+        group_rules=axt.qat_group_rules(
             scale_lr_multiplier=5.0,
             zero_point_lr_multiplier=2.5,
             freeze_scales_after_steps=FREEZE,
         )
         if qat
         else (),
-        accumulation=axft.AccumulationConfig(steps=2),
+        accumulation=axt.AccumulationConfig(steps=2),
         project_params_fn=lignax.clip_latent if qat else None,
         project_params_takes_frozen=qat,
     )
@@ -133,10 +133,10 @@ def train(net, mode, data, first, last, *, previous=None):
     plan, bundle = optimizer(net, mode)
     params = plan.trainable
     if previous is None:
-        state = axft.init_finetune_step_state(bundle, params)
+        state = axt.init_train_state(bundle, params)
     else:
         old_plan, warm, state = previous
-        bundle, slots, report = axft.transfer_optimizer_state(
+        bundle, slots, report = axt.transfer_optimizer_state(
             old_plan=old_plan,
             old_bundle=warm,
             old_state=state.optimizer_state,
@@ -149,14 +149,14 @@ def train(net, mode, data, first, last, *, previous=None):
             reset=len(report.reset_ids),
             new=len(report.new_ids),
         )
-        state = axft.init_finetune_step_state(
+        state = axt.init_train_state(
             bundle,
             params,
             optimizer_state=slots,
             counters=state.counters,
             rng=state.rng,
         )
-    step = axft.make_finetune_update_step(loss, bundle)
+    step = axt.make_train_step(loss, bundle)
     frozen, static = eqx.partition(plan.frozen, eqx.is_array)
     # Keep the reference and the initial PTQ arrays available after donation.
     params, state = jax.jit(lambda x: jax.tree.map(jnp.copy, x))((params, state))

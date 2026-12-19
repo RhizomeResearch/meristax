@@ -9,7 +9,7 @@ This is the code that every modality shares. The direct files provide:
 - semantic tags for parameter paths, buffer and tag field markers, and the trainability and weight-decay masks built
   from them;
 - lazy quantization inspection, ownership, logical parameter counting, and hashing helpers shared across `core`,
-  `vision`, `finetune`, `serialization`, and `quantize` without importing `lignax` on pure-float paths;
+  `vision`, `training`, `serialization`, and `quantize` without importing `lignax` on pure-float paths;
 - a config-registry model factory that can also load pretrained weights;
 - PyTree path naming shared by checkpoints, fine-tuning bundles and selectors, and the binding of `eqx.nn.State` to
   `StateIndex` paths;
@@ -48,9 +48,9 @@ its submodule.
   raises `ValueError` when they name several indices or `axis` is neither `"block"` nor `"stage"`, and
   `[tags.py:key_path_to_path]` converts a JAX key path to the path form. `[tags.py:resolve_tagger]` returns an explicit
   tagger, else the tree's own `parameter_tags(path, leaf)` method (how a model declares its tagger), else `None`; only
-  the object passed is read, not wrappers or containers of models. `meristax.finetune` re-exports
+  the object passed is read, not wrappers or containers of models. `meristax.training` re-exports
   `canonical_tags_for_path`, `CANONICAL_TAGS`, `infer_depth`, and `infer_depth_from_tags`; `key_path_to_path` is
-  available from `meristax.finetune.paths`.
+  available from `meristax.training.paths`.
 - `[parameters.py:tagged]`: `tagged(*tags, when=None, **field_kwargs)` declares an Equinox field whose leaves carry
   `tags`, optionally only when `when(module)` is true, and raises `ValueError` without tags. `[parameters.py:buffer]` is
   `tagged("buffer", ...)`: an array the module stores but never trains.
@@ -124,7 +124,7 @@ its submodule.
   as a constant without storing it as a leaf), and `computed_value_settings(model)`, which lists the static fields of
   modules declaring `_has_computed_tables` for identity hashes. `replace_at_paths(tree, replacements)` replaces disjoint
   paths in one `eqx.tree_at` call, treating `None` as a leaf. An empty mapping preserves the tree and a sole `()` key
-  replaces its root. `meristax.finetune.paths` re-exports `path_to_str`, `str_to_path` and `is_path_prefix`.
+  replaces its root. `meristax.training.paths` re-exports `path_to_str`, `str_to_path` and `is_path_prefix`.
 - `[tags.py:resolve_tagger]`: taggers may receive `leaf=None`, for a module that computes tables, when identity hashes
   ask whether it belongs to the head; they must then decide from the path alone.
 - `[intermediates.py:intermediate_indices]`:
@@ -166,7 +166,7 @@ Subdirectories:
   `inference=None` counts as stochastic. Forward passes therefore run without a key under static inference. Outside
   inference, the convolution blocks in `meristax.vision.layers` ([../vision/layers/EGM.md](../vision/layers/EGM.md)),
   the tabular MLP helper `[../tabular/layers/mlp.py:_call_mlp]` and PEFT prompt features on Meristax ViTs
-  (`[../finetune/peft/prompts.py:_meristax_vit_features]`) additionally fall back to a fixed key through
+  (`[../training/peft/prompts.py:_meristax_vit_features]`) additionally fall back to a fixed key through
   `[_prng.py:default_key_for_mode]`.
 
 - `[emamodel.py:update_ema_model]`: it averages only trainable leaves (`trainable_mask`). A model that declares its
@@ -229,13 +229,13 @@ Subdirectories:
 ## Verification
 
 - Run:
-  `devenv shell -- uv run pytest tests/core/test_emamodel.py tests/core/test_parameters.py tests/finetune/test_tags.py tests/core/test_factory.py tests/interop/test_prng_free_inference.py tests/vision/test_models.py::test_vit_intermediate_features_last_block_matches_features -q`
+  `devenv shell -- uv run pytest tests/core/test_emamodel.py tests/core/test_parameters.py tests/training/test_tags.py tests/core/test_factory.py tests/interop/test_prng_free_inference.py tests/vision/test_models.py::test_vit_intermediate_features_last_block_matches_features -q`
 - `tests/core/test_emamodel.py` covers `emamodel.py`, `tests/core/test_parameters.py` covers `parameters.py`,
   `tests/core/test_factory.py` covers `factory.py`, `tests/test_serialization.py`,
   `tests/test_stateful_serialization.py` and `tests/test_checkpoint_signature_stability.py` cover `paths.py`, and
   `tests/interop/test_prng_free_inference.py` covers `split_for_mode`, `fold_in_for_mode` and `site_key` in `_prng.py`;
   `split_optional_key` and `default_key_for_mode` have no direct test. `tags.py` is covered through
-  `tests/finetune/test_tags.py`, and its `vector` rule through `weight_decay_mask` in `tests/core/test_parameters.py`.
+  `tests/training/test_tags.py`, and its `vector` rule through `weight_decay_mask` in `tests/core/test_parameters.py`.
   `intermediates.py` has no direct test: the ViT `intermediate_features(..., n_last_blocks=2)` test exercises it
   indirectly, and its `ValueError` cases are untested.
 - The subdirectories each have their own Verification commands.

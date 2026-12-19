@@ -12,7 +12,7 @@ ______________________________________________________________________
 labels nor training. A specific model may still do better with plain rounding. Use
 [recipe comparison](08-recipe-comparison.md) to measure task quality after saving and reloading. This design builds on
 [quantized weights](03-core-qat-and-qlora.md), [activation quantizers](04-activation-quantization-and-onnx.md) and
-`lignax>=0.3.0,<0.4.0`. Here `mxq` means `meristax.quantize`, `mxft` means `meristax.finetune` and `mxonnx` means
+`lignax>=0.3.0,<0.4.0`. Here `mxq` means `meristax.quantize`, `mxt` means `meristax.training` and `mxonnx` means
 `meristax.onnx`.
 
 - **Engineers** can start with `mxq.quantize_ptq` and a weight spec, inspect fallback and coverage reports, and save
@@ -204,8 +204,8 @@ questions per task. The [comparison protocol](08-recipe-comparison.md) separates
 - **Given:** A float model, optionally with a quantized version of it, a plan, and a `LoRAConfig`.
 - **When:** The engineer runs
   `cloq_model, report = mxq.apply_cloq(model, plan, lora_config, fn=fn, batches=batches, key=key, device=gpu)`, saves
-  the base with `save_model(base_dir, mxft.strip_lora(cloq_model), config)`, and saves the adapters with
-  `mxft.save_delta`.
+  the base with `save_model(base_dir, mxt.strip_lora(cloq_model), config)`, and saves the adapters with
+  `mxt.save_delta`.
 - **Then:**
   - Each adapter fits a low-rank residual in the metric of the observed inputs. Compare the measured output errors
     before and after the stored adapter is applied.
@@ -241,7 +241,7 @@ flowchart TD
     METH["Methods: calibration, migration, GPTQ, reconstruction, scores, CLoQ"]
     PIPE["quantize_ptq, explain_ptq"]
     MOD["Modality packages"]
-    FT["meristax.finetune"]
+    FT["meristax.training"]
 
     LIG --> OBS
     CORE --> OBS
@@ -253,7 +253,7 @@ flowchart TD
 - `import meristax` and float workflows never import `lignax` or `meristax.quantize`.
 - `meristax.quantize` never imports a modality package, `meristax.onnx`, `optax`, or `auxinax`. Layers describe
   themselves through methods that need no import.
-- The calibration artifacts of `meristax.finetune.calibration` (for EVA) and the statistics here are unrelated, and
+- The calibration artifacts of `meristax.training.calibration` (for EVA) and the statistics here are unrelated, and
   share no code or names.
 
 Meristax uses the public path, dtype and integrity helpers of `lignax` 0.3. The asymmetric target is a normative
@@ -1042,7 +1042,7 @@ online transforms only if every path passes. Charge for the transforms left at i
   accuracy at low bit widths.
 - **Cons:** `method` would mean different things for migration, weights, and activations. Error propagation doubles the
   statistics and only works in streamed trunks. Bias correction overlaps with what GPTQ already penalizes.
-- **Reason for Rejection:** Frozen settings follow the pattern of `meristax.finetune`, and the defaults stay on the path
+- **Reason for Rejection:** Frozen settings follow the pattern of `meristax.training`, and the defaults stay on the path
   that works for all models.
 
 ### Alternative H: `optax` or `auxinax` for Block Reconstruction

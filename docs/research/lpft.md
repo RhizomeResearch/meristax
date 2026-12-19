@@ -2,8 +2,8 @@
 
 LP-FT (Kumar et al. 2022) fine-tunes in two stages: first train a linear probe on frozen features, then unfreeze the
 backbone and continue from the trained head. Starting full fine-tuning from a trained head instead of a random one
-distorts pretrained features less. `mxft.lpft()` returns an `LPFTRecipe` that prepares the model and plan for each
-stage; you run the training in between.
+distorts pretrained features less. `mxt.lpft()` returns an `LPFTRecipe` that prepares the model and plan for each stage;
+you run the training in between.
 
 ## Two stages
 
@@ -16,7 +16,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 from meristax.core.ops import softmax_cross_entropy_with_integer_labels
 
@@ -58,7 +58,7 @@ def train(stage, *, steps, learning_rate, key):
     return plan.combine(trainable)
 
 
-recipe = mxft.lpft()
+recipe = mxt.lpft()
 
 stage1 = recipe.prepare_stage1(model)
 print(stage1.plan.report.target_paths)  # ('head.weight', 'head.bias')
@@ -69,27 +69,26 @@ print(sorted(stage2.plan.group_specs))  # block_00_decay, ..., embed_decay, head
 tuned = train(stage2, steps=3, learning_rate=0.01, key=jr.PRNGKey(3))
 ```
 
-Each `prepare_stage*` call returns a `FineTuneStage` with `name`, `model`, and `plan`. Train `stage.model` through
+Each `prepare_stage*` call returns a `TrainingStage` with `name`, `model`, and `plan`. Train `stage.model` through
 `stage.plan`, not the original model.
 
 ## What each stage does
 
-| Stage | Model                                                                                   | Default trainable spec       | Labels                        |
-| ----- | --------------------------------------------------------------------------------------- | ---------------------------- | ----------------------------- |
-| 1     | the base model with stochastic depth and every dropout outside the head disabled        | `TrainableSpec(mode="head")` | uniform (`decay=1.0`)         |
-| 2     | the base model with the trained stage-1 head transferred onto it (`mxft.transfer_head`) | `TrainableSpec(mode="full")` | `LLRDConfig()` (`decay=0.75`) |
+| Stage | Model                                                                                  | Default trainable spec       | Labels                        |
+| ----- | -------------------------------------------------------------------------------------- | ---------------------------- | ----------------------------- |
+| 1     | the base model with stochastic depth and every dropout outside the head disabled       | `TrainableSpec(mode="head")` | uniform (`decay=1.0`)         |
+| 2     | the base model with the trained stage-1 head transferred onto it (`mxt.transfer_head`) | `TrainableSpec(mode="full")` | `LLRDConfig()` (`decay=0.75`) |
 
 Stage 1 disables stochastic depth, `eqx.nn.Dropout`, and the dropout of every fine-tuning module (LoRA and DoRA
 wrappers, adapters, prefix and prompt tuning, fine-tuning heads) outside the head, so the head trains on deterministic
 features. Stage 2 starts from the original base model, which restores its configured stochastic regularization. Tune
-this with
-`mxft.lpft(stage1=..., stage2=..., stage2_labels=..., stage1_policy=mxft.StagePolicy(...), head_selector=...)`; for
-example, freeze the patch embedding in stage 2:
+this with `mxt.lpft(stage1=..., stage2=..., stage2_labels=..., stage1_policy=mxt.StagePolicy(...), head_selector=...)`;
+for example, freeze the patch embedding in stage 2:
 
 ```python
-recipe = mxft.lpft(
-    stage2=mxft.TrainableSpec(mode="full", freeze=mxft.TargetSpec(tags_any=("embedding.patch",))),
-    stage2_labels=mxft.LLRDConfig(decay=0.65),
+recipe = mxt.lpft(
+    stage2=mxt.TrainableSpec(mode="full", freeze=mxt.TargetSpec(tags_any=("embedding.patch",))),
+    stage2_labels=mxt.LLRDConfig(decay=0.65),
 )
 stage2 = recipe.prepare_stage2(base_model=model, stage1_model=trained_stage1)
 ```
@@ -102,7 +101,7 @@ Stage 2 usually runs at a lower learning rate than stage 1; choosing it is up to
 `recipe.stage1_plan(model).combine()` equals `recipe.prepare_stage1(model).model`. `recipe.stage2_plan(model)` builds a
 stage-2 plan on a model whose head you already transferred or replaced yourself. With `preserve_trained_head=False`,
 `prepare_stage2` and `stage2_plan` raise `ValueError`: reset or replace the head on the model explicitly before building
-the stage-2 plan. `mxft.prepare_lpft_stage1_model` and `mxft.prepare_lpft_stage2_model` expose the two model
+the stage-2 plan. `mxt.prepare_lpft_stage1_model` and `mxt.prepare_lpft_stage2_model` expose the two model
 transformations on their own.
 
-To run stage 1 as a probe on cached features, see the [linear probe guide](../how-to/finetuning/linear-probe.md).
+To run stage 1 as a probe on cached features, see the [linear probe guide](../how-to/training/linear-probe.md).

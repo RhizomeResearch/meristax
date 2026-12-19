@@ -8,12 +8,12 @@ is versioned; it does not imply that every research model is suitable for produc
 The following are covered by the v3 compatibility contract:
 
 - documented, non-underscore exports from `meristax.core`, `meristax.vision`, `meristax.language`, `meristax.audio`,
-  `meristax.multimodal`, `meristax.tabular`, `meristax.finetune`, `meristax.quantize`, `meristax.onnx`,
+  `meristax.multimodal`, `meristax.tabular`, `meristax.training`, `meristax.quantize`, `meristax.onnx`,
   `meristax.serialization`, and `meristax.conversion`;
 - public constructor and call signatures, including keyword names;
 - documented tensor shapes, axis conventions, output dtypes, explicit PRNG-key behavior, and Equinox PyTree structure;
 - model-checkpoint format `meristax.checkpoint` version 1 (`config.json` beside named `safetensors` files), fine-tuning
-  bundle format `meristax.finetune.bundle` version 1, and calibration format `meristax.finetune.calibration` version 1;
+  bundle format `meristax.training.bundle` version 1, and calibration format `meristax.training.calibration` version 1;
 - the commit and file digests each release pins for its published checkpoints.
 
 Backward-incompatible changes to that surface require a new major release. Features may be deprecated in a minor release
@@ -59,7 +59,7 @@ A model checkpoint is a directory holding `config.json` (format `meristax.checkp
 GiB, plus `state.safetensors` for models with `eqx.nn.State`. Tensors are named by their PyTree path, so a checkpoint
 stays loadable as long as the model keeps the paths and shapes of its arrays; the `model_signature` digest covers
 exactly those names and shapes. Fine-tuning bundles and calibration artifacts use the same layout with their own
-documents (`meristax.finetune.bundle` and `meristax.finetune.calibration`, version 1), which record the SHA-256 of every
+documents (`meristax.training.bundle` and `meristax.training.calibration`, version 1), which record the SHA-256 of every
 tensor file. Readers validate the documents and every `safetensors` header against `CheckpointLimits` and the template
 before reading any tensor. Saves are byte-identical for the same model, metadata, and Meristax/JAX/Equinox versions.
 

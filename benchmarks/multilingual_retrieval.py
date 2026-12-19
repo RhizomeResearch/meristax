@@ -22,7 +22,7 @@ from time import perf_counter
 from typing import Any
 
 import auxinax as ax
-import auxinax.finetune as axft
+import auxinax.training as axt
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -30,13 +30,13 @@ import lignax
 import numpy as np
 from auxinax.optim.codecs import EncodedStateLeaf
 from benchmarks.ptq_comparison import normalize
-from examples.finetuning.quantized_retrieval import distillation_terms
+from examples.training.quantized_retrieval import distillation_terms
 from models import embeddinggemma2 as eg
 from safetensors import safe_open
 
 import meristax
-import meristax.finetune as mxft
 import meristax.quantize as mxq
+import meristax.training as mxt
 from meristax._io import sha256_file
 from meristax.core.ops import softmax_cross_entropy_with_integer_labels
 from meristax.multimodal.preprocessing import (
@@ -177,31 +177,31 @@ def loss(m, state, key, ids, features):
 
 
 def adapt(base, train, targets, path):
-    m = mxft.apply_lora(
+    m = mxt.apply_lora(
         base,
-        mxft.LoRAConfig(
-            target=mxft.TargetSpec(include=("text_model.embedding_projection",)),
+        mxt.LoRAConfig(
+            target=mxt.TargetSpec(include=("text_model.embedding_projection",)),
             rank=8,
             alpha=16.0,
         ),
         key=jax.random.key(42),
     )
-    spec = mxft.TrainableSpec(mode="peft", method_name="lora", train_head=False)
-    plan = mxft.prepare_finetune(m, trainable=spec, labels=mxft.LLRDConfig(decay=1.0))
-    bundle = axft.adamw_from_plan(
+    spec = mxt.TrainableSpec(mode="peft", method_name="lora", train_head=False)
+    plan = mxt.prepare_training(m, trainable=spec, labels=mxt.LLRDConfig(decay=1.0))
+    bundle = axt.adamw_from_plan(
         plan,
         total_steps=len(train) // BATCH,
         schedule="constant",
         base_lr=0.001,
-        state_quantization=axft.StateQuantizationConfig(
+        state_quantization=axt.StateQuantizationConfig(
             enabled=True, codec=ax.CompandedCodec()
         ),
     )
     params = plan.trainable
     if {leaf.dtype for leaf in jax.tree.leaves(params)} != {jnp.dtype(jnp.bfloat16)}:
         raise ValueError("Both LoRA factors must be BF16.")
-    state = jax.block_until_ready(axft.init_finetune_step_state(bundle, params))
-    step = eqx.filter_jit(axft.make_finetune_update_step(loss, bundle))
+    state = jax.block_until_ready(axt.init_train_state(bundle, params))
+    step = eqx.filter_jit(axt.make_train_step(loss, bundle))
     times = []
     for order in np.random.default_rng(42).permutation(len(train)).reshape(-1, BATCH):
         ids = np.concatenate(train[order].transpose(1, 0, 2))
@@ -228,8 +228,8 @@ def adapt(base, train, targets, path):
     if sorted(x.role for x in moments) != ["mu", "mu", "nu", "nu"]:
         raise ValueError("Both LoRA factors must have compressed moments.")
     model = plan.combine(params)
-    mxft.save_delta(model, path, base_model=base, spec=spec)
-    restored = mxft.load_delta(base, path)
+    mxt.save_delta(model, path, base_model=base, spec=spec)
+    restored = mxt.load_delta(base, path)
     np.testing.assert_array_equal(
         encode(restored, ids[:BATCH])[-1], encode(model, ids[:BATCH])[-1]
     )

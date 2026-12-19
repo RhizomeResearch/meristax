@@ -25,7 +25,7 @@ from meristax.vision.layers.posemb import (
 )
 
 # MODEL_CASES covers every registered built-in family; that completeness is
-# enforced by tests/finetune/test_feature_spec_model_coverage.py.
+# enforced by tests/training/test_feature_spec_model_coverage.py.
 
 
 @pytest.mark.parametrize("variant", ["plain", "vmap", "where"])

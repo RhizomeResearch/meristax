@@ -13,8 +13,8 @@ import numpy as np
 import pytest
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
-import meristax.finetune as mxft
 import meristax.quantize as mxq
+import meristax.training as mxt
 from meristax.core.layers import ComputeLinear
 from meristax.core.layers._apply import _apply_linear, _apply_module_last_dim
 
@@ -44,8 +44,8 @@ def _gpu_caps() -> lc.Capabilities:
 
 
 class _MLPBlock(eqx.Module):
-    fc1: eqx.nn.Linear | ComputeLinear | mxft.DoRALinear
-    fc2: eqx.nn.Linear | ComputeLinear | mxft.DoRALinear
+    fc1: eqx.nn.Linear | ComputeLinear | mxt.DoRALinear
+    fc2: eqx.nn.Linear | ComputeLinear | mxt.DoRALinear
 
     def __call__(
         self,
@@ -222,7 +222,7 @@ def test_gpu_blackwell_qarray_qdora_and_explicit_auto_axes_scaled_matmul() -> No
         backend="native",
         require_hardware=True,
     )
-    qdora = mxft.DoRALinear(
+    qdora = mxt.DoRALinear(
         q_comp,
         rank=8,
         alpha=16.0,
@@ -370,7 +370,7 @@ def test_gpu_compiled_memory_analysis_coalesced_wgrad_and_qdora_remat() -> None:
                 backend="native",
                 require_hardware=True,
             )
-            d1 = mxft.DoRALinear(
+            d1 = mxt.DoRALinear(
                 q1,
                 rank=8,
                 alpha=16.0,
@@ -382,7 +382,7 @@ def test_gpu_compiled_memory_analysis_coalesced_wgrad_and_qdora_remat() -> None:
                 mergeable=True,
                 key=jr.PRNGKey(60 + 2 * i),
             )
-            d2 = mxft.DoRALinear(
+            d2 = mxt.DoRALinear(
                 q2,
                 rank=8,
                 alpha=16.0,

@@ -1,14 +1,14 @@
 # Fine-Tuning Tutorial
 
 This page walks through one complete fine-tuning run: take a vision backbone, attach a new classification head, add LoRA
-adapters, build a `FineTunePlan`, train it with an Optax optimizer that honors the plan's per-group learning rates, then
+adapters, build a `TrainingPlan`, train it with an Optax optimizer that honors the plan's per-group learning rates, then
 evaluate, save only the trained delta, and merge the adapters for deployment. Every step is shown; nothing happens
 off-page. The model is a tiny random-initialized `VisionTransformer` and the data is synthetic, so the page runs offline
 on a CPU in seconds. Swap in a pretrained backbone and a real data pipeline to use it for real work.
 
 Meristax provides the model-side pieces (adapters, plans, labels, deltas, merging); it ships no optimizer or training
-loop. The optimizer here is Optax (`pip install optax`). [Auxinax](../how-to/finetuning/with-auxinax.md) compiles the
-same plan into a grouped optimizer for you.
+loop. The optimizer here is Optax (`pip install optax`). [Auxinax](../how-to/training/with-auxinax.md) compiles the same
+plan into a grouped optimizer for you.
 
 ## 1. Build a backbone and attach a head
 
@@ -17,8 +17,8 @@ Meristax models process one unbatched example. A `VisionTransformer` takes a `fl
 `key: PRNGKeyArray | None` and `inference: bool`: training calls pass a key with `inference=False`, evaluation calls
 pass `inference=True` and need no key. `jax.vmap` adds the batch axis.
 
-The backbone below has no classifier (`num_classes=0`, so its head is an identity). `mxft.replace_head` installs a new
-`mxft.LinearHead` from the backbone's 32-dimensional pooled features to 4 classes:
+The backbone below has no classifier (`num_classes=0`, so its head is an identity). `mxt.replace_head` installs a new
+`mxt.LinearHead` from the backbone's 32-dimensional pooled features to 4 classes:
 
 ```python
 import equinox as eqx
@@ -26,7 +26,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 
 backbone_key, head_key, lora_key, data_key, train_key = jr.split(jr.PRNGKey(0), 5)
@@ -42,7 +42,7 @@ backbone = mxvm.VisionTransformer(
     num_classes=0,
     key=backbone_key,
 )
-model = mxft.replace_head(backbone, mxft.LinearHead(32, 4, key=head_key))
+model = mxt.replace_head(backbone, mxt.LinearHead(32, 4, key=head_key))
 
 image = jnp.zeros((3, 32, 32))
 print(model(image, inference=True).shape)  # (4,)
@@ -55,42 +55,42 @@ With pretrained weights, the same two calls start from a real checkpoint. DINOv2
 For a 224-pixel input set `dynamic_img_size=True` and replace the head with a newly initialized `LinearHead(384, 10)`.
 
 Pretrained factories return the model with `eqx.nn.inference_mode(model, True)` applied; the explicit `inference=False`
-used in the training step below still enables dropout and stochastic depth. [Heads](../how-to/finetuning/heads.md)
-covers the other heads (MLP, attention pooling, multi-label, dense) and `replace_head` options.
+used in the training step below still enables dropout and stochastic depth. [Heads](../how-to/training/heads.md) covers
+the other heads (MLP, attention pooling, multi-label, dense) and `replace_head` options.
 
 ## 2. Add LoRA adapters
 
-`mxft.apply_lora` wraps the linear layers that a `TargetSpec` selects with low-rank factors `lora_A` (rank x in) and
+`mxt.apply_lora` wraps the linear layers that a `TargetSpec` selects with low-rank factors `lora_A` (rank x in) and
 `lora_B` (out x rank). `B` starts at zero, so the wrapped model computes exactly what the base model computes until
 training moves it. Here LoRA targets the attention projections by their canonical tags:
 
 ```python
-lora_config = mxft.LoRAConfig(
+lora_config = mxt.LoRAConfig(
     rank=4,
     alpha=8.0,
-    target=mxft.TargetSpec(tags_any=("attention.qkv", "attention.proj")),
+    target=mxt.TargetSpec(tags_any=("attention.qkv", "attention.proj")),
 )
-lora_model = mxft.apply_lora(model, lora_config, key=lora_key)
+lora_model = mxt.apply_lora(model, lora_config, key=lora_key)
 
 print(type(lora_model.blocks[0].blocks[0].attn.proj).__name__)  # LoRALinear
 print(jnp.allclose(lora_model(image, inference=True), model(image, inference=True)))  # True
 ```
 
-[LoRA](../how-to/finetuning/lora.md) covers ranks, scaling, dropout, and merging in detail,
-[PEFT methods](../how-to/finetuning/peft-methods.md) lists the other adapter families (DoRA, IA3, VeRA, adapters,
-prompts), and [Selectors](../how-to/finetuning/selectors.md) explains `TargetSpec`.
+[LoRA](../how-to/training/lora.md) covers ranks, scaling, dropout, and merging in detail,
+[PEFT methods](../how-to/training/peft-methods.md) lists the other adapter families (DoRA, IA3, VeRA, adapters,
+prompts), and [Selectors](../how-to/training/selectors.md) explains `TargetSpec`.
 
 ## 3. Prepare the plan
 
-`mxft.prepare_finetune` decides which leaves train and labels them for the optimizer. `TrainableSpec(mode="peft")`
-trains the PEFT leaves (`method_name="lora"` restricts it to LoRA) and, with `train_head=True` (the default), the new
-head. Everything else is frozen. `LLRDConfig` adds layer-wise learning-rate decay: block `i` of `n` gets a multiplier of
-`decay ** (n - 1 - i)` (see [LLRD](../how-to/finetuning/llrd.md)), and biases, norms, and other vectors land in
+`mxt.prepare_training` decides which leaves train and labels them for the optimizer. `TrainableSpec(mode="peft")` trains
+the PEFT leaves (`method_name="lora"` restricts it to LoRA) and, with `train_head=True` (the default), the new head.
+Everything else is frozen. `LLRDConfig` adds layer-wise learning-rate decay: block `i` of `n` gets a multiplier of
+`decay ** (n - 1 - i)` (see [LLRD](../how-to/training/llrd.md)), and biases, norms, and other vectors land in
 `*_no_decay` groups:
 
 ```python
-spec = mxft.TrainableSpec(mode="peft", method_name="lora", train_head=True)
-plan = mxft.prepare_finetune(lora_model, trainable=spec, labels=mxft.LLRDConfig(decay=0.8))
+spec = mxt.TrainableSpec(mode="peft", method_name="lora", train_head=True)
+plan = mxt.prepare_training(lora_model, trainable=spec, labels=mxt.LLRDConfig(decay=0.8))
 ```
 
 The plan holds two complementary trees: `plan.trainable` has the trained leaves and `None` elsewhere, `plan.frozen` the
@@ -152,7 +152,7 @@ opt_state = optimizer.init(plan.trainable)
 ```
 
 The optimizer state covers only the trained leaves: frozen leaves are `None` in `plan.trainable` and get no moments.
-[Optax integration](../how-to/finetuning/with-optax.md) covers this construction, gradient accumulation, and training
+[Optax integration](../how-to/training/with-optax.md) covers this construction, gradient accumulation, and training
 without a plan.
 
 ## 5. Train
@@ -218,7 +218,7 @@ print(f"accuracy after:  {float(accuracy(finetuned, images, labels)):.2f}")
 
 ## 7. Save and reload the delta
 
-The base backbone stays unchanged, so the run's result is the LoRA factors plus the new head. `mxft.save_delta` writes
+The base backbone stays unchanged, so the run's result is the LoRA factors plus the new head. `mxt.save_delta` writes
 them to a bundle directory (`adapter_config.json` beside the arrays in `adapter_model.safetensors`) and returns the
 `FineTuneBundle` it wrote. Pass `base_model=model`, the model before LoRA was applied, and `spec=spec`, the
 `TrainableSpec` used for the plan: with both, the bundle also records the trained head as a difference from the base,
@@ -227,24 +227,24 @@ saving raises `ValueError` naming the trained head leaves instead of writing a b
 no `base_model`, or with neither, saving raises `ValueError` too.
 
 ```python docs-test:requires=optax
-bundle = mxft.save_delta(finetuned, "adapter", base_model=model, spec=spec, method="lora")
+bundle = mxt.save_delta(finetuned, "adapter", base_model=model, spec=spec, method="lora")
 print([entry["path"] for entry in bundle.delta_tree["entries"]])  # ['head.linear.bias', 'head.linear.weight']
 
-restored = mxft.load_delta(model, "adapter")
+restored = mxt.load_delta(model, "adapter")
 print(jnp.allclose(restored(image, inference=True), finetuned(image, inference=True), atol=1e-5))  # True
 ```
 
 `load_delta(base_model, path)` rebuilds the LoRA wrappers on the base and applies the stored head delta.
-[Serialization](../how-to/finetuning/serialization.md) covers bundle metadata, checkpoint limits, and the other delta
+[Serialization](../how-to/training/serialization.md) covers bundle metadata, checkpoint limits, and the other delta
 methods.
 
 ## 8. Merge for deployment
 
-`mxft.merge_peft` folds every mergeable adapter into its base layer and removes the wrappers, so the deployed model has
+`mxt.merge_peft` folds every mergeable adapter into its base layer and removes the wrappers, so the deployed model has
 the original architecture and no adapter overhead:
 
 ```python docs-test:requires=optax
-deployed = mxft.merge_peft(finetuned)
+deployed = mxt.merge_peft(finetuned)
 print(type(deployed.blocks[0].blocks[0].attn.qkv).__name__)  # Linear
 print(jnp.allclose(deployed(image, inference=True), finetuned(image, inference=True), atol=1e-5))  # True
 ```
@@ -254,13 +254,13 @@ checkpoint with `meristax.serialization.save_model` (see [Checkpoints](../how-to
 
 ## Next steps
 
-- [LoRA](../how-to/finetuning/lora.md) and [PEFT methods](../how-to/finetuning/peft-methods.md): other adapters, rank
-  masks, DoRA, and merging rules.
-- [LLRD](../how-to/finetuning/llrd.md): depth multipliers, embedding and head rates, and no-decay tags.
-- [Heads](../how-to/finetuning/heads.md): head types, pooling, and head replacement.
-- [Optax integration](../how-to/finetuning/with-optax.md): per-label transforms, clipping, accumulation, and plan-free
+- [LoRA](../how-to/training/lora.md) and [PEFT methods](../how-to/training/peft-methods.md): other adapters, rank masks,
+  DoRA, and merging rules.
+- [LLRD](../how-to/training/llrd.md): depth multipliers, embedding and head rates, and no-decay tags.
+- [Heads](../how-to/training/heads.md): head types, pooling, and head replacement.
+- [Optax integration](../how-to/training/with-optax.md): per-label transforms, clipping, accumulation, and plan-free
   training.
-- [Auxinax integration](../how-to/finetuning/with-auxinax.md): compile the plan into a grouped optimizer with schedules,
+- [Auxinax integration](../how-to/training/with-auxinax.md): compile the plan into a grouped optimizer with schedules,
   LoRA+, SAM, AdaLoRA, and optimizer-state checkpoints.
-- [Serialization](../how-to/finetuning/serialization.md): delta bundles, metadata, and loading limits.
-- [Recipes](../how-to/finetuning/recipes.md): presets such as `lora_transformer`, `full_ft_llrd`, and LP-FT.
+- [Serialization](../how-to/training/serialization.md): delta bundles, metadata, and loading limits.
+- [Recipes](../how-to/training/recipes.md): presets such as `lora_transformer`, `full_ft_llrd`, and LP-FT.

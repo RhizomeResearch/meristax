@@ -9,13 +9,13 @@ ______________________________________________________________________
 ## Overview
 
 This specification integrates `lignax` (`v0.3.0`) into `meristax` (`v3.0.0`, JAX and Equinox multimodal models across
-vision, language, audio, tabular, and time-series) and aligns Meristax's parameter metadata and fine-tuning plans with
+vision, language, audio, tabular, and time-series) and aligns Meristax's parameter metadata and training plans with
 `auxinax` (`v3.0.0`, Meristax's companion optimizer and training-step library). In `lignax`, `QSpec` describes a
 quantization format and range rule, `QuantPlan` defines path and module targeting rules, `PlanManifest` records the
 concrete per-path encodings extracted from a converted model, `QArray` stores frozen quantized tensors (`values`,
 `scale`, optional `zero_point`, and optional second-level `global_scale`), and `FakeQuantized` pairs a trainable
 floating-point master weight with a `LearnedQuantizer` or `StaticQuantizer` for quantization-aware training (QAT).
-Throughout this document, `mxq` denotes `meristax.quantize` and `mxft` denotes `meristax.finetune`.
+Throughout this document, `mxq` denotes `meristax.quantize` and `mxt` denotes `meristax.training`.
 
 The design connects five parts of the training and deployment workflow.
 
@@ -68,7 +68,7 @@ concrete failures:
     `update_ema_model`, and `mixout_tree` to silently update, mix, or upcast frozen tensors.
   - Learned quantizer parameters (`LearnedQuantizer.raw_scale` for learned step-size quantization, LSQ, plus
     `raw_zero_point` for asymmetric LSQ+) received weight decay unless tagged as no-decay. Sharing one optimizer group
-    label between `raw_scale` and `raw_zero_point` caused group-tag intersection in `meristax.finetune.labels` to drop
+    label between `raw_scale` and `raw_zero_point` caused group-tag intersection in `meristax.training.labels` to drop
     both `"quant.scale"` and `"quant.zero_point"` before `auxinax` compiled its routing rules, while grouping
     `FakeQuantized.weight` with unquantized float heads and embeddings prevented ParetoQ zero-decay rules from targeting
     only quantized latents.
@@ -80,7 +80,7 @@ concrete failures:
     `FakeQuantized`, while DoRA's factored norm path upcast the full base weight matrix to FP32 during BF16 forward
     passes.
   - `PiSSAConfig` silently fell back to Kaiming initialization on quantized weights; PEFT fold/unmerge routines and all
-    12 `meristax.finetune.merging` soup functions lacked quantized `ValueError` guards.
+    12 `meristax.training.merging` soup functions lacked quantized `ValueError` guards.
   - Physical array counting over-counted unpacked `QArray` models (counting scale/zero-point tensors), broke
     `TrainableReport` conservation on integer `QArray.values` and FP8 tensors, and omitted quantization encodings from
     plan fingerprints and adapter lineage.
@@ -103,8 +103,8 @@ concrete failures:
 - **Core packaging without import-time regression:**
   - Depend on `lignax>=0.3.0,<0.4.0` in `pyproject.toml` `[project.dependencies]`. Keep top-level `import meristax` and
     pure-float `meristax.core` imports free of eager `lignax` loading.
-  - Preserve a strict one-way package import DAG: `meristax.serialization` never imports `meristax.finetune`,
-    `meristax.finetune` never imports `meristax.quantize`, and `meristax.quantize` imports `meristax.finetune` helpers
+  - Preserve a strict one-way package import DAG: `meristax.serialization` never imports `meristax.training`,
+    `meristax.training` never imports `meristax.quantize`, and `meristax.quantize` imports `meristax.training` helpers
     lazily inside functions.
 - **Stateless lazy tagging, disjoint LLRD optimizer routing, and scale-only QAT:**
   - Delegate tag lookup for Lignax PyTree nodes lazily and race-free to `lignax.leaf_roles(node)` without mutable global
@@ -117,7 +117,7 @@ concrete failures:
     `quant_zero_point`, `quant_latent`, unquantized float `weight`, and `bias`/`norm` `no_decay`) alongside PEFT adapter
     groups, prioritizing `"quant.scale"` and `"quant.zero_point"` ahead of PEFT tags so learned quantizer scales never
     lose their tags during group merging.
-  - Ship `mxft.quant_scales_trainable_spec(*, train_head=False, train_norm=False, train_bias=False)` for EfficientQAT
+  - Ship `mxt.quant_scales_trainable_spec(*, train_head=False, train_norm=False, train_bias=False)` for EfficientQAT
     E2E-QP alongside orthogonal `TrainableSpec.train_quant_scales: bool = False` for hybrid PEFT + learned scales.
 - **PEFT compatibility over quantized weights, QDoRA, single-GPU 7B LoftQ, accounting conservation, and lineage:**
   - Support all 13 PEFT methods (LoRA, RsLoRA, LoRA-FA, RandLoRA, FourierFT, AdaLoRA, DoRA/QDoRA, IA3, VeRA, ScaleShift,
@@ -130,7 +130,7 @@ concrete failures:
     at a time. Compare FP32 full-SVD reconstructions with the `huggingface/peft` `loftq_init` fixture.
   - Fail fast with `ValueError` (never `TypeError`) on PiSSA initialization, quantized adapter merging/unmerging (while
     keeping the unmerge check inside `strip_lora` a no-op on unmerged wrappers and preserving dense 4D `Conv` / 1D norm
-    ScaleShift merges), `merge_peft`, and all 12 `meristax.finetune.merging` routines so `prepare_finetune` sets
+    ScaleShift merges), `merge_peft`, and all 12 `meristax.training.merging` routines so `prepare_training` sets
     `TrainableReport.mergeable = False`.
   - Maintain `trainable_params + sum(frozen_by_label.values()) == total_params` and quantization-aware `model_signature`
     / `plan_fingerprint` in `TrainableReport`, canonicalize sub-byte `QArray` values in PyTree hashing (keeping float
@@ -157,13 +157,13 @@ concrete failures:
     support float and pre-quantized targets under `strict=False` and atomic quantized head preservation under
     `ignore_mismatched_head=True`, expose `CheckpointInfo.quantization` (validating headers even when `model=None`), and
     reject active training weights or learned quantizers, 0D sub-byte `QArray`, packed arrays outside eligible lookups
-    and quantized models holding any PEFT wrapper in `save_model` without importing `meristax.finetune`.
+    and quantized models holding any PEFT wrapper in `save_model` without importing `meristax.training`.
 - **Core `meristax.quantize` entry points and offline CI verification.**
   - Export `apply_loftq`, `call_resolved`, and `weight_plan` from `meristax.quantize`, delegating Equinox-independent
     presets, plan audits, byte accounting, compute-dtype switching, host codecs, and prefix-aware resolution to
     `lignax v0.3.0`.
-  - Run all quantization tests offline across the existing `finetune` and `other` CI shards (`tests/ci_shards.py`, \<4
-    GB per `pytest-xdist` worker) and keep `docs/reference/api/finetuning/` API reference synced.
+  - Run all quantization tests offline across the existing `training` and `other` CI shards (`tests/ci_shards.py`, \<4
+    GB per `pytest-xdist` worker) and keep `docs/reference/api/training/` API reference synced.
 
 ## Non-Goals
 
@@ -204,12 +204,12 @@ All five design questions were resolved prior to implementation:
   [Technical Plan §1](#1-cross-library-packaging-and-one-way-import-dag) and
   [Alternative E](#alternative-e-hosting-nf4_spec-model_nbytes-rule_from_target-and-preset-plan-wrappers-in-meristaxquantize).
 - **Question 3 (Resolved — Scale-only E2E-QP selection):** Expose
-  `mxft.quant_scales_trainable_spec(*, train_head=False, ...)` (mirroring `bitfit_trainable_spec`) plus orthogonal
+  `mxt.quant_scales_trainable_spec(*, train_head=False, ...)` (mirroring `bitfit_trainable_spec`) plus orthogonal
   `TrainableSpec.train_quant_scales: bool = False`. See
   [Technical Plan §2](#2-stateless-lazy-tag-delegation-disjoint-llrd-groups-and-scale-only-qat) and
   [Alternative F](#alternative-f-adding-modequant_scales-to-trainablemode).
 - **Question 4 (Resolved — Quantized PEFT save contract):** Reject PEFT wrappers in `save_model` via `_is_peft_wrapper`
-  class markers (without importing `meristax.finetune`) strictly when quantized nodes are present, saving quantized PEFT
+  class markers (without importing `meristax.training`) strictly when quantized nodes are present, saving quantized PEFT
   / LoftQ models as `(q_base via save_model after stripping adapters, adapter via save_delta)`. See
   [Technical Plan §5](#5-pure-numpy-host-streamed-packed-safetensors-checkpoints).
 - **Question 5 (Resolved — `config.json` versioning):** Keep `format_version = 1` (Meristax `3.0.0` is unreleased); omit
@@ -224,8 +224,8 @@ All five design questions were resolved prior to implementation:
 - **Given:** An engineer has a pretrained Meristax model (such as `dinov2_vits14_reg` or `convnext_tiny`) and wants to
   run 4-bit symmetric LSQ, asymmetric LSQ+, or zero-latent-decay ParetoQ QAT with `auxinax` (`v3.0.0`) and LLRD.
 - **When:** The engineer builds `plan = mxq.weight_plan(model, spec)`, wraps weights via
-  `qat_model = lignax.prepare(model, plan, compute_dtype=jnp.bfloat16)`, prepares a `FineTunePlan` with
-  `mxft.prepare_finetune(qat_model, ...)` and LLRD enabled, evaluates forward and loss passes inside
+  `qat_model = lignax.prepare(model, plan, compute_dtype=jnp.bfloat16)`, prepares a `TrainingPlan` with
+  `mxt.prepare_training(qat_model, ...)` and LLRD enabled, evaluates forward and loss passes inside
   `mxq.call_resolved(qat_model, lambda m: m(x, key=fwd_key), key=quant_key, checkpoint=True)`, and compiles the plan
   with `auxinax`.
 - **Then:**
@@ -244,7 +244,7 @@ All five design questions were resolved prior to implementation:
 - **Given** a model with unpacked integer `QArray` weights, single-level FP32 scales and a floating task head, a
   researcher wants to tune the dequantizer while keeping the integer codes and head fixed.
 - **When** the researcher calls `tuning = mxq.prepare_fixed_codes(converted)` and
-  `plan = mxft.prepare_finetune(tuning, trainable=mxft.quant_scales_trainable_spec())`, training uses
+  `plan = mxt.prepare_training(tuning, trainable=mxt.quant_scales_trainable_spec())`, training uses
   `mxq.call_resolved(plan.combine(params), loss_fn)`. Pass `train_zero_points=True` to `prepare_fixed_codes` to tune
   existing asymmetric offsets as well.
 - **Then** only `"quant.scale"` and any opted-in `"quant.zero_point"` leaves enter `plan.trainable` with no weight
@@ -259,10 +259,10 @@ parameters change. Use `lignax.convert` before `prepare_fixed_codes` for fixed-c
 
 - **Given:** An engineer has a single 24 GB GPU and loads or quantizes `dinov3_vit7b16_pretrain_lvd1689m` (40 blocks)
   into 4-bit NormalFloat (`lignax.presets.nf4`, block size 64, single-level FP32 scales, `compute_dtype=jnp.bfloat16`).
-- **When:** The engineer applies `mxft.apply_lora` or `mxft.apply_dora` (where `DoRAConfig.norm_impl="auto"` selects
-  `"factored"` automatically on quantized bases), prepares a fine-tuning plan with `mxft.prepare_finetune`, and
-  evaluates training losses inside `mxq.call_resolved(peft_model, loss_fn, checkpoint=True)` (including when composed
-  inside `mxft.LinearProbe` or `mxft.AttentionPoolingProbe`).
+- **When:** The engineer applies `mxt.apply_lora` or `mxt.apply_dora` (where `DoRAConfig.norm_impl="auto"` selects
+  `"factored"` automatically on quantized bases), prepares a training plan with `mxt.prepare_training`, and evaluates
+  training losses inside `mxq.call_resolved(peft_model, loss_fn, checkpoint=True)` (including when composed inside
+  `mxt.LinearProbe` or `mxt.AttentionPoolingProbe`).
 - **Then:**
   - The default LoRA and DoRA selectors match `attention.qkv` and `attention.proj` across all 40 blocks, including
     bias-free quantized QKV layers. Add MLP projections explicitly to adapt them as well.
@@ -282,8 +282,8 @@ parameters change. Use `lignax.convert` before `prepare_fixed_codes` for fixed-c
   (`num_iters=1` for a shared PTQ base, or `num_iters=5` for alternating low-bit recovery).
 - **When:** The researcher calls
   `loftq_model = mxq.apply_loftq(float_model, plan, lora_config, num_iters=T, device=gpu_device, key=key)`, fine-tunes
-  the adapter, extracts `q_base = mxft.strip_lora(trained)`, saves `q_base` with `save_model` (required when `T >= 2`),
-  and saves the adapter delta with `mxft.save_delta(trained, delta_dir, base_model=q_base)`. Omitting `base_model`
+  the adapter, extracts `q_base = mxt.strip_lora(trained)`, saves `q_base` with `save_model` (required when `T >= 2`),
+  and saves the adapter delta with `mxt.save_delta(trained, delta_dir, base_model=q_base)`. Omitting `base_model`
   requires a training plan or `TrainableSpec` selecting only adapters.
 - **Then:**
   - `apply_loftq` streams one matrix at a time onto `gpu_device` for quantization and FP32 SVD. It moves the other
@@ -291,7 +291,7 @@ parameters change. Use `lignax.convert` before `prepare_fixed_codes` for fixed-c
   - Under `svd="full"`, check decoded weights and effective deltas `s * B @ A` against the PEFT fixture. With
     `alpha == rank` and ordinary LoRA scaling, the factors also agree after aligning singular-vector signs.
   - `strip_lora` returns the unmerged quantized base. `save_delta` records its quantization structure and
-    `mxft.load_delta` accepts changes to `QArray.compute_dtype`. An incompatible quantization structure fails before
+    `mxt.load_delta` accepts changes to `QArray.compute_dtype`. An incompatible quantization structure fails before
     codec application. Supply `base_model=q_base` at save time to bind the adapter to the exact base values as well.
 
 ### CUJ 5: Host-Streamed Packed `safetensors` Save, Multi-GPU Sharded Reload, and `dtype=` Compute Casting
@@ -315,9 +315,9 @@ parameters change. Use `lignax.convert` before `prepare_fixed_codes` for fixed-c
 
 - **Given:** A user holds a `QArray` model, a `QArray` + PEFT model, a packed dense `QArray(packed=True)` model or an
   unconverted `FakeQuantized` model.
-- **When:** The user invokes `mxft.extract_features` / `AttentionPoolingProbe` directly outside `mxq.call_resolved`;
+- **When:** The user invokes `mxt.extract_features` / `AttentionPoolingProbe` directly outside `mxq.call_resolved`;
   passes `PiSSAConfig` / `init="pissa"` to `apply_lora`; calls `merge_peft`, per-method merges, or any
-  `meristax.finetune.merging` soup function; or passes packed dense `QArray(packed=True)`, unconverted `FakeQuantized`,
+  `meristax.training.merging` soup function; or passes packed dense `QArray(packed=True)`, unconverted `FakeQuantized`,
   a 0D sub-byte `QArray`, or a quantized model with PEFT wrappers to `save_model`.
 - **Then:** Unwrapped `extract_features` / `AttentionPoolingProbe` calls raise `TypeError` naming `mxq.call_resolved`,
   and every invalid initialization, merge, soup, packed-input, or checkpoint call raises `ValueError` naming the
@@ -367,11 +367,11 @@ module invariants implementing this design. This specification does not repeat t
   and attribute access on temporary resolution wrappers.
 - [src/meristax/quantize/EGM.md](../../src/meristax/quantize/EGM.md) covers `weight_plan`, `call_resolved`,
   `prepare_fixed_codes`, `freeze_codes`, `apply_loftq` and the resolution wrappers.
-- [src/meristax/finetune/EGM.md](../../src/meristax/finetune/EGM.md): disjoint LLRD optimizer labels,
+- [src/meristax/training/EGM.md](../../src/meristax/training/EGM.md): disjoint LLRD optimizer labels,
   `quant_scales_trainable_spec` / `TrainableSpec.train_quant_scales`, `TrainableReport` accounting conservation,
   `mixout_tree` gating, `extract_features` / `AttentionPoolingProbe` guards, `merging` guards, and delta bundle
   `quantization_fingerprint` lineage.
-- [src/meristax/finetune/peft/EGM.md](../../src/meristax/finetune/peft/EGM.md): logical target discovery,
+- [src/meristax/training/peft/EGM.md](../../src/meristax/training/peft/EGM.md): logical target discovery,
   `_is_peft_wrapper` / `_reads_base_weight` class markers, QDoRA auto-factored numerics and remat tags, dense-weight
   merge/PiSSA guards, and canonical quantized PyTree hashing.
 - [src/meristax/vision/EGM.md](../../src/meristax/vision/EGM.md),
@@ -384,7 +384,7 @@ End-to-end quantized training and deployment lifecycle:
 ```text
 float model ─► mxq.weight_plan(model, spec) ─► lignax.QuantPlan
                     │
-                    ├── QAT: lignax.prepare ─► FakeQuantized ─► mxft.prepare_finetune ─► Auxinax
+                    ├── QAT: lignax.prepare ─► FakeQuantized ─► mxt.prepare_training ─► Auxinax
                     │         └─ mxq.call_resolved(..., checkpoint=True) ─► lignax.convert ─► QArray
                     │
                     ├── Fixed-code tuning: integer QArray ─► mxq.prepare_fixed_codes ─► scale-only plan
@@ -392,7 +392,7 @@ float model ─► mxq.weight_plan(model, spec) ─► lignax.QuantPlan
                     │
                     └── Adapters: quantize, then wrap (or initialize jointly with mxq.apply_loftq)
                               └─ mxq.call_resolved(..., checkpoint=True) ─► save bare base and adapter separately
-                                       └─ meristax.from_pretrained + mxft.load_delta
+                                       └─ meristax.from_pretrained + mxt.load_delta
 ```
 
 ### 1. Cross-Library Packaging and One-Way Import DAG
@@ -418,15 +418,15 @@ tree.
 ```text
 meristax.quantize (mxq, explicitly imported)
   ├──► lignax
-  ├──(lazy)──► meristax.finetune.peft.{_common, _compat, lora}
+  ├──(lazy)──► meristax.training.peft.{_common, _compat, lora}
   ├──(lazy)──► meristax.serialization (compare_ptq)
   └──► meristax.core._quantize ──(lazy)──► lignax
 
-meristax.finetune.*
+meristax.training.*
   └──► meristax.core.{parameters, tags, _quantize}          (NEVER imports quantize)
 
 meristax.serialization / _safetensors / _hub / utils
-  └──► meristax.core.{paths, tags, _quantize}               (NEVER imports finetune)
+  └──► meristax.core.{paths, tags, _quantize}               (NEVER imports training)
 
 meristax.vision.{_encoder_identity, layers.attention, models.sam3.detector}
   └──► meristax.core._quantize                              (2 introspection hooks + digest)
@@ -456,10 +456,10 @@ pure-float models—delegating matching nodes to `lignax.leaf_roles(node)`:
   `frozen_by_label` buckets in E2E-QP). Group labeling partitions non-PEFT leaves into **five disjoint families**—
   `quant_scale`, `quant_zero_point`, `quant_latent` (with structural location suffix for LLRD), unquantized float
   `weight`, and `bias`/`norm` `no_decay`—so group-tag intersection keeps `"quant.scale"`, `"quant.zero_point"`, and
-  `"quant.latent"` intact for `auxinax.finetune.compile_groups`.
+  `"quant.latent"` intact for `auxinax.training.compile_groups`.
 - **Quantizer-parameter selection.**
-  `mxft.quant_scales_trainable_spec(*, train_head=False, train_norm=False, train_bias=False)` isolates learned scales
-  and zero points. `TrainableSpec.train_quant_scales=True` adds them to a non-full, non-frozen selection, such as a PEFT
+  `mxt.quant_scales_trainable_spec(*, train_head=False, train_norm=False, train_bias=False)` isolates learned scales and
+  zero points. `TrainableSpec.train_quant_scales=True` adds them to a non-full, non-frozen selection, such as a PEFT
   plan. With `FakeQuantized` this still recomputes codes each forward pass.
 - **Fixed-code tuning.** For the end-to-end update in [EfficientQAT §3](https://arxiv.org/abs/2407.11062), start with
   unpacked converted integer weights, single-level FP32 scales and no compute wrappers. `mxq.prepare_fixed_codes`
@@ -474,7 +474,7 @@ pure-float models—delegating matching nodes to `lignax.leaf_roles(node)`:
 #### Teacher targets for recovery
 
 Keep teacher evaluation and replay in examples. The
-[classification example](../../examples/finetuning/quantized_recovery.py) caches stopped FP32 logits. For
+[classification example](../../examples/training/quantized_recovery.py) caches stopped FP32 logits. For
 [temperature distillation](https://arxiv.org/abs/1503.02531v1), divide both logit arrays by the same positive
 temperature `T` and multiply `softmax_cross_entropy_with_logit_targets` by `T²`. The example uses `T=1`. Recalibrate
 after the float warm-up, rebuild the trainable plan at an accepted-update boundary and restore optimizer state only for
@@ -482,7 +482,7 @@ compatible leaves. The prepared training model includes `LearnedQuantizer.base_s
 calibration values together with the trainable leaves and bind the complete model digest to the step checkpoint. Verify
 the resumed converted model against an uninterrupted copy.
 
-The [retrieval example](../../examples/finetuning/quantized_retrieval.py) compares a supervised student with live and
+The [retrieval example](../../examples/training/quantized_retrieval.py) compares a supervised student with live and
 cached teacher supervision, starting from the same packed NF4 lookup, BF16 adapter parameters and fresh AdamW state. It
 also tests the cached objective with the same projection quantized to NF4 and the lookup changed to INT8 or packed INT4,
 plus a BF16 control for both layers. The example uses companded moments and fixes the adapter initialization, mask and
@@ -728,7 +728,7 @@ eligible paths remain.
 | :--------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `lignax` (`v0.3.0`)                | `pack_values_host`, `unpack_values_host`, `validate_codes_host`, `presets.nf4`, `presets.make_nf4`, `tree_nbytes`, `with_compute_dtype`, `resolve(..., prefix="")` (+ `Or` exact-path index) | Pure-NumPy 64-byte aligned host packing and code validation, NF4 preset, byte accounting, compute-dtype switching, prefix-aware resolution, and $O(1)$ `Or` path matching. |
 | `meristax.quantize` (`mxq`)        | `weight_plan`, `call_resolved`, `prepare_fixed_codes`, `freeze_codes`, `apply_loftq`                                                                                                         | Model targeting, rematerialized execution, fixed-code tuning and streamed LoftQ initialization.                                                                            |
-| `meristax.finetune` (`mxft`)       | `quant_scales_trainable_spec`, `TrainableSpec.train_quant_scales`, `DoRAConfig.norm_impl="auto"`                                                                                             | E2E-QP scale-only selection, hybrid PEFT+scale training, and auto-factored QDoRA defaults.                                                                                 |
+| `meristax.training` (`mxt`)        | `quant_scales_trainable_spec`, `TrainableSpec.train_quant_scales`, `DoRAConfig.norm_impl="auto"`                                                                                             | E2E-QP scale-only selection, hybrid PEFT+scale training, and auto-factored QDoRA defaults.                                                                                 |
 | `meristax.serialization`           | Optional `config.json["quantization"]`, `CheckpointInfo.quantization`                                                                                                                        | Host-streamed packed `safetensors` checkpoint I/O with path-aware `dtype=` compute casting.                                                                                |
 | `meristax.core.{tags, parameters}` | `"quant.latent"`, `"quant.scale"`, `"quant.zero_point"`, `"quant.frozen"`; lazy `lignax.leaf_roles` delegation                                                                               | Canonical quantization tags and stateless parameter metadata synchronized with `auxinax` `01-quantization-routing-and-steps.md`.                                           |
 
@@ -788,7 +788,7 @@ eligible paths remain.
 - **Cons:** `TrainableSpec.train_head` defaults to `True`, which would silently sweep 20M+ head parameters (such as
   `Sam3.detector.head`) into `plan.trainable` during E2E-QP, and allows contradictory combinations such as
   `mode="quant_scales", train_quant_scales=False`.
-- **Reason for Rejection:** `mxft.quant_scales_trainable_spec(*, train_head=False, ...)` plus orthogonal
+- **Reason for Rejection:** `mxt.quant_scales_trainable_spec(*, train_head=False, ...)` plus orthogonal
   `TrainableSpec.train_quant_scales: bool = False` matches `bitfit_trainable_spec` and protects large heads by default.
 
 ### Alternative G: Device-Side `lignax.packing.pack_values` / `unpack_values` or Whole-Tree `pack_tree` Barriers
@@ -802,17 +802,17 @@ eligible paths remain.
 
 ### Alternative H: Shared `*_quant_params` Optimizer Label or Adding `"quant.latent"` to `DEFAULT_NO_DECAY_TAGS`
 
-- **Pros:** Fewer label branches in `meristax.finetune.labels`.
+- **Pros:** Fewer label branches in `meristax.training.labels`.
 - **Cons:** Group merging intersects tags across leaves sharing a label, so combining `raw_scale` and `raw_zero_point`
   drops both tags on asymmetric LSQ+ models; adding `"quant.latent"` to `DEFAULT_NO_DECAY_TAGS` disables weight decay on
   all standard QAT master weights instead of keeping ParetoQ zero-decay opt-in.
 - **Reason for Rejection:** Five disjoint LLRD-safe non-PEFT label families preserve every quantizer tag and keep
   standard QAT decay defaults intact.
 
-### Alternative I: Hosting LoftQ in `meristax.finetune.peft.lora` Without Host-to-Device Streaming
+### Alternative I: Hosting LoftQ in `meristax.training.peft.lora` Without Host-to-Device Streaming
 
 - **Pros:** Co-locates LoftQ with `apply_lora`.
-- **Cons.** Reverses the `quantize -> finetune` import direction and can keep the entire floating-point model resident
+- **Cons.** Reverses the `quantize -> training` import direction and can keep the entire floating-point model resident
   on the accelerator through initialization.
 - **Reason for Rejection.** `mxq.apply_loftq(..., device=...)` streams a CPU-loaded model through quantization and FP32
   SVD one matrix at a time.
@@ -844,7 +844,7 @@ eligible paths remain.
 - **Custom third-party wrappers omitting class markers:** A user-authored PEFT wrapper that reads `self.base.weight`
   without setting `_reads_base_weight = True` would hit an unresolved `QArray` under `checkpoint=True`; one omitting
   `_is_peft_wrapper = True` could bypass `save_model`'s quantized PEFT guard. *Mitigation:* Both class-marker contracts
-  are documented in [src/meristax/finetune/peft/EGM.md](../../src/meristax/finetune/peft/EGM.md) and
+  are documented in [src/meristax/training/peft/EGM.md](../../src/meristax/training/peft/EGM.md) and
   [docs/how-to/quantization.md](../how-to/quantization.md), and `QArray`'s `_NoDirectOpsMixin` fails fast with an
   explicit error rather than silently corrupting math.
 - **7B LoftQ memory and base identity.** Budget roughly 14 GB (BF16) to 27 GB (FP32) of host memory for source weights,
@@ -883,16 +883,16 @@ and norm computations. LoftQ needs space for a matrix and its solver workspace a
 `lignax.tree_nbytes` estimates the payload with `packed=True`, `False` or `None` for packed, unpacked or current
 storage. Actual device allocation depends on backend storage and compiler scheduling. Measure it on each target.
 
-- **Startup latency:** `import meristax` and pure-float model workflows (`prepare_finetune`, `apply_lora`, `save_model`,
+- **Startup latency:** `import meristax` and pure-float model workflows (`prepare_training`, `apply_lora`, `save_model`,
   `load_weights`, `count_params`, `extract_features`) never import `lignax` (verified by subprocess import tests).
 - **Rematerialization.** [Compiler tests](../../tests/quantize/test_call_resolved.py) compare temporary memory on 8- and
   16-layer synthetic stacks and check estimated FLOPs with and without rematerialization on QLoRA and QDoRA. Repeat with
   the target workload, timing cold compilation separately from synchronized steady-state throughput and capturing peak
   memory. Include nested resolution, odd dimensions and the DoRA cancellation fallback.
-- **Offline validation.** Run the relevant `finetune` and `other` [CI shards](../../tests/ci_shards.py) on synthetic
+- **Offline validation.** Run the relevant `training` and `other` [CI shards](../../tests/ci_shards.py) on synthetic
   models. Use tolerance-based comparisons for low-precision numerics and FP32 for the LoftQ reference fixture.
-  Cross-check gradients, deltas and serialized outputs with [LoRA tests](../../tests/finetune/test_lora.py),
-  [PiSSA tests](../../tests/finetune/test_pissa.py) and [PEFT method tests](../../tests/finetune/test_peft_methods.py).
+  Cross-check gradients, deltas and serialized outputs with [LoRA tests](../../tests/training/test_lora.py),
+  [PiSSA tests](../../tests/training/test_pissa.py) and [PEFT method tests](../../tests/training/test_peft_methods.py).
 
 ### Security, Validation, and Supply-Chain Integrity
 
@@ -916,7 +916,7 @@ storage. Actual device allocation depends on backend storage and compiler schedu
 - **Float compatibility.** Float checkpoints omit `config.json["quantization"]` and preserve the
   [pretrained checkpoint format](02-pretrained-weights.md). Keep legacy digest framing when the logical content and
   encoder metadata are unchanged.
-- **Documentation.** Regenerate the [fine-tuning API](../reference/api/finetuning/index.md) with
+- **Documentation.** Regenerate the [training API](../reference/api/training/index.md) with
   `uv run python docs/reference/generate_api_reference.py`. Run the
   [offline guide and example checks](../dev/testing.md#testing-the-guides) with their required dependencies. The
   generator verifies the published API signatures separately.

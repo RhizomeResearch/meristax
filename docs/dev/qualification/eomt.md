@@ -1,8 +1,8 @@
 # eomt qualification
 
-These supplemental checks use the setup in the [guide](../../how-to/finetuning/eomt.md). Run live examples with the
-opt-in test documented in [testing](../testing.md). Hardware, publication and external exporter procedures require
-separate qualification.
+These supplemental checks use the setup in the [guide](../../how-to/training/eomt.md). Run live examples with the opt-in
+test documented in [testing](../testing.md). Hardware, publication and external exporter procedures require separate
+qualification.
 
 ## Build a model
 

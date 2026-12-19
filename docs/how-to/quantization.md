@@ -53,7 +53,7 @@ import lignax
 import numpy as np
 
 import meristax
-import meristax.finetune as mxft
+import meristax.training as mxt
 import meristax.quantize as mxq
 import meristax.vision.models as mxvm
 from meristax.core.ops import softmax_cross_entropy_with_integer_labels
@@ -163,9 +163,9 @@ For a decision, predeclare `max_quality_drop` and one mode.
 
 After a decision, check `comparison.selected is not None` and call
 `comparison.load_selected(model, directory="vit_trials")`. This verifies the chosen files against the report. The
-[offline classifier](../../examples/finetuning/quantized_classifier.py) trains a head with Auxinax, sets a 20 KiB file
+[offline classifier](../../examples/training/quantized_classifier.py) trains a head with Auxinax, sets a 20 KiB file
 limit and a one-percentage-point accuracy margin, and runs an independent confirmation before reloading the winner. Run
-`python examples/finetuning/quantized_classifier.py OUTPUT` with a fresh directory.
+`python examples/training/quantized_classifier.py OUTPUT` with a fresh directory.
 
 For replay, save `comparison.to_dict()` as JSON outside the checkpoint subdirectories. Keep that report with your run
 metadata. In a new process, rebuild the original architecture and use your trusted report as the source of expected
@@ -506,7 +506,7 @@ If static ranges cost too much quality, try these in turn, and measure each one:
    [long sequences](#attention-probabilities-on-long-sequences)).
 1. **Use zero points and migration,** as in [Scale migration](#scale-migration).
 1. **Keep single layers in float.** In DINOv2, one input channel of the first block reaches -52, which makes the grid
-   coarse for all other channels. Build a plan with `mxq.activation_plan(..., target=mxft.TargetSpec(exclude=(...,)))`,
+   coarse for all other channels. Build a plan with `mxq.activation_plan(..., target=mxt.TargetSpec(exclude=(...,)))`,
    where `exclude=("blocks.0.blocks.0.*",)` names the first block.
 1. **Use learned ranges and train** for a while.
 
@@ -564,8 +564,8 @@ For convolutions, `min_filter_fan_in=64` tests input channels per group times ke
 By default it selects the weights of `eqx.nn.Linear` layers with at least 64 inputs (`min_in_features=64`). An Equinox
 `"scalar"` input counts as one for weight selection. Use QAT or direct rounding for scalar inputs or outputs because the
 second-order solver needs vector projections. The plan skips heads (`include_head`), embeddings (`include_embeddings`),
-norms, biases, buffers, `WeightNormLinear` and PEFT wrappers. `target=mxft.TargetSpec(...)` narrows the selection by
-path or tag. `allow_conv=True` includes convolutions, also depthwise, grouped and transposed ones. A format per output
+norms, biases, buffers, `WeightNormLinear` and PEFT wrappers. `target=mxt.TargetSpec(...)` narrows the selection by path
+or tag. `allow_conv=True` includes convolutions, also depthwise, grouped and transposed ones. A format per output
 channel, `Channel((-1,))`, is then adapted to `Channel(tuple(range(-(ndim - 1), 0)))` on kernels with `ndim > 2`, and
 formats with spatial `Block` or `Block2D` scales skip convolutions:
 
@@ -595,9 +595,9 @@ from the most specific one to the most general:
 
 ```python
 attention_plan = mxq.weight_plan(
-    model, w8, target=mxft.TargetSpec(tags_any=("attention.qkv", "attention.proj"))
+    model, w8, target=mxt.TargetSpec(tags_any=("attention.qkv", "attention.proj"))
 )
-mlp_plan = mxq.weight_plan(model, w4, target=mxft.TargetSpec(tags_any=("mlp.fc1", "mlp.fc2")))
+mlp_plan = mxq.weight_plan(model, w4, target=mxt.TargetSpec(tags_any=("mlp.fc1", "mlp.fc2")))
 by_hand = lignax.QuantPlan(rules=(*attention_plan.rules, *mlp_plan.rules))
 q_by_hand, _ = mxq.quantize_ptq(model, forward, batches, weights=by_hand)
 ```
@@ -698,7 +698,7 @@ models have no `"quantization"` entry, and the fingerprint of a weight-only chec
 
 - **`save_model` rejects** `FakeQuantized` weights and unconverted `LearnedQuantizer`s (call `lignax.convert(model)`
   first), packed codes outside supported embedding tables, 0-D `QArray`s of 4 bits or fewer, and quantized models with
-  PEFT wrappers (strip or merge them, or save the adapters with `mxft.save_delta`).
+  PEFT wrappers (strip or merge them, or save the adapters with `mxt.save_delta`).
 - **`from_pretrained`, `from_pretrained_with_state` and `load_weights`** rebuild the `ActQuantized` and
   `AttentionActQuant` containers, retain explicitly packed lookups, unpack the remaining weights into 64-byte-aligned
   host buffers, validate the padding bits and the range of the codes, check the unpacked size against `CheckpointLimits`
@@ -883,7 +883,7 @@ On DINOv2 ViT-S/14 with 261 tokens, leaving the probabilities in float raised th
 
 QAT trains a model whose weights are rounded in each forward pass. `lignax.prepare(model, plan)` wraps the selected
 weights in `FakeQuantized`, which keeps the trainable floating-point weight (the **latent** weight) and passes gradients
-through the rounding. `lignax.convert` then freezes the result to codes. `mxft.prepare_finetune` recognizes the new
+through the rounding. `lignax.convert` then freezes the result to codes. `mxt.prepare_training` recognizes the new
 parameters by tag: learned scales are `quant.scale` and zero points `quant.zero_point`, both without weight decay by
 default. Latent weights are `quant.latent`, with normal decay unless you change it. Frozen anchors such as `base_scale`
 are `quant.frozen` and `buffer`.
@@ -897,8 +897,8 @@ are `quant.frozen` and `buffer`.
   here are −2, −1, 0 and 1, and differ from the balanced two-bit SEQ grid of that paper.
 - **Stochastic rounding:** set `rounding="stochastic"` on the `QSpec`, and pass a new key in each step with
   `mxq.call_resolved(m, fn, key=q_key, checkpoint=True)`.
-- **Train only some parameters:** `mxft.quant_scales_trainable_spec()` selects the learned scales and any learned zero
-  points. Use `mxft.TrainableSpec(mode="peft", method_name="lora", train_head=False, train_quant_scales=True)` to train
+- **Train only some parameters:** `mxt.quant_scales_trainable_spec()` selects the learned scales and any learned zero
+  points. Use `mxt.TrainableSpec(mode="peft", method_name="lora", train_head=False, train_quant_scales=True)` to train
   these parameters together with LoRA adapters.
 
 ```python
@@ -919,7 +919,7 @@ qat_model = lignax.prepare(model, mxq.weight_plan(model, asymmetric_w4))
 few_images, few_labels = images[:4], jnp.arange(4)
 
 # Full QAT trains latent weights, head, scales and zero points:
-qat_plan = mxft.prepare_finetune(qat_model, trainable=mxft.TrainableSpec(mode="full"))
+qat_plan = mxt.prepare_training(qat_model, trainable=mxt.TrainableSpec(mode="full"))
 assert {"quant_scale_no_decay", "quant_zero_point_no_decay"} <= set(qat_plan.group_specs)
 
 
@@ -944,14 +944,14 @@ stochastic_out = mxq.call_resolved(
 assert jnp.all(jnp.isfinite(stochastic_out))
 
 # The learned grid can move. The frozen latent weights are rounded again when it changes.
-scale_plan = mxft.prepare_finetune(qat_model, trainable=mxft.quant_scales_trainable_spec())
+scale_plan = mxt.prepare_training(qat_model, trainable=mxt.quant_scales_trainable_spec())
 assert set(scale_plan.group_specs) == {"quant_scale_no_decay", "quant_zero_point_no_decay"}
 
 # Train the LoRA adapters, scales and zero points together.
-qat_lora = mxft.apply_lora(qat_model, mxft.LoRAConfig(rank=4, alpha=8.0), key=jr.key(8))
-qat_lora_plan = mxft.prepare_finetune(
+qat_lora = mxt.apply_lora(qat_model, mxt.LoRAConfig(rank=4, alpha=8.0), key=jr.key(8))
+qat_lora_plan = mxt.prepare_training(
     qat_lora,
-    trainable=mxft.TrainableSpec(
+    trainable=mxt.TrainableSpec(
         mode="peft", method_name="lora", train_head=False, train_quant_scales=True
     ),
 )
@@ -973,7 +973,7 @@ calibrated, _ = mxq.quantize_ptq(
     model, forward, batches, activations=lignax.presets.a8_learned_per_tensor
 )
 joint_qat = lignax.prepare(calibrated, mxq.weight_plan(calibrated, asymmetric_w4))
-joint_plan = mxft.prepare_finetune(joint_qat, trainable=mxft.TrainableSpec(mode="full"))
+joint_plan = mxt.prepare_training(joint_qat, trainable=mxt.TrainableSpec(mode="full"))
 assert {"quant_act_scale_no_decay", "quant_act_zero_point_no_decay"} <= set(joint_plan.group_specs)
 assert "quant.activation" in joint_plan.group_specs["quant_act_scale_no_decay"].tags
 
@@ -994,7 +994,7 @@ assert isinstance(frozen.blocks[0].blocks[0].attn.qkv.quantizer, lignax.StaticQu
 example inside `jax.vmap(model)(batch)`, activation `LearnedQuantizer` LSQ step-size gradients scale by `sqrt(B)`
 relative to batch-wide weight LSQ. Activation scales land in disjoint `quant_act_scale_no_decay` /
 `quant_act_zero_point_no_decay` groups preserving the `"quant.activation"` tag so you can scale their learning rate
-independently (for example `axft.GroupRule(tag="quant.activation", lr_multiplier=1.0 / math.sqrt(batch_size))` in
+independently (for example `axt.GroupRule(tag="quant.activation", lr_multiplier=1.0 / math.sqrt(batch_size))` in
 Auxinax).
 
 ### Fixed-code scale tuning
@@ -1016,7 +1016,7 @@ biases to the updated accumulator grid.
 
 ```python
 tuning = mxq.prepare_fixed_codes(q_model)  # the GPTQ model from the quick start
-fixed_plan = mxft.prepare_finetune(tuning, trainable=mxft.quant_scales_trainable_spec())
+fixed_plan = mxt.prepare_training(tuning, trainable=mxt.quant_scales_trainable_spec())
 assert set(fixed_plan.group_specs) == {"quant_scale_no_decay"}
 loss, grads = eqx.filter_value_and_grad(qat_loss)(fixed_plan.trainable, fixed_plan.frozen, few_images, few_labels)
 updated = jax.tree.map(lambda s, g: jnp.maximum(s - 1e-5 * g, 1e-8), fixed_plan.trainable, grads)
@@ -1026,7 +1026,7 @@ assert jnp.isfinite(loss)
 
 ## QLoRA, QDoRA, and Quantized PEFT
 
-Apply `mxft.apply_lora`, `mxft.apply_dora`, `mxft.apply_lora_fa` or any other PEFT method to a quantized model. The
+Apply `mxt.apply_lora`, `mxt.apply_dora`, `mxt.apply_lora_fa` or any other PEFT method to a quantized model. The
 `QArray` weights carry the tag `quant.frozen`. `TrainableSpec(mode="peft")` includes the task head by default. Set
 `train_head=False` to train only the adapters. Reuse the training plan when saving so the delta includes every selected
 parameter.
@@ -1040,30 +1040,30 @@ parameter.
   directly in bounded tiles. The default differentiates the norm, and `norm_gradient="detached"` stops the gradient of
   the denominator. Dropout applies only to the low-rank input.
 - **Merging:** adapters cannot be merged into a frozen `QArray` (`merge_lora`, `merge_peft` and the routines of
-  `meristax.finetune.merging` raise `ValueError`). Keep them separate and save them with `mxft.save_delta`.
+  `meristax.training.merging` raise `ValueError`). Keep them separate and save them with `mxt.save_delta`.
 - **Lineage:** a saved delta records `ModelLineage.quantization_fingerprint` of its base, without `compute_dtype`. So a
   delta trained on an NF4 base loads onto the same base after `lignax.with_compute_dtype(..., jnp.bfloat16)`.
 
 ```python
 q_base = lignax.convert(lignax.prepare(model, plan))  # NF4
 base_out = mxq.call_resolved(q_base, lambda m: m(image, inference=True))
-qlora = mxft.apply_lora(q_base, mxft.LoRAConfig(rank=4, alpha=8.0), key=jr.key(3))
-delta_spec = mxft.TrainableSpec(mode="peft", method_name="lora", train_head=False)
-qlora_plan = mxft.prepare_finetune(qlora, trainable=delta_spec)
+qlora = mxt.apply_lora(q_base, mxt.LoRAConfig(rank=4, alpha=8.0), key=jr.key(3))
+delta_spec = mxt.TrainableSpec(mode="peft", method_name="lora", train_head=False)
+qlora_plan = mxt.prepare_training(qlora, trainable=delta_spec)
 assert qlora_plan.report.mergeable is False
 qlora_out = mxq.call_resolved(qlora, lambda m: m(image, inference=True), checkpoint=True)
 assert jnp.allclose(qlora_out, base_out, atol=1e-5)  # new adapters start at zero
 
-qdora = mxft.apply_dora(q_base, mxft.DoRAConfig(rank=4, alpha=8.0), key=jr.key(4))
+qdora = mxt.apply_dora(q_base, mxt.DoRAConfig(rank=4, alpha=8.0), key=jr.key(4))
 assert qdora.blocks[0].blocks[0].attn.qkv.norm_impl == "factored"
 qdora_out = mxq.call_resolved(qdora, lambda m: m(image, inference=True), checkpoint=True)
 assert jnp.allclose(qdora_out, base_out, atol=1e-5)
 
 # Save the adapters, and load them onto the same base, also if its weights convert to another dtype:
-bundle = mxft.save_delta(qlora, Path("qlora-delta"), base_model=q_base, spec=qlora_plan)
+bundle = mxt.save_delta(qlora, Path("qlora-delta"), base_model=q_base, spec=qlora_plan)
 assert bundle.lineage.quantization_fingerprint is not None
 q_base_bf16 = lignax.with_compute_dtype(q_base, jnp.bfloat16)
-reloaded_qlora = mxft.load_delta(q_base_bf16, Path("qlora-delta"))
+reloaded_qlora = mxt.load_delta(q_base_bf16, Path("qlora-delta"))
 assert mxq.call_resolved(reloaded_qlora, lambda m: m(image, inference=True)).shape == (4,)
 ```
 
@@ -1084,7 +1084,7 @@ must compute its range from the weight, as `nf4` does. `w4_per_channel` has a le
 loftq_model = mxq.apply_loftq(
     model,
     plan,
-    mxft.LoRAConfig(rank=4, alpha=4.0),
+    mxt.LoRAConfig(rank=4, alpha=4.0),
     num_iters=3,
     compute_dtype=jnp.bfloat16,
     device=jax.devices()[0],
@@ -1109,16 +1109,16 @@ Allow additional room for the allocator and compiler. The exact peak depends on 
 
 - **`num_iters=1`:** the base equals `lignax.convert(lignax.prepare(model, plan))`. Several adapters can share one
   published base checkpoint, so save only the delta with
-  `mxft.save_delta(loftq_model, delta_dir, base_model=q_base, spec=delta_spec)`.
-- **`num_iters >= 2`:** the base is a different one. Extract it with `mxft.strip_lora(loftq_model)`, save it with
+  `mxt.save_delta(loftq_model, delta_dir, base_model=q_base, spec=delta_spec)`.
+- **`num_iters >= 2`:** the base is a different one. Extract it with `mxt.strip_lora(loftq_model)`, save it with
   `save_model`, and save the delta against it:
 
 ```python
-loftq_base = mxft.strip_lora(loftq_model)
+loftq_base = mxt.strip_lora(loftq_model)
 loftq_base_dir = save_model(Path("loftq-base"), loftq_base, config)
-mxft.save_delta(loftq_model, Path("loftq-delta"), base_model=loftq_base, spec=delta_spec)
+mxt.save_delta(loftq_model, Path("loftq-delta"), base_model=loftq_base, spec=delta_spec)
 
-reloaded_loftq = mxft.load_delta(from_pretrained(loftq_base_dir), Path("loftq-delta"))
+reloaded_loftq = mxt.load_delta(from_pretrained(loftq_base_dir), Path("loftq-delta"))
 assert jnp.allclose(
     mxq.call_resolved(reloaded_loftq, lambda m: m(image, inference=True)), loftq_out, atol=1e-5
 )
@@ -1148,7 +1148,7 @@ int2 = lignax.QSpec(
 cloq, cloq_report = mxq.apply_cloq(
     model,
     mxq.weight_plan(model, int2),
-    mxft.LoRAConfig(rank=4, alpha=4.0, target=mxft.TargetSpec(tags_any=("attention", "mlp"))),
+    mxt.LoRAConfig(rank=4, alpha=4.0, target=mxt.TargetSpec(tags_any=("attention", "mlp"))),
     fn=forward,
     batches=batches,
     key=jr.key(2),
@@ -1157,10 +1157,10 @@ assert len(cloq_report.leaves) == 8  # one adapter for each quantized weight
 entry = cloq_report.leaves["blocks.0.blocks.0.attn.qkv.weight"]
 assert entry.whitened_error_norm < entry.whitened_residual_norm  # output error with and without adapter
 
-cloq_base = mxft.strip_lora(cloq)
+cloq_base = mxt.strip_lora(cloq)
 cloq_base_dir = save_model(Path("cloq-base"), cloq_base, config)
-mxft.save_delta(cloq, Path("cloq-delta"), base_model=cloq_base)
-restored = mxft.load_delta(from_pretrained(cloq_base_dir), Path("cloq-delta"))
+mxt.save_delta(cloq, Path("cloq-delta"), base_model=cloq_base)
+restored = mxt.load_delta(from_pretrained(cloq_base_dir), Path("cloq-delta"))
 assert jnp.array_equal(predict(restored, images[:2]), predict(cloq, images[:2]))
 ```
 
@@ -1187,27 +1187,27 @@ so the size of the gain is uncertain.
 
 ## Training with Auxinax 3.0
 
-When paired with [Auxinax 3.0](finetuning/with-auxinax.md#quantized-fine-tuning-qat-and-qlora), Meristax's quantization
+When paired with [Auxinax 3.0](training/with-auxinax.md#quantized-fine-tuning-qat-and-qlora), Meristax's quantization
 tags automatically drive optimizer routing and training-step hooks:
 
 - `quant.scale` and `quant.zero_point` groups automatically route to zero-decay FP32 AdamW even inside matrix-shaped
-  structured optimizers (`axft.muon_adam_from_plan`) or low-precision moment policies
-  (`axft.PrecisionConfig(moment_dtype=jnp.bfloat16)`). Learned activation quantizer leaves additionally preserve
+  structured optimizers (`axt.muon_adam_from_plan`) or low-precision moment policies
+  (`axt.PrecisionConfig(moment_dtype=jnp.bfloat16)`). Learned activation quantizer leaves additionally preserve
   `quant.activation` in disjoint `quant_act_scale_no_decay` / `quant_act_zero_point_no_decay` groups so you can apply a
-  dedicated learning-rate multiplier via `axft.GroupRule(tag="quant.activation", lr_multiplier=...)`.
-- `axft.GroupRule(tag="quant.latent", weight_decay_value=0.0)` disables latent weight decay, and
-  `axft.GroupRule(tag="quant.scale", freeze_after_steps=...)` freezes quantizer scales after a cooldown horizon.
-- `axft.compile_optimizer(..., project_params_fn=lignax.clip_latent, project_params_takes_frozen=True)` uses the frozen
+  dedicated learning-rate multiplier via `axt.GroupRule(tag="quant.activation", lr_multiplier=...)`.
+- `axt.GroupRule(tag="quant.latent", weight_decay_value=0.0)` disables latent weight decay, and
+  `axt.GroupRule(tag="quant.scale", freeze_after_steps=...)` freezes quantizer scales after a cooldown horizon.
+- `axt.compile_optimizer(..., project_params_fn=lignax.clip_latent, project_params_takes_frozen=True)` uses the frozen
   tree passed to each step. This keeps frozen arrays out of the compiled constants. After each applied update, the
   projection clips `FakeQuantized` latent weights and clamps standalone `LearnedQuantizer` activation scales and zero
   points.
-- `axft.make_finetune_update_step(..., pass_quantization_key=True)` feeds Auxinax's dedicated `"quantization"` RNG
-  stream to `loss_fn(..., quantization_key=...)` for `mxq.call_resolved(..., key=quantization_key, checkpoint=True)`.
+- `axt.make_train_step(..., pass_quantization_key=True)` feeds Auxinax's dedicated `"quantization"` RNG stream to
+  `loss_fn(..., quantization_key=...)` for `mxq.call_resolved(..., key=quantization_key, checkpoint=True)`.
 
 ```python docs-test:requires=auxinax,optax
 import math
 
-import auxinax.finetune as axft
+import auxinax.training as axt
 
 # Calibrate learned activation scales, then prepare stochastic 4-bit weights (A -> W composition):
 act_cal, _ = mxq.calibrate_activations(
@@ -1221,20 +1221,20 @@ joint_qat = lignax.prepare(
     act_cal,
     mxq.weight_plan(act_cal, dataclasses.replace(asymmetric_w4, rounding="stochastic")),
 )
-ax_plan = mxft.prepare_finetune(
+ax_plan = mxt.prepare_training(
     joint_qat,
-    trainable=mxft.TrainableSpec(mode="full"),
-    labels=mxft.LLRDConfig(decay=0.8),
+    trainable=mxt.TrainableSpec(mode="full"),
+    labels=mxt.LLRDConfig(decay=0.8),
 )
-ax_optim = axft.compile_optimizer(
+ax_optim = axt.compile_optimizer(
     ax_plan,
-    recipe=axft.full_ft_adamw(total_steps=4, base_lr=1e-3, weight_decay=0.01),
-    method=axft.MuonConfig(),
-    precision=axft.PrecisionConfig(moment_dtype=jnp.bfloat16),
+    recipe=axt.full_ft_adamw(total_steps=4, base_lr=1e-3, weight_decay=0.01),
+    method=axt.MuonConfig(),
+    precision=axt.PrecisionConfig(moment_dtype=jnp.bfloat16),
     group_rules=(
-        axft.GroupRule(tag="quant.latent", weight_decay_value=0.0, name="latent_no_decay"),
-        axft.GroupRule(tag="quant.scale", freeze_after_steps=2, name="scale_cooldown"),
-        axft.GroupRule(
+        axt.GroupRule(tag="quant.latent", weight_decay_value=0.0, name="latent_no_decay"),
+        axt.GroupRule(tag="quant.scale", freeze_after_steps=2, name="scale_cooldown"),
+        axt.GroupRule(
             tag="quant.activation",
             lr_multiplier=1.0 / math.sqrt(few_images.shape[0]),
             name="act_vmap_lr",
@@ -1254,9 +1254,9 @@ def ax_stoch_loss(m, model_state, forward_key, batch_x, batch_y, *, quantization
     return softmax_cross_entropy_with_integer_labels(out, batch_y).mean(), model_state
 
 
-step_state = axft.init_finetune_step_state(ax_optim, ax_plan.trainable, rng_seed=0)
+step_state = axt.init_train_state(ax_optim, ax_plan.trainable, rng_seed=0)
 step_fn = eqx.filter_jit(
-    axft.make_finetune_update_step(
+    axt.make_train_step(
         ax_stoch_loss, ax_optim, pass_quantization_key=True
     )
 )
@@ -1334,14 +1334,14 @@ import lignax.compute as lc
 attn_compute = mxq.compute_plan(
     model,
     lc.presets.fp8_rowwise,
-    target=mxft.TargetSpec(tags_any=("attention.qkv", "attention.proj")),
+    target=mxt.TargetSpec(tags_any=("attention.qkv", "attention.proj")),
     min_in_features=32,
     min_out_features=32,
 )
 mlp_compute = mxq.compute_plan(
     model,
     lc.presets.nvfp4,
-    target=mxft.TargetSpec(tags_any=("mlp.fc1", "mlp.fc2")),
+    target=mxt.TargetSpec(tags_any=("mlp.fc1", "mlp.fc2")),
     min_in_features=32,
     min_out_features=32,
 )
@@ -1365,8 +1365,7 @@ Pass `sample_tokens` for your real sequence length. The default planning sample 
 
 The built-in recipes have deterministic forward passes. Bind a fresh step key for stochastic backward products, even
 with `inference=True`. Keep the quantization key separate from dropout and bind it **outside** `jax.vmap(model)`. With
-Auxinax use `pass_quantization_key=True` in `make_finetune_update_step` and bind the supplied quantization key inside
-the loss.
+Auxinax use `pass_quantization_key=True` in `make_train_step` and bind the supplied quantization key inside the loss.
 
 - `vmap_axes="coalesce"` combines the example and token axes for eligible products with shared weights and an unmapped
   step key. This avoids a separate weight gradient per example for `grad(vmap(...).sum())`. Use
@@ -1383,7 +1382,7 @@ def compute_loss(trainable, frozen, batch_x, batch_y, step_key):
 
 
 few_images, few_labels = images[:4], jnp.arange(4)
-compute_plan_ft = mxft.prepare_finetune(compute_model, trainable=mxft.TrainableSpec(mode="full"))
+compute_plan_ft = mxt.prepare_training(compute_model, trainable=mxt.TrainableSpec(mode="full"))
 c_loss, c_grads = eqx.filter_jit(eqx.filter_value_and_grad(compute_loss))(
     compute_plan_ft.trainable, compute_plan_ft.frozen, few_images, few_labels, jr.key(12)
 )
@@ -1420,7 +1419,7 @@ nvfp4_dir = save_model(Path("vit-nvfp4-compute"), nvfp4_serving, config)
 reloaded_nvfp4 = mxq.with_compute_backend(from_pretrained(nvfp4_dir), "emulated")
 assert reloaded_nvfp4(image, inference=True).shape == (4,)  # direct call, no call_resolved needed
 
-qdora_compute = mxft.apply_dora(reloaded_nvfp4, mxft.DoRAConfig(rank=4, alpha=8.0), key=jr.key(13))
+qdora_compute = mxt.apply_dora(reloaded_nvfp4, mxt.DoRAConfig(rank=4, alpha=8.0), key=jr.key(13))
 assert qdora_compute(image, inference=True).shape == (4,)
 ```
 
@@ -1438,7 +1437,7 @@ models, applying `OrthogonalLinear` or exporting to ONNX. Stripping leaves froze
 Custom PEFT modules that wrap quantized or compute linear layers participate cleanly in `call_resolved`, `save_model`,
 `compute_plan`, and PEFT stacking checks by declaring class attributes:
 
-- `_is_peft_wrapper: ClassVar[bool] = True`: tells `save_model` (without importing `meristax.finetune`) to refuse saving
+- `_is_peft_wrapper: ClassVar[bool] = True`: tells `save_model` (without importing `meristax.training`) to refuse saving
   a quantized or compute model that still contains unstripped PEFT wrappers, lets `compute_plan` descend into `.base`
   while skipping adapter parameters, and allows `PromptedModel` to detect nested adapters.
 - `_reads_base_weight: ClassVar[bool] = True`: set on wrappers that read `self.base.weight` directly (like `DoRALinear`

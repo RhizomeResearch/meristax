@@ -6,16 +6,16 @@ settings (learning rate, warmup, schedules) live in your training code; Meristax
 
 ## Symptoms
 
-| Symptom                      | Likely cause                                     | First fixes                                                                               |
-| ---------------------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| linear probe poor            | preprocessing mismatch or wrong feature pool     | verify resize, normalization, sample rate, CLS vs mean pooling                            |
-| PEFT underperforms probe     | wrong target modules, learning rate too low      | target more projections, adapters after both attention and MLP                            |
-| full FT overfits immediately | data too small, augmentation weak                | LoRA or adapters, fewer blocks, [stronger regularization](research/regularization.md)     |
-| dense task transfer poor     | no spatial or dense head                         | [spatial probe](how-to/finetuning/dense-probe.md), dense adapter, or a task-specific head |
-| ASR unstable                 | sequences too long, LR too high, CTC instability | shorter crops, warmup, lower learning rate                                                |
-| audio tagging flatlines      | class imbalance or weak segment coverage         | balanced sampling, fixed crop strategy                                                    |
-| bf16 NaNs                    | numerical instability                            | lower learning rate, compare with float32 (see [precision](concepts/precision.md))        |
-| prompt tuning collapses      | too few tokens or poor init                      | deep prompts, more tokens, switch to LoRA or adapters                                     |
+| Symptom                      | Likely cause                                     | First fixes                                                                             |
+| ---------------------------- | ------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| linear probe poor            | preprocessing mismatch or wrong feature pool     | verify resize, normalization, sample rate, CLS vs mean pooling                          |
+| PEFT underperforms probe     | wrong target modules, learning rate too low      | target more projections, adapters after both attention and MLP                          |
+| full FT overfits immediately | data too small, augmentation weak                | LoRA or adapters, fewer blocks, [stronger regularization](research/regularization.md)   |
+| dense task transfer poor     | no spatial or dense head                         | [spatial probe](how-to/training/dense-probe.md), dense adapter, or a task-specific head |
+| ASR unstable                 | sequences too long, LR too high, CTC instability | shorter crops, warmup, lower learning rate                                              |
+| audio tagging flatlines      | class imbalance or weak segment coverage         | balanced sampling, fixed crop strategy                                                  |
+| bf16 NaNs                    | numerical instability                            | lower learning rate, compare with float32 (see [precision](concepts/precision.md))      |
+| prompt tuning collapses      | too few tokens or poor init                      | deep prompts, more tokens, switch to LoRA or adapters                                   |
 
 ## Check a plan before training
 
@@ -26,7 +26,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 
 model = mxvm.VisionTransformer(
@@ -34,10 +34,10 @@ model = mxvm.VisionTransformer(
 )
 image = jr.normal(jr.PRNGKey(1), (3, 32, 32))  # one unbatched (C, H, W) image
 
-lora_model = mxft.apply_lora(model, mxft.LoRAConfig(rank=4), key=jr.PRNGKey(2))
-plan = mxft.prepare_finetune(
+lora_model = mxt.apply_lora(model, mxt.LoRAConfig(rank=4), key=jr.PRNGKey(2))
+plan = mxt.prepare_training(
     lora_model,
-    trainable=mxft.TrainableSpec(mode="peft", method_name="lora", train_head=True),
+    trainable=mxt.TrainableSpec(mode="peft", method_name="lora", train_head=True),
 )
 report = plan.report
 ```
@@ -75,7 +75,7 @@ training. After training, compare the merged model with the wrapped one before e
 before = model(image, inference=True)
 assert jnp.allclose(lora_model(image, inference=True), before, atol=1e-5)
 
-merged = mxft.merge_peft(lora_model)
+merged = mxt.merge_peft(lora_model)
 assert jnp.allclose(merged(image, inference=True), lora_model(image, inference=True), atol=1e-5)
 ```
 
@@ -83,12 +83,12 @@ Save the plan fingerprint with optimizer state and validate the rebuilt plan bef
 
 ```python
 fingerprint = report.plan_fingerprint
-rebuilt = mxft.prepare_finetune(
+rebuilt = mxt.prepare_training(
     plan.combine(),
-    trainable=mxft.TrainableSpec(mode="peft", method_name="lora", train_head=True),
+    trainable=mxt.TrainableSpec(mode="peft", method_name="lora", train_head=True),
 )
-mxft.validate_plan(rebuilt, expected_fingerprint=fingerprint)
+mxt.validate_plan(rebuilt, expected_fingerprint=fingerprint)
 ```
 
 For deltas, load the saved bundle into a fresh compatible base model before publishing it (see
-[serialization](how-to/finetuning/serialization.md)).
+[serialization](how-to/training/serialization.md)).

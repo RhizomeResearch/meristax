@@ -90,7 +90,7 @@ checkpoint inventory cannot validate the source of the expected hashes or the tr
 
 `trial.load_weights(model, directory=...)` repeats the same file check before inference. Pass a model template with the
 original architecture. `comparison.load_selected(model, directory=...)` also requires a positive decision. The
-[offline image classifier](../../examples/finetuning/quantized_classifier.py) demonstrates the full path. Eight Auxinax
+[offline image classifier](../../examples/training/quantized_classifier.py) demonstrates the full path. Eight Auxinax
 updates train only the head. Separate seeded streams supply 128 training, 256 calibration, 512 screening and 2,048
 confirmation images. On CPU with JAX 0.11.2, W4 G128 was the smallest survivor under 20 KiB. It lost ten correct
 predictions and gained nine, scoring 1,939/2,048 against 1,940 for float. Its one-sided 95% upper bound on the drop was

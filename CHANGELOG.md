@@ -7,6 +7,9 @@ version 2.0.0 onward.
 
 ### Added
 
+- `meristax.training` provides a shared plan API for training from scratch and adapting pretrained models.
+  `prepare_training` constructs a `TrainingPlan` and staged recipes return a `TrainingStage`. See
+  [the training guide](docs/how-to/training/index.md).
 - Low-precision hardware compute (`ComputeLinear` in `meristax.core.layers` and `meristax.quantize`, backed by
   `lignax>=0.3.0,<0.4.0` and `jax>=0.11.2`): flat standalone linear layer executing native FP8 (`fp8_tensorwise`,
   `fp8_rowwise`), MXFP8 (`mxfp8`), NVFP4 (`nvfp4`), experimental `Provisional` presets (`mxfp4`, `nvfp4_four_over_six`,
@@ -29,7 +32,7 @@ version 2.0.0 onward.
   (`org/name`, with optional `subfolder=` and `revision=`) or a local directory. `import meristax` still imports neither
   JAX nor `huggingface_hub`.
 - `meristax.serialization.push_to_hub` saves and uploads a checkpoint in one commit, replacing the checkpoint already in
-  the target folder, and `meristax.finetune.push_bundle_to_hub` does the same for a fine-tuning bundle, refusing one
+  the target folder, and `meristax.training.push_bundle_to_hub` does the same for a fine-tuning bundle, refusing one
   whose tensor files changed after the save. Their model cards set `library_name: meristax` and show how to load the
   upload.
 - `load_weights` and `from_pretrained` take `dtype=` (floating leaves only), `device=` (a device or sharding),
@@ -39,17 +42,17 @@ version 2.0.0 onward.
 - `verify=` and the `MERISTAX_VERIFY` environment variable (`auto`, `fast`, `strict`) choose whether cached Hub files
   are hashed again on each load; `auto` hashes checkpoints up to 1 GiB and trusts the recorded size and modification
   time of larger ones.
-- `meristax.finetune.save_delta(model_state=state)` stores the `eqx.nn.State` of a stateful model, such as BatchNorm
-  statistics from `FineTunePlan.model_state`, in `state.safetensors`, and `load_delta(base, path, state=template)`
+- `meristax.training.save_delta(model_state=state)` stores the `eqx.nn.State` of a stateful model, such as BatchNorm
+  statistics from `TrainingPlan.model_state`, in `state.safetensors`, and `load_delta(base, path, state=template)`
   returns `(model, state)` bound to the state of a fresh process.
 - `meristax.core.paths` names model and state arrays the way checkpoints and bundles store them: `tensor_name`,
   `named_arrays`, `state_index_paths`, `state_arrays`, `bind_state` and `is_state_index`, besides the path helpers
-  `meristax.finetune.paths` re-exports.
+  `meristax.training.paths` re-exports.
 - `models/hub_publish.py`, the maintainer CLI that publishes converted checkpoints to `RhizomeResearch` and is the only
   writer of `meristax/_hub_manifest.json`, with repositories, licenses, citations and card notes listed as data in
   `models/huggingface/repositories.toml`. It reads its token only from `MERISTAX_PUBLISH_HF_TOKEN`, checks the account
   and its write access before any write, resumes interrupted runs, and renders every card offline with `--dry-run`.
-- `meristax.finetune.merge_peft(model)` folds every mergeable PEFT wrapper (LoRA, LoRA-FA, RandLoRA, FourierFT, AdaLoRA,
+- `meristax.training.merge_peft(model)` folds every mergeable PEFT wrapper (LoRA, LoRA-FA, RandLoRA, FourierFT, AdaLoRA,
   OFT/BOFT, DoRA, IA3, VeRA, scale/shift) into its base module, innermost first when wrappers of several methods are
   stacked, and returns the model's pre-PEFT tree structure. `MERGEABLE_PEFT_WRAPPERS` lists those wrapper types.
   `merge_lora`, `merge_lora_fa`, `merge_randlora`, `merge_fourierft`, and `merge_orthogonal_adapters` take `unwrap=True`
@@ -193,7 +196,7 @@ version 2.0.0 onward.
   and state files). `CheckpointLimits` bounds `max_file_bytes`, `max_shard_count`, `max_metadata_bytes` and tensor
   counts, ranks, dimensions and bytes, checked against file sizes and `safetensors` headers before any tensor is read.
 
-- **Breaking:** Fine-tuning bundles are directories holding `adapter_config.json` (format `meristax.finetune.bundle`,
+- **Breaking:** Fine-tuning bundles are directories holding `adapter_config.json` (format `meristax.training.bundle`,
   with the SHA-256 of every tensor file) beside `adapter_model.safetensors` and, for stateful models,
   `state.safetensors`; calibration artifacts hold `calibration.json` and `calibration.safetensors`. Tensor files larger
   than `max_shard_bytes` (4 GiB; settable on `save_delta` and `save_finetune_bundle`) are split into numbered shards.
@@ -217,7 +220,7 @@ version 2.0.0 onward.
   `eqx.nn.Sequential`, or `eqx.nn.MLP`) raises on every call, also when the model is evaluated with `inference=True`,
   and `eqx.nn.inference_mode` does not reach the wrappers. Pass `inference=True` where the wrapper is called; where that
   is not possible, as for a model rebuilt from a saved delta, which keeps its dropout rate, evaluate
-  `mxft.disable_dropout(model)` or `mxft.merge_peft(model)`.
+  `mxt.disable_dropout(model)` or `mxt.merge_peft(model)`.
 
 - **Breaking:** `set_dropout_rate` and `disable_dropout` also set the dropout of every fine-tuning module that has one,
   outside `exclude`: `LoRALinear` and `DoRALinear` wrappers (fused-QKV and PiSSA ones included), bottleneck adapters,
@@ -260,7 +263,7 @@ version 2.0.0 onward.
   from their layer type, such as the `norm` leaves of `ln_final`. `partial_unfreeze` reads block depths and embedding
   tags from them, so a tagger's `block.N` tags set its depths. Their plans can differ from earlier versions.
 
-- **Breaking:** `HeadPlusNormConfig.trainable_spec()` no longer takes a `tagger`: the tagger given to `prepare_finetune`
+- **Breaking:** `HeadPlusNormConfig.trainable_spec()` no longer takes a `tagger`: the tagger given to `prepare_training`
   or `head_plus_norm`, plus the tags modules declare, decides which leaves are heads and norms.
 
 - **Breaking:** The canonical `conv`, `conv.depthwise`, and `conv.pointwise` tags match path parts in any case
@@ -333,7 +336,7 @@ version 2.0.0 onward.
   convolutional stem norms) stay frozen, and head norms follow `train_head`. This matches MAE partial fine-tuning, which
   freezes all other blocks, so the backward pass stops at the first selected block. Plans train fewer leaves and lose
   the `block_NN_no_decay` groups of frozen blocks; parameters and checkpoints are unchanged. To train every norm, use
-  `prepare_finetune(model, trainable=TrainableSpec(mode="partial", depth_range=..., train_norm=True))`.
+  `prepare_training(model, trainable=TrainableSpec(mode="partial", depth_range=..., train_norm=True))`.
 
 - **Breaking:** `apply_scale_shift` raises `ValueError` when the config `axis` contradicts the output axis a selected
   layer's type was registered with in `register_affine_output`, for example the default `"feature"` axis on
@@ -341,15 +344,15 @@ version 2.0.0 onward.
   configurations used to fail at forward time or silently scale the wrong axis. Use `axis="channel"` or
   `ScaleShiftConfig.convnet()`.
 
-- **Breaking:** `meristax.finetune.save_delta` raises `ValueError` when `base_model` is given and the model has leaves
+- **Breaking:** `meristax.training.save_delta` raises `ValueError` when `base_model` is given and the model has leaves
   that differ from it but that `spec` does not select, for example a trained head saved without `spec` or with
   `train_head=False`. Before, it silently wrote a bundle that restored the untrained values. Pass the `TrainableSpec`
   used for training as `spec=`, reset those leaves to `base_model`'s values to leave them out deliberately, or save the
   whole model with `meristax.serialization.save_model`. Merged adapters, such as merged PiSSA or LoRA, are compared
   without false positives. Bundles that saved correctly before are written byte-identically.
 
-- **Breaking:** Without `base_model=`, `meristax.finetune.save_delta` requires `spec=` to be the `TrainableSpec` or
-  `FineTunePlan` the model was trained with, selecting only leaves that the chosen `method`'s delta stores, and a
+- **Breaking:** Without `base_model=`, `meristax.training.save_delta` requires `spec=` to be the `TrainableSpec` or
+  `TrainingPlan` the model was trained with, selecting only leaves that the chosen `method`'s delta stores, and a
   wrapper built with `train_base=True` always requires `base_model=`. Otherwise it raises `ValueError`
   (`spec selects leaves the '<method>' delta does not store: ...`) before writing anything. Without a base model it
   cannot tell a trained head, norm or bias from an untouched one, and it used to write an adapters-only bundle that
@@ -464,7 +467,7 @@ version 2.0.0 onward.
   `RuntimeError`. `Mamba2Mixer`, and `HWDConv` without dropout, draw no randomness and so run without a key. Parameter
   order is unchanged, so positional callers keep working.
 
-- Every `tagger` parameter in `meristax.finetune` defaults to `None`: the tagger the model declares, else
+- Every `tagger` parameter in `meristax.training` defaults to `None`: the tagger the model declares, else
   `canonical_tags_for_path` (else the `head`/`classifier` path rule in the merging functions), so a model that declares
   its tagger needs no `tagger=` argument.
 
@@ -473,7 +476,7 @@ version 2.0.0 onward.
   layers compute the same program as before. These take new keyword-only `key` and `inference` arguments: in
   `meristax.core`, `LinearStack`; in `meristax.tabular`, `Attention.cross`, `CrossAttention`, `InContextAttention`, and
   the built-in label embeddings and decoders; in `meristax.vision`, EoMT's `MaskEmbedding`, the PMD laterals, and
-  `PosEmbMLPSwinv1D` and `PosEmbMLPSwinv2D`; in `meristax.finetune`, `LinearHead`, `MultiLabelHead`, `CTCHead`, and
+  `PosEmbMLPSwinv1D` and `PosEmbMLPSwinv2D`; in `meristax.training`, `LinearHead`, `MultiLabelHead`, `CTCHead`, and
   `AdapterFusion.attention_weights`. The tabular blocks pass them to their attention.
 
 - Leaves a tagger tags `buffer` are buffers: masks exclude them, `weight_decay_mask` never decays them, and PEFT methods
@@ -579,7 +582,7 @@ version 2.0.0 onward.
   stacked with LoRA, adapters or other PEFT wrappers. VPT keeps a prompted encoder in eval mode whatever else trains
   (prompt+bias, cls+prompt), as it does for its partial-k baseline; its encoder trains in train mode only in end2end
   fine-tuning, which has no prompts (KMnP/vpt `src/models/vit_prompt/vit.py` lines 89-100 and `src/models/vit_models.py`
-  lines 33-38 and 173-174 at 4410440). `prepare_finetune` switches a prompted model to `base_mode="caller"` only when
+  lines 33-38 and 173-174 at 4410440). `prepare_training` switches a prompted model to `base_mode="caller"` only when
   its plan trains the whole base, Meristax's counterpart of end2end fine-tuning: every base leaf except the head, AST's
   `head_norm` and the patch embedding, which `full_ft_llrd` may freeze. `TrainableSpec(mode="full")` and `full_ft_llrd`
   qualify. Partial plans keep the base in inference: `"bias"`, `"norm"`, `"head_plus_norm"`, `"partial"`, `train_norm`,
@@ -615,7 +618,7 @@ version 2.0.0 onward.
   `LinearHead(..., weight_init="normal_0.01")`: weights from `normal(0.01)` and a zero bias, as in DINOv2 and DINOv3
   linear evaluation and their linear segmentation heads (DINOv2's mmseg v0.27.0 `decode_head.py` lines 72-73; DINOv3
   6876159 `eval/segmentation/models/heads/linear_head.py` lines 32-33). Saved probes still load because leaf shapes are
-  unchanged. `mxft.audio.linear_probe_ast` inherits this head; AST defines no linear probe. `LinearHead`'s own default
+  unchanged. `mxt.audio.linear_probe_ast` inherits this head; AST defines no linear probe. `LinearHead`'s own default
   stays timm's `normal(0.02)`.
 
 - **Breaking:** `ReduceFormer` defaults to `residual=True`, so its stem blocks and the stride-1 convolutional-stage
@@ -820,7 +823,7 @@ version 2.0.0 onward.
   such as `buffer`.
 
 - rsLoRA scaling (`RsLoRAConfig`, or `scaling="alpha_over_sqrt_r"` on LoRA, LoRA-FA, RandLoRA, PiSSA, and DoRA) no
-  longer raises `ConcretizationTypeError` under `jax.jit` or `eqx.filter_eval_shape`, so `prepare_finetune`,
+  longer raises `ConcretizationTypeError` under `jax.jit` or `eqx.filter_eval_shape`, so `prepare_training`,
   `inspect_trainables`, and `merge_peft` work with it. The scaling is now computed on the host as
   `alpha / math.sqrt(rank)`, like HF PEFT, which can shift it by one float32 ulp for some ranks.
 
@@ -853,7 +856,7 @@ version 2.0.0 onward.
   dtype `T0.predict` feeds the backbone, instead of `int64`, which JAX truncates to `int32` unless x64 is enabled.
   `T0.predict` builds its group ids as `int32` even when x64 is enabled.
 
-- `meristax.finetune.save_delta` records `metadata["trainable_params"]` (and `trainable_fraction`) as the trainable
+- `meristax.training.save_delta` records `metadata["trainable_params"]` (and `trainable_fraction`) as the trainable
   parameters the bundle restores. It now counts the stored head, norm, bias, and base-weight differences, which it used
   to leave out. It no longer counts frozen arrays the bundle keeps only to rebuild a wrapper (VeRA and RandLoRA random
   bases, the PiSSA residual, LoRA-FA's frozen `A` and correction matrix). With every trainable leaf changed, the count
@@ -938,7 +941,7 @@ version 2.0.0 onward.
 - `AudioSpectrogramTransformer.intermediate_features` takes `apply_norm=False`, as `VisionTransformer` does.
   `apply_norm`, passed directly or through `FeatureSpec` endpoint options, was previously ignored.
 
-- `save_delta(spec=plan)` uses the `FineTunePlan`'s own `trainable_mask`: leaves selected under the plan's custom tagger
+- `save_delta(spec=plan)` uses the `TrainingPlan`'s own `trainable_mask`: leaves selected under the plan's custom tagger
   are stored, a plan's trained head no longer raises "not selected by spec" when `base_model` is given, an adapters-only
   plan saves without `base_model`, and a plan prepared for a different model raises a clear `ValueError`. The bundle
   records `plan.report.to_dict()` as `metadata["spec"]` instead of an unusable dump of the plan's trees, and
@@ -992,7 +995,7 @@ version 2.0.0 onward.
   `VisionParcaeDiagonalInjection`, `VisionParcaeDiagonalExactZOHInjection`, `VisionParcaeLinearInjection`,
   `VisionParcaeAdditiveInjection`, `BInitMode`, `dynamics_from_alpha`, and
   `vision_parcae_{tiny,small,base}_patch16_224`) and the `"vision_parcae"` registry entry.
-- **Breaking:** Removed `meristax.finetune.LoRAPlusLabelConfig` (also exported from `meristax.finetune.peft`), which
+- **Breaking:** Removed `meristax.training.LoRAPlusLabelConfig` (also exported from `meristax.training.peft`), which
   nothing read. LoRA plans always label the factors `lora_A_*` and `lora_B_*` (tags `lora.factor_A` and
   `lora.factor_B`), which optimizer LoRA+ rules such as Auxinax's `lora_b_lr_ratio` match.
 - **Breaking:** Removed the `interpolation` keyword of `LearnedPosEmbed.__call__` and `LearnedPosEmbed.resample`, and

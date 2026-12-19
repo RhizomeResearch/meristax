@@ -5,7 +5,7 @@ Repository-specific reference for `Meristax` (`meristax`, Python 3.12–3.14 mul
 ## Blueprints, Specs, And Docs
 
 - **Codebase map & invariants:** Read [src/meristax/EGM.md](src/meristax/EGM.md) for package topology (`core`, `vision`,
-  `language`, `audio`, `multimodal`, `tabular`, `timeseries`, `finetune`, `quantize`, `onnx`, `conversion`), global
+  `language`, `audio`, `multimodal`, `tabular`, `timeseries`, `training`, `quantize`, `onnx`, `conversion`), global
   invariants, and links (directly or through each package's contract) to the other 30 per-directory `EGM.md` contracts.
   Read the target directory's `EGM.md` (including its `## Verification` command) before modifying code in it. Note that
   `models/` holds maintainer conversion and reference-generation scripts, not the installed package.
@@ -17,9 +17,9 @@ Repository-specific reference for `Meristax` (`meristax`, Python 3.12–3.14 mul
 - **Post-change sync:** After checks pass, update every affected per-directory `EGM.md` in its existing style (no prior
   approval needed). When behavior or an approved design changes, check [public guides](docs/index.md),
   [examples](examples/README.md), [packaged skill](src/meristax/.agents/skills/meristax/SKILL.md) and README in the same
-  revision. Update the affected ones, regenerate the fine-tuning reference when its public API changes and report
-  material decisions to leave them unchanged. For shared contracts verify the starter and notify the docs maintainer of
-  affected journeys and orchestration guidance. Edit skill sources here. Distribution copies are generated.
+  revision. Update the affected ones, regenerate the training reference when its public API changes and report material
+  decisions to leave them unchanged. For shared contracts verify the starter and notify the docs maintainer of affected
+  journeys and orchestration guidance. Edit skill sources here. Distribution copies are generated.
 - **Scratch & intake:** Write ephemeral EGM scratch (briefs, plans, checklists, reports) to git-ignored `tmp/egm/`. Raw
   team intake lives in git-ignored `tmp/intake/`; extract durable constraints into `docs/designs/` only when asked, and
   never link `tmp/intake/` from tracked files.
@@ -30,14 +30,21 @@ edits.
 
 ## Cross-Cutting Code Conventions
 
+- Use `meristax.training as mxt` for fresh and pretrained models and `auxinax.training as axt` for optimizer
+  integration. Keep PEFT delta APIs such as `FineTuneBundle` distinct from generic `TrainingPlan` construction. When
+  changing a shared plan contract, exercise both the [scratch example](docs/tutorials/train-from-scratch.md) and
+  [LoRA workflow](docs/tutorials/lora.md).
+
 - **API & checkpoint stability:** Numerical values, shapes, dtypes, Equinox PyTree leaf structure, public import paths,
   and checkpoint signatures (`meristax.serialization.load_weights`) are public API. Keep optional extras lazy with an
   actionable `ImportError` naming the extra, and do not add compatibility aliases for renamed parameters unless asked.
+
 - **Unbatched modules & PRNG-free inference:** Models and layers process one unbatched example (`jax.vmap` batches; see
   [src/meristax/EGM.md](src/meristax/EGM.md) for `T0` and modality exceptions). Forward and feature endpoints take
   `key: PRNGKeyArray | None = None` (fine-tuning wrappers pass `key=None` explicitly, overriding non-`None` defaults)
   and split keys with `meristax.core._prng.split_for_mode` so `key=None` works under static `inference=True`
   ([src/meristax/core/EGM.md](src/meristax/core/EGM.md)).
+
 - **Parameters, buffers, and static tables:** Optimizers update every trainable array leaf (weight decay moves leaves
   even through `stop_gradient`). Compute static-config tables (RoPE frequencies, coordinate grids) via properties
   instead of storing them; declare non-trained stored arrays with `meristax.core.parameters.buffer()` and read them
@@ -45,6 +52,7 @@ edits.
   model-identity hashes include their settings (`meristax.core.paths.computed_value_settings`). Checkpoints name tensors
   by PyTree path, so renaming or reshaping a leaf breaks every published checkpoint of that model: re-convert and
   republish it ([src/meristax/EGM.md](src/meristax/EGM.md)).
+
 - **Low-precision (`bfloat16`) numerics:** Compute numerically sensitive ops (attention logits, softmax, norms, scan
   exponents, pooling accumulators) in at least `float32` and cast back to the input dtype; for a matmul such as
   attention logits, pass `preferred_element_type=jnp.float32` so a bfloat16 product is accumulated in float32, not
@@ -77,7 +85,7 @@ devenv shell -- uv run ruff format --check src tests examples models            
 devenv shell -- uv run mdformat --check --wrap 120 ./*.md LICENSES docs examples models src tests
 devenv shell -- uv run ty check src                                                # type check
 devenv shell -- uv run python tests/ci_shards.py validate                          # CI test-shard coverage
-devenv shell -- uv run python docs/reference/generate_api_reference.py --check     # finetune API docs sync
+devenv shell -- uv run python docs/reference/generate_api_reference.py --check     # training API docs sync
 devenv shell -- uv run pytest -q                                                   # offline suite, parallel
 ```
 

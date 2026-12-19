@@ -102,11 +102,11 @@ auto-imports every module and merges each module's `__all__` into the package na
   v1.0.26 `vision_transformer.py:1075`; also without a global embedding, like timm's Eva-based DINOv3 `eva.py:894`),
   which leaves `key` to the rotary jitter that `_run_blocks` splits from it; it returns `rotary` only at inference, and
   `None` otherwise. `_run_blocks(prepared, *, key, inference, token_transform=None, token_transform_key=None)` runs the
-  blocks and the hook. `meristax.finetune.peft.prompts` inserts prompt tokens through `features(token_transform=...)`
+  blocks and the hook. `meristax.training.peft.prompts` inserts prompt tokens through `features(token_transform=...)`
   and treats a model as ViT-like when its callable `features` has a `token_transform` parameter.
   `[vit.py:VisionTransformer.features]`, `[vit.py:VisionTransformer._prepare_tokens]`,
-  `[vit.py:VisionTransformer._run_blocks]`, `[../../finetune/peft/prompts.py:_meristax_vit_features]`,
-  `[../../finetune/peft/prompts.py:_is_meristax_vit_like]`
+  `[vit.py:VisionTransformer._run_blocks]`, `[../../training/peft/prompts.py:_meristax_vit_features]`,
+  `[../../training/peft/prompts.py:_is_meristax_vit_like]`
 - Factories over `_VIT_REGISTRY` via
   `_build_vit(variant, pretrained=False, inference_mode=True, key=None, **overrides)`: `vit_*` (take `**kwargs`), and
   `dinov2_*`, `dinov3_*`, `lingbot_*`, `eupe_*`, `siglip2_*`, `tips_*`, `vit5_*` (take

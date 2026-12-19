@@ -27,7 +27,7 @@ specs):
   ~1.39 GiB in native `bfloat16`) for `RhizomeResearch/embeddinggemma-2` on Hugging Face Hub. EmbeddingGemma 2 maps text
   (including code), images, audio, and timestamped video into a shared 768-dimensional L2-normalized space with
   Matryoshka Representation Learning (MRL) truncation (`512`, `256`, `128`). It supports selective modality loading via
-  per-component Hub subfolders, multi-tower `meristax.finetune` (`mxft`) and Design 03 weight quantization (`mxq`),
+  per-component Hub subfolders, multi-tower `meristax.training` (`mxt`) and Design 03 weight quantization (`mxq`),
   multi-GPU sharding, and modular opset-18 ONNX export via `jax2onnx`.
 
 The per-directory `EGM.md` contracts document the code that implements this design (see
@@ -67,7 +67,7 @@ Users wanting multimodal embeddings, fine-tuning, weight quantization, multi-GPU
     audio STFT or `[0, 1]` images into native `bfloat16` checkpoints either crashed `lax.conv_general_dilated` (mixed
     `float32`/`bfloat16`) or silently promoted activations to `float32` unless tower entries cast to the projection's
     compute dtype.
-  - Canonical parameter tagging missed `ffn1`/`ffn2` and GeGLU `gate`/`up`/`down`; `meristax.finetune` collapsed
+  - Canonical parameter tagging missed `ffn1`/`ffn2` and GeGLU `gate`/`up`/`down`; `meristax.training` collapsed
     independent `blocks.0..N` stacks across text (`24L`), vision (`16L`), and audio (`12L`) in LLRD and partial
     fine-tuning; and `extract_features` silently fell back to `<bos>` `"cls"` pooling on unknown token models while
     `FeatureSpec.mask_field` hardcoded `True = padding` polarity and rejected nested attributes.
@@ -113,7 +113,7 @@ Users wanting multimodal embeddings, fine-tuning, weight quantization, multi-GPU
   `mxmm.embeddinggemma2(...)` enforcing pre-allocation cumulative `CheckpointLimits`, uniform single-device or
   replicated multi-GPU `device=` placement, and single-directory `save_model` / `from_pretrained` round-trips via
   `model.model_config`.
-- **Multi-tower `meristax.finetune`, Design 03 weight quantization, multi-GPU, and modular `jax2onnx`:** Scope
+- **Multi-tower `meristax.training`, Design 03 weight quantization, multi-GPU, and modular `jax2onnx`:** Scope
   multi-tower LLRD, uniform-LR PEFT/quantization groups, `partial_ft_last_k_blocks`, `partial_unfreeze`, and `masks.py`
   via `depth_scope` derived from `tagged("multimodal.*")`; add `FeatureSpec.mask_polarity`, dotted `mask_field`
   traversal, and `default_feature_spec()`; keep every linear layer compatible with PEFT wrappers and Design 03 weight
@@ -131,7 +131,7 @@ Users wanting multimodal embeddings, fine-tuning, weight quantization, multi-GPU
 - **Dataset pipelines or compressed media decoding in `meristax`:** Dataset iteration, shuffling, caching, Grain
   workers, and MP4/WebM/MP3/FLAC decoding remain in callers and `xylax`.
 - **Generic multimodal base classes or `meristax.catalog` integration:** No `MultimodalModel` base class,
-  `meristax.multimodal.layers`, `meristax.finetune.multimodal`, or separate video-tower class with a single multimodal
+  `meristax.multimodal.layers`, `meristax.training.multimodal`, or separate video-tower class with a single multimodal
   family; `EmbeddingGemma2` is omitted from experimental `meristax.catalog._CATALOG_PROVIDERS`.
 - **Checkpoint format changes (`format_version = 2`):** No changes to the `format_version = 1` checkpoint layout,
   `_hub.py` download protocol, [02-pretrained-weights.md](02-pretrained-weights.md), or
@@ -297,8 +297,8 @@ helpers, and invariants implementing this specification. This document does not 
 - [src/meristax/vision/layers/EGM.md](../../src/meristax/vision/layers/EGM.md) and
   [src/meristax/vision/models/sam3/EGM.md](../../src/meristax/vision/models/sam3/EGM.md): `static_table` and
   `chunked_attention` reuse.
-- [src/meristax/finetune/EGM.md](../../src/meristax/finetune/EGM.md) and
-  [src/meristax/finetune/peft/EGM.md](../../src/meristax/finetune/peft/EGM.md): `ParamInfo.depth_scope`, multi-tower
+- [src/meristax/training/EGM.md](../../src/meristax/training/EGM.md) and
+  [src/meristax/training/peft/EGM.md](../../src/meristax/training/peft/EGM.md): `ParamInfo.depth_scope`, multi-tower
   LLRD / uniform-LR PEFT and quantization grouping, per-scope partial/surgical selection, `FeatureSpec.mask_polarity`,
   dotted `mask_field`, `default_feature_spec()`, and `call_base` delegation to `_call_vector_module`.
 
@@ -307,7 +307,7 @@ helpers, and invariants implementing this specification. This document does not 
 ```text
 Package Import DAG (A ──► B means "A imports B", matching Design 03; verified by test_import_firewall.py)
 
-  meristax.finetune  /  meristax.quantize
+  meristax.training  /  meristax.quantize
           │
           ▼
   meristax.multimodal (lazy root; sibling preprocessing.py is JAX-free)
@@ -373,7 +373,7 @@ Unbatched EmbeddingGemma2 Execution & Modular ONNX Seams
 
 - **Shared core ops:** `rms_norm` wraps `eqx.nn.RMSNorm` in float32; `_call_vector_module` and `_layer_compute_dtype`
   uniformly dispatch and inspect plain layers, PEFT wrappers, `QArray`, `FakeQuantized`, `_FixedCodes`, and
-  `_ResolvedLayer` without importing `lignax` or `finetune`; `chunked_attention` lifts SAM 3.1's chunked attention into
+  `_ResolvedLayer` without importing `lignax` or `training`; `chunked_attention` lifts SAM 3.1's chunked attention into
   `meristax.core.layers.attention` with native GQA/MQA, exact-multiple pad skipping, `v.dtype` softmax cast-back, and
   strict `inference is False` rematerialization; `_fused_attention` adds explicit `scale` forwarding and a
   `head_dim <= 128` (`% 8 == 0`) cuDNN guard; and `static_table` moves to `meristax.core.paths`.
@@ -539,7 +539,7 @@ Verified against pinned upstream `google/embeddinggemma-2@f9972ac22e696a105c4822
 | Removing `[audio]`, `[clip]`, `[language]` extras and binary `.model` TIPS loading          | Breaks pre-3.0.0 callers pinning old extras or passing raw `.model` paths to `SentencePieceTokenizer`.                                       | `3.0.0` is unreleased; document exact migrations in [docs/reference/compatibility.md](../reference/compatibility.md), raise actionable `ImportError` / `ValueError` diagnostics naming `[tokenizers]` / `tokenizer.json`, and preserve older Hub commits by 40-char SHA.                                                    |
 | Bumping `[dependency-groups].reference` to `transformers>=5.18.0`                           | Upstream `transformers` API churn could break existing reference-parity or converter scripts.                                                | Verify existing `--group reference` parity scripts and `models/validate_references.py` under `transformers>=5.18.0`.                                                                                                                                                                                                        |
 | AST `5e-4` spectrogram tolerance relaxation and `ftfy` removal in `ClipBpeTokenizer`        | Slight FFT rounding drift in AST; broken mojibake text is no longer auto-repaired for SAM 3.1.                                               | Verify end-to-end AST model logits (feeding pure-NumPy spectrograms) stay within `5e-4` and pin multi-rate resampling in `tests/data/ast_resampling_reference.npz`; match `transformers.CLIPTokenizerFast` behavior and document mojibake caveat.                                                                           |
-| Integration with Design 03 (`meristax.quantize`, `core/_quantize.py`, `finetune/labels.py`) | `_FixedCodes`, `quant_scale`/`quant_zero_point` labels, or `lignax` lazy-import checks could diverge on multimodal models.                   | Reuse `core._quantize` (`logical_weight_dtype` extended for `_FixedCodes`), scope uniform-LR labels per `depth_scope`, test real `mxq` workflows on `EmbeddingGemma2`, and preserve `assert "lignax" not in sys.modules` in `test_distribution.py`.                                                                         |
+| Integration with Design 03 (`meristax.quantize`, `core/_quantize.py`, `training/labels.py`) | `_FixedCodes`, `quant_scale`/`quant_zero_point` labels, or `lignax` lazy-import checks could diverge on multimodal models.                   | Reuse `core._quantize` (`logical_weight_dtype` extended for `_FixedCodes`), scope uniform-LR labels per `depth_scope`, test real `mxq` workflows on `EmbeddingGemma2`, and preserve `assert "lignax" not in sys.modules` in `test_distribution.py`.                                                                         |
 | `xylax` preprocessing or Hub multi-subfolder partial publish drift                          | Subtle numerical mismatch between standalone helpers and `xylax`, or half-uploaded Hub commits.                                              | Pin `EmbeddingGemma2PreprocessingSpec.fingerprint()` in `text/config.json["input_spec"]`, run `models/hub_publish.py --dry-run`, and upload via single Hub commits per repo (`plan_repository` enforces complete staging).                                                                                                  |
 
 ______________________________________________________________________
@@ -577,7 +577,7 @@ ______________________________________________________________________
 
 ### Hub Publication Status and Rollback
 
-- **Publication status:** All code, conversion scripts, modular ONNX export, offline/ONNX/finetune/quantization tests,
+- **Publication status:** All code, conversion scripts, modular ONNX export, offline/ONNX/training/quantization tests,
   and local live parity checks are implemented and verified. Publishing `text/tokenizer.json` to
   `RhizomeResearch/tips-vitb14-hr` and publishing `RhizomeResearch/embeddinggemma-2` (updating
   `src/meristax/_hub_manifest.json`, `models/huggingface/repositories.toml`, `LICENSES/pretrained/`, and

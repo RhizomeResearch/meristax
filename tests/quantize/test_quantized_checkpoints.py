@@ -23,8 +23,8 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-import meristax.finetune as mxft
 import meristax.quantize as mxq
+import meristax.training as mxt
 from meristax import _hub
 from meristax._io import canonical_json
 from meristax._safetensors import (
@@ -36,7 +36,6 @@ from meristax._safetensors import (
 from meristax.core._quantize import has_compute_layers
 from meristax.core.layers import ActQuantized, ComputeLinear
 from meristax.core.tags import Path as TagPath
-from meristax.finetune.peft.lora import LoRAConfig, apply_lora
 from meristax.multimodal.models.embeddinggemma2.audio import (
     AudioAttention,
     AudioRelPositionalEncoding,
@@ -54,6 +53,7 @@ from meristax.serialization import (
     load_weights,
     save_model,
 )
+from meristax.training.peft.lora import LoRAConfig, apply_lora
 from meristax.vision.models.vit import VisionTransformer
 
 
@@ -423,7 +423,7 @@ def test_quantized_checkpoint_sharded_stateful_from_pretrained_and_model_card(
     # 4. Non-quantized model holding PEFT wrappers remains saveable via save_model
     float_lora = apply_lora(
         odd_lin,
-        LoRAConfig(rank=2, target=mxft.TargetSpec(include=("weight",))),
+        LoRAConfig(rank=2, target=mxt.TargetSpec(include=("weight",))),
         key=jr.PRNGKey(45),
     )
     float_peft_ckpt = save_model(tmp_path / "float_peft", float_lora, {})
@@ -787,7 +787,7 @@ def test_quantized_checkpoint_save_rejects_invalid_trees(tmp_path: Path) -> None
 
     qlora_base = apply_lora(
         q_base,
-        LoRAConfig(rank=4, target=mxft.TargetSpec(include=("fc1.weight",))),
+        LoRAConfig(rank=4, target=mxt.TargetSpec(include=("fc1.weight",))),
         key=jr.PRNGKey(21),
     )
     with pytest.raises(ValueError, match="PEFT"):
@@ -1218,7 +1218,7 @@ def test_activation_checkpoint_rejects_learned_scales_and_float_peft(
 
     vit_act_lora = apply_lora(
         _calibrate_vit(vit, img),
-        LoRAConfig(rank=2, target=mxft.TargetSpec(tags_any=("attention.qkv",))),
+        LoRAConfig(rank=2, target=mxt.TargetSpec(tags_any=("attention.qkv",))),
         key=jr.PRNGKey(33),
     )
     with pytest.raises(ValueError, match="PEFT"):
@@ -1323,7 +1323,7 @@ def test_non_strict_load_matches_common_activation_sites_in_both_directions(
 
 
 def test_weight_tags_select_the_readout_inside_a_composite_head(tmp_path: Path):
-    from meristax.finetune.heads import MLPHead
+    from meristax.training.heads import MLPHead
 
     tagger_calls: list[tuple[str | int, ...]] = []
 
@@ -1580,14 +1580,14 @@ def compute_vit():
     p_attn = mxq.compute_plan(
         vit,
         lc.presets.fp8_rowwise,
-        target=mxft.TargetSpec(include=("*attn*",)),
+        target=mxt.TargetSpec(include=("*attn*",)),
         min_in_features=16,
         min_out_features=16,
     )
     p_mlp = mxq.compute_plan(
         vit,
         lc.presets.nvfp4,
-        target=mxft.TargetSpec(include=("*mlp*",)),
+        target=mxt.TargetSpec(include=("*mlp*",)),
         min_in_features=16,
         min_out_features=16,
     )
@@ -1663,7 +1663,7 @@ def test_compute_checkpoint_checks_policy_and_matching_sites(compute_vit, tmp_pa
         mxq.compute_plan(
             vit,
             lc.presets.mxfp8,
-            target=mxft.TargetSpec(include=("*attn*", "*mlp*")),
+            target=mxt.TargetSpec(include=("*attn*", "*mlp*")),
             min_in_features=16,
             min_out_features=16,
         ),
@@ -1794,7 +1794,7 @@ def test_compute_checkpoint_reconstructs_and_checks_quantized_weights(tmp_path: 
         mxq.compute_plan(
             mlp_q,
             lc.presets.nvfp4,
-            target=mxft.TargetSpec(include=("fc1.weight",)),
+            target=mxt.TargetSpec(include=("fc1.weight",)),
             min_in_features=16,
             min_out_features=16,
         ),
@@ -1845,7 +1845,7 @@ def test_compute_checkpoint_rejects_peft_and_unregistered_operand_quantizers(
 ):
     lora_comp = apply_lora(
         compute_mlp,
-        LoRAConfig(rank=4, target=mxft.TargetSpec(include=("fc1.weight",))),
+        LoRAConfig(rank=4, target=mxt.TargetSpec(include=("fc1.weight",))),
         key=jr.PRNGKey(66),
     )
     with pytest.raises(ValueError, match="PEFT wrappers"):
@@ -2021,7 +2021,7 @@ def test_packed_lookup_survives_reload_resolution_and_adapter_lineage(
 ):
     from meristax.core._quantize import logical_param_count
     from meristax.core.parameters import trainable_mask
-    from meristax.finetune.peft._compat import hash_inexact_pytree
+    from meristax.training.peft._compat import hash_inexact_pytree
 
     m = _TableModel(key=jr.key(43))
     spec = lignax.presets.w4_per_channel
@@ -2094,22 +2094,22 @@ def test_packed_lookup_survives_reload_resolution_and_adapter_lineage(
         np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
     adapters = apply_lora(
         loaded,
-        LoRAConfig(rank=2, target=mxft.TargetSpec(include=("proj",))),
+        LoRAConfig(rank=2, target=mxt.TargetSpec(include=("proj",))),
         key=jr.key(20),
     )
-    mxft.save_delta(
+    mxt.save_delta(
         adapters,
         tmp_path / "delta",
         base_model=loaded,
-        spec=mxft.TrainableSpec(mode="peft", method_name="lora", train_head=False),
+        spec=mxt.TrainableSpec(mode="peft", method_name="lora", train_head=False),
     )
-    mxft.load_delta(unpacked, tmp_path / "delta")
+    mxt.load_delta(unpacked, tmp_path / "delta")
     changed = eqx.tree_at(
         lambda m: m.tokens.weight.scale, loaded, loaded.tokens.weight.scale * 2
     )
     assert digest(changed) != digest(loaded)
     with pytest.raises(ValueError):
-        mxft.load_delta(changed, tmp_path / "delta")
+        mxt.load_delta(changed, tmp_path / "delta")
     with pytest.raises(ValueError, match="shared packed embedding"):
         shared = jax.tree.map(lambda x: x, (loaded.tokens, loaded.tokens))
         mxq.call_resolved(shared, lambda _: None)

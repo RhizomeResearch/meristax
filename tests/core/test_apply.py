@@ -53,8 +53,8 @@ def test_layers_that_need_a_key_get_one_per_vector_from_their_call_site(apply):
 def test_call_vector_module_and_layer_compute_dtype_across_wrappers():
     import lignax
 
-    import meristax.finetune as mxft
     import meristax.quantize as mxq
+    import meristax.training as mxt
 
     linear = eqx.nn.Linear(8, 8, use_bias=False, key=jr.PRNGKey(0))
     x = jr.normal(jr.PRNGKey(1), (8,))
@@ -76,9 +76,9 @@ def test_call_vector_module_and_layer_compute_dtype_across_wrappers():
     holder = _Holder(linear_bf16)
 
     # PEFT LoRA wrapper around bfloat16 Linear.
-    lora_holder = mxft.apply_lora(
+    lora_holder = mxt.apply_lora(
         holder,
-        mxft.LoRAConfig(rank=2, alpha=4.0, target=mxft.TargetSpec(include=("fc",))),
+        mxt.LoRAConfig(rank=2, alpha=4.0, target=mxt.TargetSpec(include=("fc",))),
         key=jr.PRNGKey(2),
     )
     assert _layer_compute_dtype(lora_holder.fc) == jnp.bfloat16

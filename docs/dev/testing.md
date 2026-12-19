@@ -8,13 +8,13 @@ coverage.
 ## Layout
 
 `tests/` mirrors the package. Each subpackage has a directory (`core/`, `vision/`, `audio/`, `language/`, `multimodal/`,
-`tabular/`, `timeseries/`, `conversion/`, `finetune/`, `quantize/`) holding one `test_<module>.py` file per source
+`tabular/`, `timeseries/`, `conversion/`, `training/`, `quantize/`) holding one `test_<module>.py` file per source
 module, and tests of top-level modules (serialization, catalog, registry, utilities, pretrained metadata, documentation
 snippets, distribution, package metadata, upstream reference parity) sit directly in `tests/`. Cross-cutting export
 checks over every model family (ONNX export, PRNG-free inference) live in `interop/`. Shared helpers are imported from
 `support/` (`support.optional`, `support.pathlike`, `support.jaxpr`, `support.random_models`), the model, layer, and
-fine-tuning inventories from `cases/`, and checked-in fixtures are read from `data/`. Every test directory is a package,
-and fine-tuning fixtures import as `finetune.fixtures`.
+training inventories from `cases/`, and checked-in fixtures are read from `data/`. Every test directory is a package,
+and training fixtures import as `training.fixtures`.
 
 Tests that need some values, but not those of an initializer, take them from `support.random_models`: `normal` draws
 inputs, and `random_module` and `random_model_case` fill a module or a tiny production model. They use NumPy, while each
@@ -22,12 +22,13 @@ initializer and each new shape of `jax.random.normal` compiles a program of its 
 
 ## Testing the guides
 
-The `docs:finetune` job uses the locked dev environment plus `multimodal` and `extras`. While sibling releases are
+The `docs:training` job uses the locked dev environment plus `multimodal` and `extras`. While sibling releases are
 pending, CI resolves `LIGNAX_REF` and `AUXINAX_REF` against the authoritative GitLab projects and prints each exact
-commit. Both default to `main`. Set the refs to reviewed commits to reproduce a candidate run. Clear `AUXINAX_REF` to
-validate the released distribution. The Lignax checkout ends when the lock no longer includes its editable source. The
-minimum-version and isolated wheel jobs on tags resolve Lignax from the package index. Branch pipelines can use a
-locally built candidate while the lock still references the sibling checkout.
+commit. Both default to `main`. Set the refs to reviewed commits to reproduce a candidate run. On non-tag pipelines a
+full 40-character Git commit SHA in `AUXINAX_REF` also pins the Auxinax peer for starter qualification. Clear
+`AUXINAX_REF` to validate the released distribution. The Lignax checkout ends when the lock no longer includes its
+editable source. The minimum-version and isolated wheel jobs on tags resolve Lignax from the package index. Branch
+pipelines can use a locally built candidate while the lock still references the sibling checkout.
 
 With both dependencies available, use the same commands locally. Add `UV_FIND_LINKS` pointing at the built sibling
 wheels to resolve unpublished versions.
@@ -95,7 +96,7 @@ safe to run in any order on any worker: write only under `tmp_path`, scope `chdi
 `monkeypatch`, and leave global registries and JAX configuration unchanged.
 
 CI splits the suite into four shards, each run with the same xdist options through
-`uv run python tests/ci_shards.py <shard>`: `finetune` (`tests/finetune`), `sam3` (`tests/vision/test_sam3*.py`),
+`uv run python tests/ci_shards.py <shard>`: `training` (`tests/training`), `sam3` (`tests/vision/test_sam3*.py`),
 `vision` (the rest of `tests/vision`), and `other` (every remaining test). The shards are directories and file patterns,
 so a new test file joins one without an edit, and `validate` checks that together they collect each test exactly once.
 
@@ -211,7 +212,7 @@ done
 uv venv "$wheels/clean" --python 3.12
 uv pip install --python "$wheels/clean/bin/python" "$wheels"/*.whl "jax==0.11.2" "jaxlib==0.11.2"
 uv pip check --python "$wheels/clean/bin/python"
-"$wheels/clean/bin/python" -I examples/finetuning/quantized_recovery.py
+"$wheels/clean/bin/python" -I examples/training/quantized_recovery.py
 ```
 
 For the [distribution tests](../../tests/test_distribution.py), start with an empty `dist/` and the development
@@ -260,7 +261,7 @@ the results.
 ## Maintaining the API reference
 
 The API reference is deterministic checked-in Markdown generated directly from the live objects in
-`meristax.finetune.__all__`; no site generator or theme stack is required. After changing the public fine-tuning API,
+`meristax.training.__all__`; no site generator or theme stack is required. After changing the public training API,
 regenerate it from the repository root:
 
 ```bash

@@ -541,11 +541,11 @@ that differ from their defaults.
 
 - **Imports:**
   - This package imports `meristax.core`, `meristax.serialization.Placement`, `meristax._safetensors._host_array`,
-    `meristax._io.sha256_file` and `lignax`. Import `meristax.finetune` inside functions for `target` resolution, QLoRA
+    `meristax._io.sha256_file` and `lignax`. Import `meristax.training` inside functions for `target` resolution, QLoRA
     initialization and the model hash in `compare_ptq`. Comparison imports checkpoint readers and writers locally.
   - It never imports a modality package, `meristax.onnx`, `optax` or `auxinax`, and reaches SciPy only through the MILP
     solver of `lignax`.
-  - `meristax.finetune`, `meristax.serialization` and `meristax.onnx` never import this package; they use
+  - `meristax.training`, `meristax.serialization` and `meristax.onnx` never import this package; they use
     `meristax.core._quantize`.
   - `tests/quantize/test_pipeline.py::test_pipeline_imports_no_optional_package` checks the optional packages.
 - **JAX APIs:** no `jax._src` imports. `emit` reads its debug effect from a traced public callback

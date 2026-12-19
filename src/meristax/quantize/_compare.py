@@ -368,8 +368,8 @@ def compare_ptq(
     eligible artifact. A failed confirmation ends the comparison. Monitoring
     vetoes adjust across all groups and candidates sharing a decision split.
     """
-    from meristax.finetune.peft._compat import hash_inexact_pytree
     from meristax.serialization import save_model
+    from meristax.training.peft._compat import hash_inexact_pytree
 
     if not callable(forward) or not callable(metric):
         raise ValueError("Provide callable forward and metric functions.")

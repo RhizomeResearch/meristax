@@ -20,15 +20,6 @@ from lignax.ptq import InputStats
 
 import meristax.quantize as mxq
 from meristax.core._quantize import is_act_quant_wrapper
-from meristax.finetune import load_delta, save_delta
-from meristax.finetune.config import TargetSpec
-from meristax.finetune.peft.lora import (
-    LoRAConfig,
-    LoRALinear,
-    LoRAMergedLinear,
-    RsLoRAConfig,
-    strip_lora,
-)
 from meristax.quantize import _cloq
 from meristax.quantize._cloq import apply_cloq
 from meristax.quantize._configs import WeightPTQConfig
@@ -40,6 +31,15 @@ from meristax.quantize._input_stats import (
 from meristax.quantize._paths import compute_model_value_digest
 from meristax.quantize._ptq import quantize_weights
 from meristax.serialization import from_pretrained, save_model
+from meristax.training import load_delta, save_delta
+from meristax.training.config import TargetSpec
+from meristax.training.peft.lora import (
+    LoRAConfig,
+    LoRALinear,
+    LoRAMergedLinear,
+    RsLoRAConfig,
+    strip_lora,
+)
 from meristax.vision.models import VisionTransformer
 from support.quantized import assert_same_arrays
 from support.random_models import normal, random_module
@@ -478,7 +478,7 @@ import lignax
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 import meristax.quantize as mxq
 from meristax.quantize import _cloq
 from meristax.quantize._cloq import apply_cloq
@@ -488,7 +488,7 @@ model = eqx.nn.Linear(16, 16, key=jax.random.key(0))
 x = np.random.default_rng(0).normal(size=(64, 16)).astype(np.float32)
 fn = eqx.filter_jit(lambda model, x: jax.vmap(model)(x))
 plan = mxq.weight_plan(model, lignax.presets.make_nf4(block_size=16), min_in_features=1)
-lora = mxft.LoRAConfig(rank=3, target=mxft.TargetSpec(include=("weight",)))
+lora = mxt.LoRAConfig(rank=3, target=mxt.TargetSpec(include=("weight",)))
 
 def calibrated(base_method):
     def apply(model, **kwargs):

@@ -12,7 +12,7 @@
 
 ## Adapt, store and serve
 
-- [Fine-tuning](finetuning/index.md) maps methods to selectors, heads and optimizer integration.
+- [Training](training/index.md) maps methods to selectors, heads and optimizer integration.
   [Customization](customization.md) covers your own components.
 - [Checkpoints](checkpoints.md) describes loading, validation and state. [Calibration](calibration.md) explains the data
   needed by each [quantization](quantization.md) method.

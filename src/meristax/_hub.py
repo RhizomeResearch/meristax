@@ -78,7 +78,7 @@ _CHECKPOINT_SHARD = file_matcher(tensor_file_patterns(CHECKPOINT_TENSORS)[1:])
 # push replaces exactly these files of the directory it uploads to.
 CHECKPOINT_PATTERNS = (CHECKPOINT_CONFIG, *_CHECKPOINT_WEIGHTS, CHECKPOINT_STATE)
 CHECKPOINT_FILE = file_matcher(CHECKPOINT_PATTERNS)
-# The document and tensor files of a meristax.finetune bundle directory.
+# The document and tensor files of a meristax.training bundle directory.
 BUNDLE_DOCUMENT = "adapter_config.json"
 BUNDLE_TENSORS = "adapter_model"
 BUNDLE_STATE = "state"

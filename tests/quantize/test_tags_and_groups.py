@@ -13,17 +13,17 @@ import jax.tree_util as jtu
 import lignax
 import pytest
 
-import meristax.finetune as mxft
 import meristax.quantize as mxq
-from finetune.fixtures import FLAT_GRAPH_BUFFERS, FlatGraphModel, flat_graph_tagger
+import meristax.training as mxt
 from meristax.core import parameters
 from meristax.core.emamodel import update_ema_model
 from meristax.core.layers.norm import LayerScale
 from meristax.core.tags import CANONICAL_TAGS, canonical_tags_for_path
-from meristax.finetune.labels import make_param_labels
-from meristax.finetune.regularization import mixout_tree
-from meristax.finetune.tags import infer_role, iter_param_infos
+from meristax.training.labels import make_param_labels
+from meristax.training.regularization import mixout_tree
+from meristax.training.tags import infer_role, iter_param_infos
 from meristax.utils import count_params
+from training.fixtures import FLAT_GRAPH_BUFFERS, FlatGraphModel, flat_graph_tagger
 
 
 class _ScaleLayer(eqx.Module):
@@ -132,7 +132,7 @@ import meristax
 
 assert "lignax" not in sys.modules
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 from meristax.serialization import load_weights, save_model
 from meristax.utils import count_params
 
@@ -153,14 +153,14 @@ class TinyFloat(eqx.Module):
 
 model = TinyFloat(key=jr.PRNGKey(0))
 assert count_params(model) > 0
-plan = mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="full"))
-mxft.validate_plan(plan)
-lora = mxft.apply_lora(
+plan = mxt.prepare_training(model, trainable=mxt.TrainableSpec(mode="full"))
+mxt.validate_plan(plan)
+lora = mxt.apply_lora(
     model,
-    mxft.LoRAConfig(rank=2, target=mxft.TargetSpec(include=("linear",))),
+    mxt.LoRAConfig(rank=2, target=mxt.TargetSpec(include=("linear",))),
     key=jr.PRNGKey(1),
 )
-_ = mxft.extract_features(model, jnp.ones((8,)), pool="none")
+_ = mxt.extract_features(model, jnp.ones((8,)), pool="none")
 ckpt = {str(tmp_path / "float_ckpt")!r}
 save_model(ckpt, model, {{"dim": 8}})
 _ = load_weights(model, path=ckpt, dtype=jnp.bfloat16)
@@ -232,8 +232,8 @@ def test_lazy_leaf_roles_masks_partition_ema_and_mixout():
             return ("head",)
         return ()
 
-    e2e_split = mxft.prepare_finetune(
-        qat_model, trainable=mxft.quant_scales_trainable_spec()
+    e2e_split = mxt.prepare_training(
+        qat_model, trainable=mxt.quant_scales_trainable_spec()
     )
     e2e_wd = parameters.weight_decay_mask(
         e2e_split.trainable, tagger=shape_inspecting_tagger
@@ -375,8 +375,8 @@ def test_evaluate_tagger_custom_head_and_flat_graph_buffers():
     assert t_mask.modules["blocks.1.attn.qkv"].weight.quantizer.raw_scale is False
 
     fixed = mxq.prepare_fixed_codes(lignax.convert(qat_flat), train_zero_points=True)
-    tuning = mxft.prepare_finetune(
-        fixed, trainable=mxft.quant_scales_trainable_spec(), tagger=flat_graph_tagger
+    tuning = mxt.prepare_training(
+        fixed, trainable=mxt.quant_scales_trainable_spec(), tagger=flat_graph_tagger
     )
     blocked = tuning.trainable_mask.modules["blocks.1.attn.qkv"].weight
     assert blocked.scale is False and blocked.zero_point is False
@@ -398,17 +398,15 @@ def test_selectors_layerscale_glob_does_not_collide_with_qarray_scale():
     q_model = _quantize_block_qkv_and_fc1(model, nf4_spec, convert=True)
 
     # include=("*.scale",) selects ONLY _ScaleLayer.scale, never QArray.scale
-    selected_scales = mxft.resolve_target(
-        q_model, mxft.TargetSpec(include=("*.scale",))
-    )
+    selected_scales = mxt.resolve_target(q_model, mxt.TargetSpec(include=("*.scale",)))
     assert len(selected_scales) == 2
     assert all(
         info.path[-2] == "gain" and info.path[-1] == "scale" for info in selected_scales
     )
 
     # exclude=("*.scale",) drops LayerScale.scale but retains quantized linear weights
-    kept = mxft.resolve_target(
-        q_model, mxft.TargetSpec(tags_any=("attention.qkv",), exclude=("*.scale",))
+    kept = mxt.resolve_target(
+        q_model, mxt.TargetSpec(tags_any=("attention.qkv",), exclude=("*.scale",))
     )
     assert len(kept) == 2
     assert all(info.path[-3:] == ("qkv", "weight", "scale") for info in kept)
@@ -441,7 +439,7 @@ def test_fixed_code_tuning_preserves_codes_and_dequantization_gradients(
     model = mxq.prepare_fixed_codes(
         eqx.tree_at(lambda m: m.weight, base, q), train_zero_points=train_zero_points
     )
-    plan = mxft.prepare_finetune(model, trainable=mxft.quant_scales_trainable_spec())
+    plan = mxt.prepare_training(model, trainable=mxt.quant_scales_trainable_spec())
     assert plan.report.trainable_params == 1 + train_zero_points
     assert sum(plan.report.frozen_by_label.values()) == 8
     assert (
@@ -508,7 +506,7 @@ def test_fixed_code_tuning_positivity_floor_and_recovery_gradient():
 
     min_scale = 1e-3
     model = mxq.prepare_fixed_codes(q_holder, min_scale=min_scale)
-    plan = mxft.prepare_finetune(model, trainable=mxft.quant_scales_trainable_spec())
+    plan = mxt.prepare_training(model, trainable=mxt.quant_scales_trainable_spec())
     codes_sum = float(jnp.sum(q.values.astype(jnp.float32)))
     assert codes_sum > 0.0
 
@@ -559,12 +557,12 @@ def test_role_precedence_disjoint_llrd_groups_and_scale_only_selection():
     qat_model = lignax.prepare(model, plan)
 
     # Uniform LR: five disjoint non-PEFT families preserve every tag across group merging
-    ft_uniform = mxft.prepare_finetune(
+    ft_uniform = mxt.prepare_training(
         qat_model,
-        trainable=mxft.TrainableSpec(mode="full"),
-        labels=mxft.LLRDConfig(decay=1.0),
+        trainable=mxt.TrainableSpec(mode="full"),
+        labels=mxt.LLRDConfig(decay=1.0),
     )
-    mxft.validate_plan(ft_uniform)
+    mxt.validate_plan(ft_uniform)
     groups = ft_uniform.group_specs
     assert "quant_scale_no_decay" in groups
     assert "quant_zero_point_no_decay" in groups
@@ -584,12 +582,12 @@ def test_role_precedence_disjoint_llrd_groups_and_scale_only_selection():
     assert "quant.zero_point" not in groups["block_00_no_decay"].tags
 
     # Non-uniform LLRD + head multiplier splits quant_scale / quant_zero_point cleanly without ValueError
-    ft_llrd = mxft.prepare_finetune(
+    ft_llrd = mxt.prepare_training(
         qat_model,
-        trainable=mxft.TrainableSpec(mode="full"),
-        labels=mxft.LLRDConfig(decay=0.8, head_lr_multiplier=2.5),
+        trainable=mxt.TrainableSpec(mode="full"),
+        labels=mxt.LLRDConfig(decay=0.8, head_lr_multiplier=2.5),
     )
-    mxft.validate_plan(ft_llrd)
+    mxt.validate_plan(ft_llrd)
     assert "quant_scale_block_00_no_decay" in ft_llrd.group_specs
     assert "quant_scale_head_no_decay" in ft_llrd.group_specs
     assert "quant_zero_point_head_no_decay" in ft_llrd.group_specs
@@ -606,11 +604,11 @@ def test_role_precedence_disjoint_llrd_groups_and_scale_only_selection():
     assert labels_tree.blocks[0].attn.proj.weight is not None
 
     # Scale-only E2E-QP selection excludes head by default, includes head when requested
-    e2e_plan = mxft.prepare_finetune(
+    e2e_plan = mxt.prepare_training(
         qat_model,
-        trainable=mxft.quant_scales_trainable_spec(),
+        trainable=mxt.quant_scales_trainable_spec(),
     )
-    mxft.validate_plan(e2e_plan)
+    mxt.validate_plan(e2e_plan)
     e2e_trainable = [row for row in e2e_plan.report.parameters if row.trainable]
     assert e2e_trainable
     assert all(
@@ -621,17 +619,17 @@ def test_role_precedence_disjoint_llrd_groups_and_scale_only_selection():
     assert e2e_plan.trainable_mask.head.weight.weight is False
     assert e2e_plan.trainable_mask.head.bias is False
 
-    e2e_with_head = mxft.prepare_finetune(
+    e2e_with_head = mxt.prepare_training(
         qat_model,
-        trainable=mxft.quant_scales_trainable_spec(train_head=True),
+        trainable=mxt.quant_scales_trainable_spec(train_head=True),
     )
     assert e2e_with_head.trainable_mask.head.weight.weight is True
     assert e2e_with_head.trainable_mask.head.bias is True
 
     # Orthogonal train_quant_scales=True unions quant scales onto non-full/non-frozen modes
-    norm_plus_scales = mxft.prepare_finetune(
+    norm_plus_scales = mxt.prepare_training(
         qat_model,
-        trainable=mxft.TrainableSpec(
+        trainable=mxt.TrainableSpec(
             mode="norm", train_head=False, train_quant_scales=True
         ),
     )
@@ -658,16 +656,14 @@ def test_trainable_report_conservation_and_quantization_fingerprints():
     assert count_params(fp8_model) == pytest.approx(float_count)
 
     for variant, spec in (
-        (model, mxft.TrainableSpec(mode="head")),
-        (nf4_model, mxft.TrainableSpec(mode="head")),
-        (fp8_model, mxft.TrainableSpec(mode="head")),
-        (lsq_model, mxft.quant_scales_trainable_spec()),
-        (lsq_model, mxft.TrainableSpec(mode="full")),
+        (model, mxt.TrainableSpec(mode="head")),
+        (nf4_model, mxt.TrainableSpec(mode="head")),
+        (fp8_model, mxt.TrainableSpec(mode="head")),
+        (lsq_model, mxt.quant_scales_trainable_spec()),
+        (lsq_model, mxt.TrainableSpec(mode="full")),
     ):
-        ft_plan = mxft.prepare_finetune(variant, trainable=spec)
-        mxft.validate_plan(
-            ft_plan, expected_fingerprint=ft_plan.report.plan_fingerprint
-        )
+        ft_plan = mxt.prepare_training(variant, trainable=spec)
+        mxt.validate_plan(ft_plan, expected_fingerprint=ft_plan.report.plan_fingerprint)
         report = ft_plan.report
         assert (
             report.trainable_params + sum(report.frozen_by_label.values())
@@ -676,17 +672,17 @@ def test_trainable_report_conservation_and_quantization_fingerprints():
         assert all(v > 0 for v in report.frozen_by_label.values())
 
     # NF4 and FP8 models have identical logical total_params to float model
-    float_report = mxft.prepare_finetune(
-        model, trainable=mxft.TrainableSpec(mode="head")
+    float_report = mxt.prepare_training(
+        model, trainable=mxt.TrainableSpec(mode="head")
     ).report
-    nf4_report = mxft.prepare_finetune(
-        nf4_model, trainable=mxft.TrainableSpec(mode="head")
+    nf4_report = mxt.prepare_training(
+        nf4_model, trainable=mxt.TrainableSpec(mode="head")
     ).report
-    nf4_bf16_report = mxft.prepare_finetune(
-        nf4_bf16, trainable=mxft.TrainableSpec(mode="head")
+    nf4_bf16_report = mxt.prepare_training(
+        nf4_bf16, trainable=mxt.TrainableSpec(mode="head")
     ).report
-    fp8_report = mxft.prepare_finetune(
-        fp8_model, trainable=mxft.TrainableSpec(mode="head")
+    fp8_report = mxt.prepare_training(
+        fp8_model, trainable=mxt.TrainableSpec(mode="head")
     ).report
 
     assert nf4_report.total_params == float_report.total_params
@@ -697,23 +693,23 @@ def test_trainable_report_conservation_and_quantization_fingerprints():
     assert nf4_report.plan_fingerprint != nf4_bf16_report.plan_fingerprint
 
     # Frozen FakeQuantized weights report granular structural buckets in E2E-QP
-    e2e_report = mxft.prepare_finetune(
-        lsq_model, trainable=mxft.quant_scales_trainable_spec()
+    e2e_report = mxt.prepare_training(
+        lsq_model, trainable=mxt.quant_scales_trainable_spec()
     ).report
     assert "attention.qkv" in e2e_report.frozen_by_label
     assert "head" in e2e_report.frozen_by_label
 
 
 def test_activation_quantizer_tags_labels_regularizers_conservation_and_surgery():
-    from meristax.finetune.heads import LinearHead
-    from meristax.finetune.regularization import (
+    from meristax.training.heads import LinearHead
+    from meristax.training.regularization import (
         adapter_norm_loss,
         ewc_loss,
         l2_sp_loss,
         mixout_tree,
         task_vector_norm_loss,
     )
-    from meristax.finetune.surgery import replace_head
+    from meristax.training.surgery import replace_head
     from meristax.vision.models import VisionTransformer
 
     vit = VisionTransformer(
@@ -736,7 +732,7 @@ def test_activation_quantizer_tags_labels_regularizers_conservation_and_surgery(
     cal_static = lignax.convert(cal_learned)
 
     # 1. Tags on float weights inside ActQuantized strip '.layer'; quantizer leaves strip projection tags.
-    infos = {info.logical_id: info for info in mxft.iter_param_infos(cal_learned)}
+    infos = {info.logical_id: info for info in mxt.iter_param_infos(cal_learned)}
     qkv_weight = next(
         i for k, i in infos.items() if k.endswith("attn.qkv.layer.weight")
     )
@@ -773,7 +769,7 @@ def test_activation_quantizer_tags_labels_regularizers_conservation_and_surgery(
         [jr.normal(jr.PRNGKey(63), (4, 8, 8))],
         mode="learned",
     )
-    conv_infos = {i.logical_id: i for i in mxft.iter_param_infos(conv_learned)}
+    conv_infos = {i.logical_id: i for i in mxt.iter_param_infos(conv_learned)}
     out_scale = conv_infos["output_quantizer.raw_scale"]
     assert {
         "quant.scale",
@@ -785,26 +781,26 @@ def test_activation_quantizer_tags_labels_regularizers_conservation_and_surgery(
 
     # 2. Optimizer labels & TrainableReport conservation across modes (static + learned trainable/frozen).
     for mode_spec in (
-        mxft.TrainableSpec(mode="full"),
-        mxft.TrainableSpec(mode="head"),
-        mxft.quant_scales_trainable_spec(),
+        mxt.TrainableSpec(mode="full"),
+        mxt.TrainableSpec(mode="head"),
+        mxt.quant_scales_trainable_spec(),
     ):
-        ft_learned = mxft.prepare_finetune(cal_learned, trainable=mode_spec)
+        ft_learned = mxt.prepare_training(cal_learned, trainable=mode_spec)
         rep = ft_learned.report
         assert (
             rep.trainable_params + sum(rep.frozen_by_label.values()) == rep.total_params
         )
 
-        if mode_spec != mxft.quant_scales_trainable_spec():
-            ft_static = mxft.prepare_finetune(cal_static, trainable=mode_spec)
+        if mode_spec != mxt.quant_scales_trainable_spec():
+            ft_static = mxt.prepare_training(cal_static, trainable=mode_spec)
             rep_s = ft_static.report
             assert (
                 rep_s.trainable_params + sum(rep_s.frozen_by_label.values())
                 == rep_s.total_params
             )
 
-    full_plan = mxft.prepare_finetune(
-        cal_learned, trainable=mxft.TrainableSpec(mode="full")
+    full_plan = mxt.prepare_training(
+        cal_learned, trainable=mxt.TrainableSpec(mode="full")
     )
     assert "quant_act_scale_no_decay" in full_plan.group_specs
     assert "quant_act_zero_point_no_decay" in full_plan.group_specs
@@ -859,7 +855,7 @@ def test_activation_quantizer_tags_labels_regularizers_conservation_and_surgery(
     # 4. replace_head collapses ActQuantized head paths and unwraps head dimensions cleanly.
     new_head = LinearHead(32, 7, key=jr.PRNGKey(63))
     replaced = replace_head(
-        cal_static, new_head, selector=mxft.TargetSpec(tags_any=("head",))
+        cal_static, new_head, selector=mxt.TargetSpec(tags_any=("head",))
     )
     assert isinstance(replaced.head, LinearHead)
     assert jnp.array_equal(replaced.head.linear.weight, new_head.linear.weight)

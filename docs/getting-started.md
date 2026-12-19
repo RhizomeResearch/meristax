@@ -52,7 +52,7 @@ for its building blocks; shared layers live in `meristax.core`.
 | `meristax.multimodal`    | Fused multimodal architectures (`EmbeddingGemma2`) and JAX-free host preprocessing                |
 | `meristax.tabular`       | TabPFN-3 models and tabular layers                                                                |
 | `meristax.timeseries`    | The T0 forecaster and its layers (experimental)                                                   |
-| `meristax.finetune`      | Trainability plans, heads, PEFT methods, model merging, and fine-tuning recipes                   |
+| `meristax.training`      | Trainability plans, heads, PEFT methods, model merging, and fine-tuning recipes                   |
 | `meristax.quantize`      | Post-training quantization, weight and activation plans, calibration, QAT, LoftQ and CLoQ         |
 | `meristax.onnx`          | Lazy ONNX profile validation, float and quantized (>2 GiB) export, and dual-pass ORT verification |
 | `meristax.serialization` | Checkpoint saving, inspection, download, and loading                                              |
@@ -217,7 +217,7 @@ See [pretrained models](reference/pretrained.md#experimental-model-catalog) for 
   [language](how-to/language.md), [audio](how-to/audio.md), [tabular](how-to/tabular.md),
   [time series](how-to/timeseries.md).
 - [Pretrained models](reference/pretrained.md): identifiers, factories, licenses, and the download cache.
-- [Fine-tuning](how-to/finetuning/index.md): trainability plans, PEFT, heads, and optimizer integration.
+- [Fine-tuning](how-to/training/index.md): trainability plans, PEFT, heads, and optimizer integration.
 - [Checkpoints](how-to/checkpoints.md): saving and loading your own models.
 - [Customization](how-to/customization.md): registering layers and models, and building new architectures.
 - [Mixed precision](concepts/precision.md): `bfloat16` inference and training, EMA, and GPU attention kernels.

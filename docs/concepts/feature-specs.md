@@ -3,7 +3,7 @@
 A `FeatureSpec` declares exactly which endpoint to call, how its output is laid out, which tokens to keep, and how to
 pool and normalize them. It makes feature extraction reproducible instead of relying on class names and inferred
 pooling. Pass it to `extract_features`, `FeatureExtractor`, `LinearProbe`, `make_linear_probe`,
-`vision.make_dense_probe`, `prepare_finetune`, or `save_delta`.
+`vision.make_dense_probe`, `prepare_training`, or `save_delta`.
 
 ## Extracting features
 
@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 
 key = jr.PRNGKey(0)
@@ -31,16 +31,16 @@ model = mxvm.VisionTransformer(
 )
 image = jr.normal(jr.PRNGKey(1), (3, 32, 32))  # one (C, H, W) image
 
-final_cls = mxft.FeatureSpec(
+final_cls = mxt.FeatureSpec(
     endpoint="forward_features",
     output_layout="BNC",
     token_selection="cls",
     pooling=None,
 )
-features = mxft.extract_features(model, image, feature_spec=final_cls)
+features = mxt.extract_features(model, image, feature_spec=final_cls)
 print(features.shape)  # (32,)
 
-extractor = mxft.FeatureExtractor(model, feature_spec=final_cls)
+extractor = mxt.FeatureExtractor(model, feature_spec=final_cls)
 batch = jax.vmap(extractor)(jnp.stack([image, image]))
 print(batch.shape)  # (2, 32)
 ```
@@ -58,15 +58,15 @@ The positional arguments are `endpoint`, `output_layout`, `token_selection`, and
 Meristax ViT publishes normalized tokens; patch selection drops the class and register prefix tokens:
 
 ```python
-patch_mean = mxft.FeatureSpec("forward_features", "BNC", "patches", "mean_patch", normalize="l2")
-cls_and_patch_mean = mxft.FeatureSpec("forward_features", "BNC", "all", "cls_patch_mean")
-native = mxft.FeatureSpec("forward_features", "BNC", "all", "native")  # model.global_pool
-patch_grid = mxft.FeatureSpec("forward_features", "BNC", "patches", None, return_metadata=True)
+patch_mean = mxt.FeatureSpec("forward_features", "BNC", "patches", "mean_patch", normalize="l2")
+cls_and_patch_mean = mxt.FeatureSpec("forward_features", "BNC", "all", "cls_patch_mean")
+native = mxt.FeatureSpec("forward_features", "BNC", "all", "native")  # model.global_pool
+patch_grid = mxt.FeatureSpec("forward_features", "BNC", "patches", None, return_metadata=True)
 
-print(mxft.extract_features(model, image, feature_spec=patch_mean).shape)  # (32,)
-print(mxft.extract_features(model, image, feature_spec=cls_and_patch_mean).shape)  # (64,)
+print(mxt.extract_features(model, image, feature_spec=patch_mean).shape)  # (32,)
+print(mxt.extract_features(model, image, feature_spec=cls_and_patch_mean).shape)  # (64,)
 
-result = mxft.extract_features(model, image, feature_spec=patch_grid)
+result = mxt.extract_features(model, image, feature_spec=patch_grid)
 print(result.features.shape, result.levels[0].grid_size)  # (16, 32) (4, 4)
 ```
 
@@ -80,7 +80,7 @@ post normalization, positional configuration, input size, patch size and padding
 levels:
 
 ```python
-per_level = mxft.FeatureSpec(
+per_level = mxt.FeatureSpec(
     "intermediate_features",
     "BNC",
     "all",
@@ -89,10 +89,10 @@ per_level = mxft.FeatureSpec(
     endpoint_options={"indices": (0, 1), "apply_norm": True},
     return_metadata=True,
 )
-levels = mxft.extract_features(model, image, feature_spec=per_level)
+levels = mxt.extract_features(model, image, feature_spec=per_level)
 print([level.shape for level in levels.features])  # [(21, 32), (21, 32)]
 
-last_two_cls = mxft.FeatureSpec(
+last_two_cls = mxt.FeatureSpec(
     "intermediate_features",
     "BNC",
     "cls",
@@ -100,7 +100,7 @@ last_two_cls = mxft.FeatureSpec(
     layer_aggregation={"method": "concat"},
     endpoint_options={"n_last_blocks": 2},
 )
-print(mxft.extract_features(model, image, feature_spec=last_two_cls).shape)  # (64,)
+print(mxt.extract_features(model, image, feature_spec=last_two_cls).shape)  # (64,)
 ```
 
 `apply_norm=True` applies the encoder's final normalization separately at each selected level. `normalize="l2"` or
@@ -125,7 +125,7 @@ text_model = TextTransformerEncoder(dim=32, mlp_ratio=2.0, depth=1, num_heads=2,
 token_ids = jnp.array([5, 6, 7, 0, 0])
 padding_mask = jnp.array([0.0, 0.0, 0.0, 1.0, 1.0])  # nonzero marks padding
 
-text_spec = mxft.FeatureSpec(
+text_spec = mxt.FeatureSpec(
     endpoint="features",
     output_layout="BTC",
     token_selection="all",
@@ -133,7 +133,7 @@ text_spec = mxft.FeatureSpec(
     mask_field="padding_mask",
     preprocessing_fingerprint="sha256:tokenizer-v1",
 )
-sentence = mxft.extract_features(
+sentence = mxt.extract_features(
     text_model,
     token_ids,
     padding_mask,
@@ -143,7 +143,7 @@ sentence = mxft.extract_features(
 print(sentence.shape)  # (32,)
 
 try:
-    mxft.extract_features(
+    mxt.extract_features(
         text_model,
         token_ids,
         padding_mask,
@@ -193,7 +193,7 @@ contradictory selection, pooling, mask, and aggregation combinations fail when t
 
 ```python
 try:
-    mxft.FeatureSpec("forward_features", "BNC", "cls", "mean_patch")
+    mxt.FeatureSpec("forward_features", "BNC", "cls", "mean_patch")
 except ValueError as error:
     print(error)  # cls already produces one feature vector
 ```
@@ -235,5 +235,5 @@ invalid declarations are not silently redirected to that fallback.
 `FineTuneBundle.feature_spec` uses a versioned, strict codec. Version 2 stores endpoint options, metadata-return
 behavior, and `mask_polarity` (omitted `mask_polarity` decodes as `"padding"` for backward compatibility); version 1
 remains readable with those disabled. Pass `feature_spec=` to `save_delta` to store the executable contract and bind its
-preprocessing fingerprint into bundle lineage (see [serialization](../how-to/finetuning/serialization.md)). Unknown
-codec versions, fields, layouts, selections, pools, normalizations, and aggregation values are rejected on load.
+preprocessing fingerprint into bundle lineage (see [serialization](../how-to/training/serialization.md)). Unknown codec
+versions, fields, layouts, selections, pools, normalizations, and aggregation values are rejected on load.

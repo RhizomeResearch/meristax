@@ -105,8 +105,8 @@ params, opt_state, loss = train_step(params, opt_state, images, labels, key)
 model = eqx.combine(params, static)
 ```
 
-Fine-tuning plans from `meristax.finetune` apply the same trainability and weight-decay policy; see
-[fine-tuning with Optax](../how-to/finetuning/with-optax.md).
+Training plans from `meristax.training` apply the same trainability and weight-decay policy; see
+[fine-tuning with Optax](../how-to/training/with-optax.md).
 
 ## Keep an EMA Copy
 

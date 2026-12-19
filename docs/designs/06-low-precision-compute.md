@@ -11,7 +11,7 @@ ______________________________________________________________________
 Meristax adapts [Lignax compute](#2-upstream-contract-in-lignax-030) to Equinox linear projections. It preserves the
 model's weight and bias paths when the same model moves between ordinary floating-point execution, emulated
 low-precision arithmetic and native kernels. The integration uses `lignax>=0.3.0,<0.4.0` and JAX 0.11.2 or later. `mxq`
-denotes `meristax.quantize`, `mxft` denotes `meristax.finetune` and `mxonnx` denotes `meristax.onnx`.
+denotes `meristax.quantize`, `mxt` denotes `meristax.training` and `mxonnx` denotes `meristax.onnx`.
 
 - **Engineers** can start with `mxq.prepare_compute(model, lc.presets.fp8_rowwise)` after importing
   `lignax.compute as lc`. On Blackwell, evaluate `mxfp8` for 32-element scale groups or `nvfp4` for 4-bit training.
@@ -171,7 +171,7 @@ ______________________________________________________________________
 - **Given** a BF16 model such as `dinov2_vitl14_reg` with 261 tokens at 224 px, select `fp8_rowwise` on a qualifying Ada
   or Hopper device or test `mxfp8` and `nvfp4` on Blackwell. Keep a BF16 baseline.
 - **When** preparing the model, use `mxq.prepare_compute(model, policy, backend="native", require_hardware=True)` before
-  `mxft.prepare_finetune`. In `make_finetune_update_step` use `pass_quantization_key=True`. Bind
+  `mxt.prepare_training`. In `make_train_step` use `pass_quantization_key=True`. Bind
   `mxq.bind_compute_keys(model, quantization_key)` in the loss outside `jax.vmap`, including under `inference=True` and
   activation checkpointing.
 - **Then** eligible shared-weight products coalesce the mapped rows. Outer scales for the forward and input gradient
@@ -246,8 +246,8 @@ per-directory `EGM.md` files alongside the code rather than being duplicated her
 - [src/meristax/quantize/EGM.md](../../src/meristax/quantize/EGM.md): `ComputeSite`, `ComputePlan`, `ComputePlanReport`,
   `compute_plan`, `explain_compute`, `prepare_compute`, `strip_compute`, `with_compute_backend`, skip-reason precedence,
   `call_resolved` key forwarding, and Designs 03–05 fail-closed guards.
-- [src/meristax/finetune/EGM.md](../../src/meristax/finetune/EGM.md) and
-  [src/meristax/finetune/peft/EGM.md](../../src/meristax/finetune/peft/EGM.md): `_BatchedPEFTMixin`, native bias-free
+- [src/meristax/training/EGM.md](../../src/meristax/training/EGM.md) and
+  [src/meristax/training/peft/EGM.md](../../src/meristax/training/peft/EGM.md): `_BatchedPEFTMixin`, native bias-free
   `DoRALinear` QDoRA, `OrthogonalLinear` rejection, `_BatchedQuantHeadMixin`, linear discovery, delta portability, and
   merging guards.
 - [src/meristax/vision/EGM.md](../../src/meristax/vision/EGM.md) and
@@ -278,7 +278,7 @@ flowchart TD
         Apply["core/layers/_apply.py (wants_batched_dispatch, _call_batched)"]
         CSer["_compute_serialization.py (compute manifest, fingerprint, header & QArray checks)"]
         Ser["serialization.py (save_model, load_weights, from_pretrained, inspect_checkpoint)"]
-        FT["finetune/ (_BatchedPEFTMixin, DoRALinear, selectors, surgery, heads, merging)"]
+        FT["training/ (_BatchedPEFTMixin, DoRALinear, selectors, surgery, heads, merging)"]
         Onnx["onnx/ (zero-lignax-import OnnxProfileIssue guard)"]
         QComp["quantize/_compute.py (compute_plan, explain/prepare/strip, with_compute_backend)"]
         QRes["quantize/_resolve.py (call_resolved key forwarding)"]
@@ -307,7 +307,7 @@ flowchart TD
 - **Zero eager `lignax` imports:** `import meristax`, pure-float `meristax.core`, pure-float `meristax.serialization`
   (including `compute=False` on float compute checkpoints), and pure-float `meristax.onnx` load zero `lignax` modules.
   `ComputeLinear` imports `lignax.compute` lazily when validating policies and executing products.
-- **Meristax import boundaries.** `serialization`, `_compute_serialization`, `finetune`, `onnx` and `utils` share
+- **Meristax import boundaries.** `serialization`, `_compute_serialization`, `training`, `onnx` and `utils` share
   `meristax.core` helpers and never import `meristax.quantize`. Explicitly importing `meristax.quantize` imports
   `lignax`. Its `_compute.py` reuses `_report.py` and `_plan.py` for reports and selection.
 - **Zero `meristax`/`lignax` imports in `auxinax`:** `auxinax.optim` inspects `_auxinax_layer_kind` via `getattr` only,
@@ -425,8 +425,8 @@ full signatures, `ComputePlan.merge` rules, and ordered skip-reason precedence a
 ### 5. PEFT Composition, Native Bias-Free `DoRALinear`, and Composition Matrix
 
 Full per-wrapper mechanics and linear-discovery details live in
-[src/meristax/finetune/peft/EGM.md](../../src/meristax/finetune/peft/EGM.md),
-[src/meristax/finetune/EGM.md](../../src/meristax/finetune/EGM.md), and
+[src/meristax/training/peft/EGM.md](../../src/meristax/training/peft/EGM.md),
+[src/meristax/training/EGM.md](../../src/meristax/training/EGM.md), and
 [src/meristax/vision/layers/EGM.md](../../src/meristax/vision/layers/EGM.md). Architectural contracts:
 
 - **Shared `_BatchedPEFTMixin` across all 8 call-forwarding PEFT wrappers and `DoRALinear`:**
@@ -466,7 +466,7 @@ Full per-wrapper mechanics and linear-discovery details live in
 | `prepare_compute` \<-> 8 call-forwarding PEFT wrappers, `DoRALinear`, & 7 block/model PEFT wrappers    | **Supported (both orders)**                         | Bidirectional order-invariance; PEFT adapter folding (`merge_lora`/`merge_dora`/`merge_scale_shift`) on float compute preserves `ComputeLinear`.                   |
 | `apply_loftq` / `apply_cloq` -> `prepare_compute`                                                      | **Supported**                                       | Descends into `LoRALinear.base` for native low-precision QLoRA.                                                                                                    |
 | `prepare_compute` -> `weight_plan` / `activation_plan` / `quantize_ptq` / `apply_loftq` / `apply_cloq` | **Fail closed (`ValueError`)**                      | Directs caller to `mxq.strip_compute(model)` first (or run PTQ/QAT before `prepare_compute`).                                                                      |
-| `meristax.finetune.merging` (multi-model weight merging)                                               | **Fail closed (`ValueError`)**                      | Directs caller to `mxq.strip_compute(model)` first.                                                                                                                |
+| `meristax.training.merging` (multi-model weight merging)                                               | **Fail closed (`ValueError`)**                      | Directs caller to `mxq.strip_compute(model)` first.                                                                                                                |
 | `ActQuantized` + `ComputeLinear` on same projection                                                    | **Fail closed (`ValueError`)**                      | `ActQuantized.__init__` rejects `has_compute_layers(layer)` to prevent double activation quantization.                                                             |
 | `FakeQuantized` / `_FixedCodes` / `QArray(packed=True)` inside compute layer                           | **Fail closed (`ValueError`)**                      | Convert or unpack first (`lignax.convert` / `freeze_codes` / `lignax.unpack_tree`).                                                                                |
 | `OrthogonalLinear` over `ComputeLinear`                                                                | **Fail closed (`ValueError`)**                      | Weight-matrix rotation bypasses compute projection.                                                                                                                |
@@ -549,8 +549,8 @@ this before reading tensor payloads. `render_model_card` generates direct `model
   `FakeQuantized`, `ActQuantized`) only, ignoring `ComputeLinear` wrappers so float-weight FP8/NVFP4 LoRA/DoRA deltas
   stay portable across compute and `strip_compute`-restored plain BF16 bases while `QArray` QLoRA/QDoRA deltas remain
   pinned to their quantized base.
-- **`auxinax.finetune.plan_fingerprint`:** Hashes Equinox static PyTree metadata generically; callers configure final
-  backend/sharding via `with_compute_backend` before calling `prepare_finetune`.
+- **`auxinax.training.plan_fingerprint`:** Hashes Equinox static PyTree metadata generically; callers configure final
+  backend/sharding via `with_compute_backend` before calling `prepare_training`.
 
 ### 7. `auxinax` Zero-Import Structural Recognition
 
@@ -561,7 +561,7 @@ In `auxinax` (`src/auxinax/optim/{convolution.py,dimension_numbers.py}`, documen
   via `getattr` on instances only (`not isinstance(node, type)`), keeping `import auxinax` strictly on `jax` and
   `optax`.
 - Recognized instances must expose a `.weight` attribute (`hasattr(node, "weight")`, allowing `weight is None` for
-  `eqx.partition`-frozen layers such as frozen `eqx.nn.Linear` in `auxinax.finetune.builders`) plus required non-`None`
+  `eqx.partition`-frozen layers such as frozen `eqx.nn.Linear` in `auxinax.training.builders`) plus required non-`None`
   static metadata (`kernel_size` and `groups` in `convolution.py`; `groups` and `in_channels` in
   `dimension_numbers.py`), raising `ValueError` eagerly before any `skip_depthwise_conv` branch when malformed.
 - `"linear"` maps to Equinox `(out, in)` `MatrixDimensionNumbers(1, 0)` across Muon, NorMuon, Kron, Dion, GaLore,
@@ -754,7 +754,7 @@ functional check only.
 
 - **Pros:** Reuses Design 04 wrapper layout.
 - **Cons:** Mutates weight paths (`*.weight` -> `*.layer.weight`), breaks `model_signature` parity with float
-  checkpoints, and forces path-stripping shims across `core`, `finetune`, `quantize`, and `serialization`.
+  checkpoints, and forces path-stripping shims across `core`, `training`, `quantize`, and `serialization`.
 - **Reason for Rejection:** Flat standalone `ComputeLinear` keeps exact `.weight`/`.bias` paths and `model_signature`.
 
 ### Alternative F: Wiring `ComputeLinear._needs_key = policy.requires_key` Through `_apply_linear`
@@ -835,8 +835,8 @@ ______________________________________________________________________
   - [Core Contract (`src/meristax/core/EGM.md`)](../../src/meristax/core/EGM.md)
   - [Core Layers Contract (`src/meristax/core/layers/EGM.md`)](../../src/meristax/core/layers/EGM.md)
   - [Quantize Contract (`src/meristax/quantize/EGM.md`)](../../src/meristax/quantize/EGM.md)
-  - [Finetune Contract (`src/meristax/finetune/EGM.md`)](../../src/meristax/finetune/EGM.md)
-  - [PEFT Contract (`src/meristax/finetune/peft/EGM.md`)](../../src/meristax/finetune/peft/EGM.md)
+  - [Finetune Contract (`src/meristax/training/EGM.md`)](../../src/meristax/training/EGM.md)
+  - [PEFT Contract (`src/meristax/training/peft/EGM.md`)](../../src/meristax/training/peft/EGM.md)
   - [Vision Contract (`src/meristax/vision/EGM.md`)](../../src/meristax/vision/EGM.md) and
     [Vision Layers Contract (`src/meristax/vision/layers/EGM.md`)](../../src/meristax/vision/layers/EGM.md)
   - [ONNX Contract (`src/meristax/onnx/EGM.md`)](../../src/meristax/onnx/EGM.md)
@@ -876,7 +876,7 @@ observations and Auxinax accumulation. From a Meristax checkout with matching si
 one-device emulation or the native control on a CUDA host that supports FP8.
 
 ```bash
-export PYTHONPATH="src:../lignax/src:../lignax/benchmarks:../auxinax/src:../auxinax/benchmarks/finetuning"
+export PYTHONPATH="src:../lignax/src:../lignax/benchmarks:../auxinax/src:../auxinax/benchmarks/training"
 python benchmarks/delayed_fp8.py --width 128 --steps 6
 python benchmarks/delayed_fp8.py --width 128 --steps 6 --devices 4 --backend native
 python benchmarks/delayed_fp8.py --devices 2 --resume-devices 4 --backend native
@@ -1002,7 +1002,7 @@ Use a CUDA-enabled JAX environment with PyArrow, Pillow and the three sibling so
 timing. Run each arm in a separate process. Use `--smoke` for one accumulation window, including on CPU.
 
 ```bash
-export PYTHONPATH="src:../lignax/src:../lignax/benchmarks:../auxinax/src:../auxinax/benchmarks/finetuning"
+export PYTHONPATH="src:../lignax/src:../lignax/benchmarks:../auxinax/src:../auxinax/benchmarks/training"
 export XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_ENABLE_COMPILATION_CACHE=false
 for trial in '17 bf16 current delayed' '37 current delayed bf16' '71 delayed bf16 current'; do
     set -- $trial
@@ -1027,7 +1027,7 @@ done
   runs fell below the target again.
 - Verify eight FP8 calls per role using the compiled E4M3 and E5M2 operand types and result dimensions. The local token
   count is `4096 / devices`, larger than every projection width here. This lets the benchmark separate input and weight
-  gradients. Check the history separately with Auxinax’s `tests/finetune/test_observed_step.py` and the restart controls
+  gradients. Check the history separately with Auxinax’s `tests/training/test_observed_step.py` and the restart controls
   above. An interval of 16 accepted updates can leave the ring cursor at its starting point.
 
 All 72 initial runs reached the target. Each cell gives median final accuracy in percent and median training seconds to

@@ -13,8 +13,8 @@ import jax.tree_util as jtu
 import lignax
 import pytest
 
-import meristax.finetune as mxft
 import meristax.quantize as mxq
+import meristax.training as mxt
 from meristax.audio.models import AudioSpectrogramTransformer
 from meristax.core._quantize import is_quantized_weight, is_resolution_wrapper
 from meristax.core.implicit import (
@@ -24,20 +24,20 @@ from meristax.core.implicit import (
     get_strategy,
 )
 from meristax.core.layers.generic import BlockChunk
-from meristax.finetune.config import TargetSpec, TrainableSpec
-from meristax.finetune.feature_extraction import (
-    AttentionPoolingProbe,
-    extract_features,
-)
-from meristax.finetune.peft.adapters import (
-    OrthogonalAdapterConfig,
-    apply_orthogonal_adapters,
-)
-from meristax.finetune.peft.dora import DoRAConfig, apply_dora
-from meristax.finetune.peft.lora import LoRAConfig, apply_lora
 from meristax.language.models import TextTransformerEncoder
 from meristax.tabular.models import TabPFN
 from meristax.timeseries.models import T0
+from meristax.training.config import TargetSpec, TrainableSpec
+from meristax.training.feature_extraction import (
+    AttentionPoolingProbe,
+    extract_features,
+)
+from meristax.training.peft.adapters import (
+    OrthogonalAdapterConfig,
+    apply_orthogonal_adapters,
+)
+from meristax.training.peft.dora import DoRAConfig, apply_dora
+from meristax.training.peft.lora import LoRAConfig, apply_lora
 from meristax.utils import cost_analysis
 from meristax.vision.layers.attention import MaskedKeyAttention
 from meristax.vision.models import VisionTransformer
@@ -226,7 +226,7 @@ def test_call_resolved_stochastic_qat_blockchunk_and_bf16_qlora():
     )
     q_vit = apply_lora(q_vit, LoRAConfig(rank=4), key=jr.PRNGKey(2))
     img_bf16 = img.astype(jnp.bfloat16)
-    plan_lora = mxft.prepare_finetune(
+    plan_lora = mxt.prepare_training(
         q_vit, trainable=TrainableSpec(mode="peft", train_head=False)
     )
     dyn_l, stat_l = eqx.partition(q_vit, plan_lora.trainable_mask)
@@ -353,7 +353,7 @@ def test_call_resolved_equivalence_across_non_vision_modalities():
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
 def test_checkpointed_qdora_norm_uses_the_deployed_weight(monkeypatch, dtype):
     # Exercise the tiled path without a large projection.
-    monkeypatch.setattr("meristax.finetune.peft.dora._DIRECT_NORM_BYTES", 8192)
+    monkeypatch.setattr("meristax.training.peft.dora._DIRECT_NORM_BYTES", 8192)
     base = _LinearStack(1, 128, dtype=dtype, key=jr.PRNGKey(31))
     quantized = lignax.with_compute_dtype(
         _quantize_converted(base, lignax.presets.make_nf4(block_size=64)), dtype
@@ -391,8 +391,8 @@ def test_checkpointed_qdora_norm_uses_the_deployed_weight(monkeypatch, dtype):
 def test_qdora_norm_uses_unrounded_adapter_on_a_bfloat16_base(monkeypatch, strength):
     # Exercise the mixed-dtype cross term and the direct fallback with the
     # same sign and direction. Include partial tiles in the backward pass.
-    monkeypatch.setattr("meristax.finetune.peft.dora._DIRECT_NORM_BYTES", 1024)
-    monkeypatch.setattr("meristax.finetune.peft.dora._MIXED_CROSS_BYTES", 1536)
+    monkeypatch.setattr("meristax.training.peft.dora._DIRECT_NORM_BYTES", 1024)
+    monkeypatch.setattr("meristax.training.peft.dora._MIXED_CROSS_BYTES", 1536)
     unit = jnp.eye(1, 16, dtype=jnp.bfloat16)
     width, rank = 32, 16
     weights = jnp.broadcast_to(unit, (width, 16))
@@ -539,7 +539,7 @@ def test_call_resolved_deq_exclusion_and_feature_probe_guards():
     with pytest.raises(TypeError, match="call_resolved"):
         extract_features(q_vit, img, inference=True)
 
-    probe = mxft.make_attention_pool_probe(
+    probe = mxt.make_attention_pool_probe(
         q_vit,
         in_features=32,
         out_features=4,
@@ -886,10 +886,10 @@ def test_call_resolved_xla_temp_memory_depth_invariance_and_flops(method: str):
 
     m8 = build_model(8)
     m16 = build_model(16)
-    mask8 = mxft.prepare_finetune(
+    mask8 = mxt.prepare_training(
         m8, trainable=TrainableSpec(mode="peft", train_head=False)
     ).trainable_mask
-    mask16 = mxft.prepare_finetune(
+    mask16 = mxt.prepare_training(
         m16, trainable=TrainableSpec(mode="peft", train_head=False)
     ).trainable_mask
 
@@ -967,8 +967,8 @@ def test_call_resolved_activation_only_passthrough_and_qlora_act_quant_conservat
     # preserve exact wrapper lattices and memory depth-invariance without LoRA recomputation.
     from meristax.core._quantize import is_act_quant_wrapper, is_resolution_wrapper
     from meristax.core.layers._apply import _apply_linear
-    from meristax.finetune.peft.dora import DoRAConfig, DoRALinear, apply_dora
-    from meristax.finetune.peft.lora import LoRALinear
+    from meristax.training.peft.dora import DoRAConfig, DoRALinear, apply_dora
+    from meristax.training.peft.lora import LoRALinear
 
     class _BatchedStack(eqx.Module):
         blocks: tuple[eqx.nn.Linear, ...]
@@ -1049,10 +1049,10 @@ def test_call_resolved_activation_only_passthrough_and_qlora_act_quant_conservat
     assert is_resolution_wrapper(b0_dora.layer)
     assert isinstance(b0_dora.layer.layer, DoRALinear)
     assert isinstance(b0_dora.layer.layer.base, eqx.nn.Linear)
-    mask4 = mxft.prepare_finetune(
+    mask4 = mxt.prepare_training(
         m4, trainable=TrainableSpec(mode="peft", train_head=False)
     ).trainable_mask
-    mask8 = mxft.prepare_finetune(
+    mask8 = mxt.prepare_training(
         m8, trainable=TrainableSpec(mode="peft", train_head=False)
     ).trainable_mask
 

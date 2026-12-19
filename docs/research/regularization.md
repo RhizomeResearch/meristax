@@ -1,6 +1,6 @@
 # Regularization
 
-`meristax.finetune` ships pure loss functions that keep a fine-tuned model close to its starting point or to a teacher:
+`meristax.training` ships pure loss functions that keep a fine-tuned model close to its starting point or to a teacher:
 L2-SP, EWC, Mixout, feature distillation, DELTA, adapter and task-vector norms, and AdaLoRA orthogonality. None of them
 owns a training loop or an optimizer. Each returns a scalar you add to your task loss (Mixout instead resamples the
 parameters before the forward pass). Use this page when full or partial fine-tuning on a small dataset drifts too far
@@ -22,7 +22,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 from meristax.core.ops import softmax_cross_entropy_with_integer_labels
 
@@ -62,12 +62,12 @@ def make_step(plan, penalty, learning_rate=1e-2):
     return step
 
 
-plan = mxft.prepare_finetune(pretrained, trainable=mxft.TrainableSpec(mode="full"))
+plan = mxt.prepare_training(pretrained, trainable=mxt.TrainableSpec(mode="full"))
 ```
 
 The penalties read the model through `plan.combine`, so frozen leaves, which equal their reference, add nothing to the
 loss and receive no gradient. For Optax optimizers and parameter-group labels, see
-[Optax integration](../how-to/finetuning/with-optax.md).
+[Optax integration](../how-to/training/with-optax.md).
 
 ## Summary
 
@@ -101,22 +101,22 @@ Use as `reference` the model as it was before fine-tuning started, after any hea
 same parameter paths.
 
 ```python
-l2sp = mxft.L2SPConfig()  # alpha=1e-3, beta=0, sum reduction
-step = make_step(plan, lambda model: mxft.l2_sp_loss(model, pretrained, config=l2sp))
+l2sp = mxt.L2SPConfig()  # alpha=1e-3, beta=0, sum reduction
+step = make_step(plan, lambda model: mxt.l2_sp_loss(model, pretrained, config=l2sp))
 
 trainable = plan.trainable
 for _ in range(2):
     trainable, loss = step(trainable, images, labels)
 tuned = plan.combine(trainable)
 
-penalty = mxft.l2_sp_loss(tuned, pretrained, config=l2sp)
+penalty = mxt.l2_sp_loss(tuned, pretrained, config=l2sp)
 assert penalty > 0
 ```
 
 Passing `coefficient=c` replaces both `alpha / 2` and `beta / 2` with the single factor `c`, without the half:
 
 ```python
-squared_distance = mxft.l2_sp_loss(tuned, pretrained, coefficient=1.0)
+squared_distance = mxt.l2_sp_loss(tuned, pretrained, coefficient=1.0)
 assert jnp.allclose(penalty, l2sp.alpha / 2 * squared_distance)
 ```
 
@@ -145,7 +145,7 @@ per_example_grads = eqx.filter_vmap(
 fisher = jax.tree.map(lambda g: jnp.mean(g**2, axis=0), per_example_grads)
 
 lam = 100.0
-step = make_step(plan, lambda model: mxft.ewc_loss(model, anchor, fisher, coefficient=lam / 2))
+step = make_step(plan, lambda model: mxt.ewc_loss(model, anchor, fisher, coefficient=lam / 2))
 trainable, loss = step(plan.trainable, images, labels)
 ```
 
@@ -167,7 +167,7 @@ anchor_trainable = eqx.filter(pretrained, plan.trainable_mask)
 @eqx.filter_jit
 def mixout_step(trainable, images, labels, key, learning_rate=1e-2):
     def loss_fn(trainable):
-        mixed = mxft.mixout_tree(trainable, anchor_trainable, key=key, p=0.1)
+        mixed = mxt.mixout_tree(trainable, anchor_trainable, key=key, p=0.1)
         return task_loss(plan.combine(mixed), images, labels)
 
     loss, grads = eqx.filter_value_and_grad(loss_fn)(trainable)
@@ -202,7 +202,7 @@ teacher_taps = block_taps(pretrained, images)  # tuple of (batch, tokens, dim) a
 
 
 def distillation_penalty(model):
-    return mxft.feature_distillation_loss_from_taps(
+    return mxt.feature_distillation_loss_from_taps(
         block_taps(model, images), teacher_taps, coefficient=1.0
     )
 
@@ -234,7 +234,7 @@ channel_weights = jnp.full((32,), 1.0 / 32)
 
 
 def delta_penalty(model):
-    return mxft.delta_attention_loss(patch_maps(model, images), teacher_maps, channel_weights)
+    return mxt.delta_attention_loss(patch_maps(model, images), teacher_maps, channel_weights)
 
 
 step = make_step(plan, delta_penalty)
@@ -253,17 +253,17 @@ channel axis for other layouts. `delta_attention_aux_loss_spec()` returns the ma
 term for PEFT parameters, independent of the optimizer:
 
 ```python
-lora_model = mxft.apply_lora(pretrained, mxft.LoRAConfig(rank=4), key=jr.PRNGKey(3))
-lora_plan = mxft.prepare_finetune(
-    lora_model, trainable=mxft.TrainableSpec(mode="peft", method_name="lora")
+lora_model = mxt.apply_lora(pretrained, mxt.LoRAConfig(rank=4), key=jr.PRNGKey(3))
+lora_plan = mxt.prepare_training(
+    lora_model, trainable=mxt.TrainableSpec(mode="peft", method_name="lora")
 )
-step = make_step(lora_plan, lambda model: mxft.adapter_norm_loss(model, coefficient=1e-4))
+step = make_step(lora_plan, lambda model: mxt.adapter_norm_loss(model, coefficient=1e-4))
 trainable, loss = step(lora_plan.trainable, images, labels)
 ```
 
 `task_vector_norm_loss(delta)` is the mean squared value of a delta tree or of a `TaskVector` from
-`mxft.task_vector(base, tuned)`. `task_vector` hashes the models on the host, so inside a jitted step pass the
-difference of the floating leaves directly:
+`mxt.task_vector(base, tuned)`. `task_vector` hashes the models on the host, so inside a jitted step pass the difference
+of the floating leaves directly:
 
 ```python
 pretrained_params = eqx.filter(pretrained, eqx.is_inexact_array)
@@ -272,14 +272,14 @@ pretrained_params = eqx.filter(pretrained, eqx.is_inexact_array)
 def drift_penalty(model):
     params = eqx.filter(model, eqx.is_inexact_array)
     delta = jax.tree.map(jnp.subtract, params, pretrained_params)
-    return mxft.task_vector_norm_loss(delta, coefficient=1e-2)
+    return mxt.task_vector_norm_loss(delta, coefficient=1e-2)
 
 
 step = make_step(plan, drift_penalty)
 trainable, loss = step(plan.trainable, images, labels)
 
-vector = mxft.task_vector(pretrained, plan.combine(trainable))  # head leaves excluded
-print(mxft.task_vector_norm_loss(vector))
+vector = mxt.task_vector(pretrained, plan.combine(trainable))  # head leaves excluded
+print(mxt.task_vector_norm_loss(vector))
 ```
 
 See [model merging](model-merging.md) for task vectors.
@@ -288,26 +288,26 @@ See [model merging](model-merging.md) for task vectors.
 
 AdaLoRA parameterizes each update as `P diag(s) Q`. `adalora_orthogonality_loss(model)` sums
 `||P^T P - I||^2 + ||Q Q^T - I||^2` over every `AdaLoRAModule`, computed in float32. The rank budget controller lives in
-Auxinax ([Auxinax integration](../how-to/finetuning/with-auxinax.md)); see
-[PEFT methods](../how-to/finetuning/peft-methods.md#adalora) for the Meristax side.
+Auxinax ([Auxinax integration](../how-to/training/with-auxinax.md)); see
+[PEFT methods](../how-to/training/peft-methods.md#adalora) for the Meristax side.
 
 ```python
-adalora_model = mxft.apply_adalora(pretrained, mxft.AdaLoRAConfig(rank=4), key=jr.PRNGKey(4))
-spec = mxft.adalora_orthogonality_aux_loss_spec()  # coefficient_hint=0.5, reduction="sum"
-adalora_plan = mxft.prepare_finetune(
+adalora_model = mxt.apply_adalora(pretrained, mxt.AdaLoRAConfig(rank=4), key=jr.PRNGKey(4))
+spec = mxt.adalora_orthogonality_aux_loss_spec()  # coefficient_hint=0.5, reduction="sum"
+adalora_plan = mxt.prepare_training(
     adalora_model,
-    trainable=mxft.TrainableSpec(mode="peft", method_name="adalora"),
+    trainable=mxt.TrainableSpec(mode="peft", method_name="adalora"),
     aux_losses=(spec,),
 )
 step = make_step(
     adalora_plan,
-    lambda model: mxft.adalora_orthogonality_loss(model, coefficient=spec.coefficient_hint),
+    lambda model: mxt.adalora_orthogonality_loss(model, coefficient=spec.coefficient_hint),
 )
 trainable, loss = step(adalora_plan.trainable, images, labels)
 assert adalora_plan.aux_losses == (spec,)
 ```
 
-An `AuxLossSpec` passed through `prepare_finetune(..., aux_losses=...)` is metadata stored on the plan (name, registry
+An `AuxLossSpec` passed through `prepare_training(..., aux_losses=...)` is metadata stored on the plan (name, registry
 key, coefficient hint, reduction); the caller still adds the loss, as above.
 
-Full signatures: [regularization API reference](../reference/api/finetuning/regularization.md).
+Full signatures: [regularization API reference](../reference/api/training/regularization.md).

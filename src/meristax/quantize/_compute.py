@@ -57,7 +57,7 @@ from ._report import Report, to_finite_json
 if TYPE_CHECKING:
     from lignax.compute import PolicyExplanation
 
-    from meristax.finetune.config import TargetSpec
+    from meristax.training.config import TargetSpec
 
 type ComputeSiteKind = Literal["linear"]
 type WeightStorageKind = Literal["float", "qarray"]

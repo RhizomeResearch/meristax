@@ -33,7 +33,7 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 import meristax.onnx as mxonnx
 import meristax.vision.models as mxvm
 from meristax.core.layers import with_attention_implementation
@@ -89,12 +89,12 @@ assert report.opt_on_vs_opt_off[0].max_abs_diff < 1e-4
 
 ## Export an embedding with a feature specification
 
-To export a pooled embedding rather than raw tokens, wrap `mxft.extract_features` with a `FeatureSpec`. The spec fixes
+To export a pooled embedding rather than raw tokens, wrap `mxt.extract_features` with a `FeatureSpec`. The spec fixes
 the endpoint, token selection and pooling, so the exported graph matches what your training code extracted (see
 [Feature specifications](../concepts/feature-specs.md)):
 
 ```python docs-test:requires=jax2onnx,onnx,onnx_ir,onnxruntime
-spec = mxft.FeatureSpec(
+spec = mxt.FeatureSpec(
     endpoint="forward_features",
     output_layout="BNC",
     token_selection="cls",
@@ -103,7 +103,7 @@ spec = mxft.FeatureSpec(
 
 
 def embed(m, images):  # (B, 3, 32, 32) -> (B, dim)
-    return jax.vmap(lambda image: mxft.extract_features(m, image, feature_spec=spec, inference=True))(images)
+    return jax.vmap(lambda image: mxt.extract_features(m, image, feature_spec=spec, inference=True))(images)
 
 
 embed_proto = mxonnx.export_onnx(
@@ -403,7 +403,7 @@ See [Performance](../research/performance.md) for when the cuDNN kernel helps.
 ## Model coverage
 
 The test suite (`tests/interop/test_onnx_export.py` and `tests/interop/test_onnx_quantized.py`) exports a tiny instance
-of every registered model family through `mxft.extract_features`, batched with `jax.vmap`, and checks ONNX Runtime
+of every registered model family through `mxt.extract_features`, batched with `jax.vmap`, and checks ONNX Runtime
 outputs against JAX:
 
 | Modality    | Families                                                                                                                                                                |

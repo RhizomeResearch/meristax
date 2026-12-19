@@ -1,8 +1,8 @@
 # pmt qualification
 
-These supplemental checks use the setup in the [guide](../../how-to/finetuning/pmt.md). Run live examples with the
-opt-in test documented in [testing](../testing.md). Hardware, publication and external exporter procedures require
-separate qualification.
+These supplemental checks use the setup in the [guide](../../how-to/training/pmt.md). Run live examples with the opt-in
+test documented in [testing](../testing.md). Hardware, publication and external exporter procedures require separate
+qualification.
 
 ## Build a model
 

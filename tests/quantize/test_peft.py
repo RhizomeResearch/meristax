@@ -13,15 +13,15 @@ import jax.tree_util as jtu
 import lignax
 import pytest
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 from meristax.core._quantize import (
     extract_quantization_fingerprint,
     is_peft_wrapper,
 )
-from meristax.finetune import merging as mx_merging
-from meristax.finetune.config import FineTuneBundleError, TargetSpec, TrainableSpec
-from meristax.finetune.peft._compat import hash_inexact_pytree, is_linear_like
-from meristax.finetune.peft.adapters import (
+from meristax.training import merging as mx_merging
+from meristax.training.config import FineTuneBundleError, TargetSpec, TrainableSpec
+from meristax.training.peft._compat import hash_inexact_pytree, is_linear_like
+from meristax.training.peft.adapters import (
     AdapterConfig,
     AdapterFusion,
     AdaptFormerAdapter,
@@ -35,15 +35,15 @@ from meristax.finetune.peft.adapters import (
     merge_orthogonal_adapters,
     strip_adapters,
 )
-from meristax.finetune.peft.dora import (
+from meristax.training.peft.dora import (
     DoRAConfig,
     DoRALinear,
     apply_dora,
     iter_dora_modules,
     merge_dora,
 )
-from meristax.finetune.peft.ia3 import IA3Config, apply_ia3, merge_ia3
-from meristax.finetune.peft.lora import (
+from meristax.training.peft.ia3 import IA3Config, apply_ia3, merge_ia3
+from meristax.training.peft.lora import (
     AdaLoRAConfig,
     EVAInitializerConfig,
     FourierFTConfig,
@@ -65,25 +65,25 @@ from meristax.finetune.peft.lora import (
     merge_randlora,
     strip_lora,
 )
-from meristax.finetune.peft.merge import (
+from meristax.training.peft.merge import (
     _UNMERGEABLE_PEFT_WRAPPERS,
     MERGEABLE_PEFT_WRAPPERS,
     merge_peft,
 )
-from meristax.finetune.peft.prefix import (
+from meristax.training.peft.prefix import (
     PrefixConfig,
     PrefixProjection,
     apply_prefixes,
 )
-from meristax.finetune.peft.prompts import SoftPromptConfig, apply_prompts
-from meristax.finetune.peft.scale_shift import (
+from meristax.training.peft.prompts import SoftPromptConfig, apply_prompts
+from meristax.training.peft.scale_shift import (
     ScaleShift,
     ScaleShiftConfig,
     apply_scale_shift,
     merge_scale_shift,
 )
-from meristax.finetune.peft.vera import VeRAConfig, apply_vera, merge_vera
-from meristax.finetune.serialization import (
+from meristax.training.peft.vera import VeRAConfig, apply_vera, merge_vera
+from meristax.training.serialization import (
     _dtype_summary,
     load_delta,
     save_delta,
@@ -256,7 +256,7 @@ def _assert_finite_forward_and_grads(
 
 
 def _assert_peft_step_finite(adapted: eqx.Module, x: jax.Array) -> None:
-    plan = mxft.prepare_finetune(
+    plan = mxt.prepare_training(
         adapted, trainable=TrainableSpec(mode="peft", train_head=False)
     )
     _assert_finite_forward_and_grads(adapted, x, plan.trainable_mask)
@@ -675,9 +675,9 @@ def test_merge_unmerge_pissa_packed_and_soup_guards():
         stripped_orth
     ) == extract_quantization_fingerprint(q_base)
 
-    # Every merge path raises ValueError on quantized bases and prepare_finetune sets mergeable=False
+    # Every merge path raises ValueError on quantized bases and prepare_training sets mergeable=False
     assert (
-        mxft.prepare_finetune(
+        mxt.prepare_training(
             q_lora, trainable=TrainableSpec(mode="peft", train_head=False)
         ).report.mergeable
         is False
@@ -686,7 +686,7 @@ def test_merge_unmerge_pissa_packed_and_soup_guards():
         q_base, AdaLoRAConfig(rank=4, target=target), key=jr.PRNGKey(8)
     )
     assert (
-        mxft.prepare_finetune(
+        mxt.prepare_training(
             q_adalora, trainable=TrainableSpec(mode="peft", train_head=False)
         ).report.mergeable
         is False
@@ -1065,8 +1065,8 @@ _TINY_VIT_CFG = {
 def test_activation_quantization_peft_and_weight_order_invariance():
     import meristax.quantize as mxq
     from meristax.core._quantize import is_act_quant_wrapper
-    from meristax.finetune.peft.lora import iter_adalora_modules
-    from meristax.finetune.peft.prompts import VPTShallowConfig
+    from meristax.training.peft.lora import iter_adalora_modules
+    from meristax.training.peft.prompts import VPTShallowConfig
     from meristax.vision.models import VisionTransformer
 
     vit = VisionTransformer(**_TINY_VIT_CFG, key=jr.PRNGKey(70))
@@ -1350,11 +1350,11 @@ def test_activation_quantization_qlora_qdora_lifecycle_and_loftq(tmp_path: Path)
 def test_activation_quantization_heads_fixed_codes_and_analysis():
     import meristax.quantize as mxq
     from meristax.core.layers._apply import _apply_linear
-    from meristax.finetune.feature_extraction import (
+    from meristax.training.feature_extraction import (
         extract_features,
         make_attention_pool_probe,
     )
-    from meristax.finetune.heads import (
+    from meristax.training.heads import (
         ContrastiveProjectionHead,
         CTCHead,
         DenseFeatureAdapter,
@@ -1432,9 +1432,9 @@ def test_compute_linear_peft_delta_roundtrip_discovery_and_pure_float_hlo(
         _apply_module_last_dim,
         wants_batched_dispatch,
     )
-    from meristax.finetune.heads import LinearHead
-    from meristax.finetune.selectors import is_linear, resolve_target_paths
-    from meristax.finetune.surgery import (
+    from meristax.training.heads import LinearHead
+    from meristax.training.selectors import is_linear, resolve_target_paths
+    from meristax.training.surgery import (
         _head_in_features,
         _head_layer,
         _head_out_features,
@@ -1442,7 +1442,7 @@ def test_compute_linear_peft_delta_roundtrip_discovery_and_pure_float_hlo(
 
     # 1) Unchanged pure-float PEFT dispatch & dropout PRNG parity
     plain = eqx.nn.Linear(32, 32, key=jr.PRNGKey(201))
-    plain_lora = mxft.LoRALinear(
+    plain_lora = mxt.LoRALinear(
         plain,
         rank=4,
         alpha=8.0,

@@ -9,11 +9,11 @@ qualification.
 ```python docs-test:network
 import jax.random as jr
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 
 # DINOv2 is trained at 518 px; dynamic_img_size=True accepts other multiples of the patch size (14).
 backbone = mxvm.dinov2_vits14_reg(pretrained=True, dynamic_img_size=True)
-pretrained_model = mxft.replace_head(backbone, mxft.LinearHead(384, 10, key=jr.PRNGKey(0)))
+pretrained_model = mxt.replace_head(backbone, mxt.LinearHead(384, 10, key=jr.PRNGKey(0)))
 logits = pretrained_model(jr.normal(jr.PRNGKey(1), (3, 224, 224)), inference=True)  # (10,)
 ```

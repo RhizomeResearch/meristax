@@ -19,8 +19,8 @@ import ml_dtypes
 import numpy as np
 import pytest
 
-import meristax.finetune as mxft
 import meristax.quantize as mxq
+import meristax.training as mxt
 from meristax.core._prng import site_key
 from meristax.core._quantize import (
     bind_compute_keys,
@@ -144,9 +144,9 @@ def _make_dora(
     seed: int = 72,
     lora_b_scale: float | None = None,
     merged: bool = False,
-    reference: mxft.DoRALinear | None = None,
-) -> mxft.DoRALinear:
-    cls = mxft.DoRAMergedLinear if merged else mxft.DoRALinear
+    reference: mxt.DoRALinear | None = None,
+) -> mxt.DoRALinear:
+    cls = mxt.DoRAMergedLinear if merged else mxt.DoRALinear
     layer = cls(
         base,
         rank=4,
@@ -803,12 +803,12 @@ def test_compute_plan_merge_explain_prepare_strip_and_backend() -> None:
     p_b0 = mxq.compute_plan(
         model,
         lc.presets.mxfp8,
-        target=mxft.TargetSpec(include=("blocks.0.*",)),
+        target=mxt.TargetSpec(include=("blocks.0.*",)),
     )
     p_b1 = mxq.compute_plan(
         model,
         lc.presets.nvfp4,
-        target=mxft.TargetSpec(include=("blocks.1.*",)),
+        target=mxt.TargetSpec(include=("blocks.1.*",)),
     )
     merged = mxq.ComputePlan.merge(p_b0, p_b1)
     assert [s.path for s in merged.sites] == paths
@@ -822,7 +822,7 @@ def test_compute_plan_merge_explain_prepare_strip_and_backend() -> None:
     p_b0_alt = mxq.compute_plan(
         model,
         lc.presets.fp8_rowwise,
-        target=mxft.TargetSpec(include=("blocks.0.*",)),
+        target=mxt.TargetSpec(include=("blocks.0.*",)),
     )
     with pytest.raises(ValueError, match="Conflicting compute policies"):
         mxq.ComputePlan.merge(p_b0, p_b0_alt, conflict="error")
@@ -923,7 +923,7 @@ def test_explain_compute_ordered_skip_reasons_and_qarray_checks() -> None:
         _make_linear(64, 64, seed=3),
         lignax.DynamicQuantizer(lignax.presets.a8_per_tensor),
     )
-    lin_oft = mxft.OrthogonalLinear(
+    lin_oft = mxt.OrthogonalLinear(
         _make_linear(64, 64, seed=4),
         side="input",
         parameterization="cayley",
@@ -978,9 +978,9 @@ def test_explain_compute_ordered_skip_reasons_and_qarray_checks() -> None:
     lin_bad_out = _make_linear(64, 50, seed=11)
 
     # PEFT wrapper with non-.base inner linear (SerialAdapterBlock -> BottleneckAdapter.down/up)
-    adapter_blk = mxft.SerialAdapterBlock(
+    adapter_blk = mxt.SerialAdapterBlock(
         _TwoLayerBlock(_make_linear(64, 64, seed=12), _make_linear(64, 64, seed=13)),
-        (mxft.BottleneckAdapter(64, 16, key=jr.PRNGKey(14)),),
+        (mxt.BottleneckAdapter(64, 16, key=jr.PRNGKey(14)),),
         ("default",),
         "default",
         None,
@@ -991,7 +991,7 @@ def test_explain_compute_ordered_skip_reasons_and_qarray_checks() -> None:
         ok: eqx.nn.Linear
         already: ComputeLinear
         act: ActQuantized
-        oft: mxft.OrthogonalLinear
+        oft: mxt.OrthogonalLinear
         fq: eqx.nn.Linear
         fixed: eqx.nn.Linear
         packed: eqx.nn.Linear
@@ -1304,7 +1304,7 @@ def test_designs_03_05_quantize_guards_reject_compute_models() -> None:
     )
     w_plan = mxq.weight_plan(block, lignax.presets.w4_per_channel, min_in_features=16)
     a_plan = mxq.activation_plan(block, lignax.presets.a8_dynamic_per_token)
-    lora_cfg = mxft.LoRAConfig(rank=4, target=mxft.TargetSpec(include=("fc1.weight",)))
+    lora_cfg = mxt.LoRAConfig(rank=4, target=mxt.TargetSpec(include=("fc1.weight",)))
     dummy_fn = lambda m, x: m(x, inference=True)
     dummy_batches = [jnp.ones((4, 32), dtype=jnp.bfloat16)]
 
@@ -1361,7 +1361,7 @@ def test_batched_peft_mixin_all_eight_wrappers_site_key_and_guards() -> None:
         return jax.vmap(lambda xi: mod(xi, inference=True))(inp)
 
     # Pure-float wrappers keep wants_batched_dispatch == False
-    plain_lora = mxft.LoRALinear(
+    plain_lora = mxt.LoRALinear(
         lin,
         rank=4,
         alpha=8.0,
@@ -1374,7 +1374,7 @@ def test_batched_peft_mixin_all_eight_wrappers_site_key_and_guards() -> None:
     assert wants_batched_dispatch(plain_lora) is False
 
     # 1) LoRALinear + distinct site_key dropout masks across site=0 vs site=1
-    lora_comp = mxft.LoRALinear(
+    lora_comp = mxt.LoRALinear(
         comp,
         rank=4,
         alpha=8.0,
@@ -1404,9 +1404,9 @@ def test_batched_peft_mixin_all_eight_wrappers_site_key_and_guards() -> None:
     np.testing.assert_allclose(y3_lora, y3_ref, rtol=1e-2, atol=1e-2)
 
     # Stacked ScaleShiftWrapper(LoRALinear(ComputeLinear, dropout=0.5)) does NOT double-fold site_key
-    ssf_over_lora = mxft.ScaleShiftWrapper(
+    ssf_over_lora = mxt.ScaleShiftWrapper(
         lora_comp,
-        mxft.ScaleShift(
+        mxt.ScaleShift(
             32, scale_init=1.1, shift_init=0.25, axis="channel", key=jr.PRNGKey(3)
         ),
     )
@@ -1426,7 +1426,7 @@ def test_batched_peft_mixin_all_eight_wrappers_site_key_and_guards() -> None:
     )
 
     # 2) LoRAMergedLinear
-    lora_merged = mxft.LoRAMergedLinear(
+    lora_merged = mxt.LoRAMergedLinear(
         comp,
         rank=4,
         alpha=8.0,
@@ -1463,7 +1463,7 @@ def test_batched_peft_mixin_all_eight_wrappers_site_key_and_guards() -> None:
 
     for grad_mode in ("frozen_A", "corrected_v3"):
         for use_cvjp in (True, False):
-            lfa = mxft.LoRAFALinear(
+            lfa = mxt.LoRAFALinear(
                 comp,
                 rank=4,
                 alpha=8.0,
@@ -1487,7 +1487,7 @@ def test_batched_peft_mixin_all_eight_wrappers_site_key_and_guards() -> None:
             np.testing.assert_allclose(gb_nd, gb_1d, rtol=2e-2, atol=2e-2)
 
     # 4) RandLoRALinear
-    rand_lora = mxft.RandLoRALinear(
+    rand_lora = mxt.RandLoRALinear(
         comp,
         rank=4,
         basis_count=2,
@@ -1507,7 +1507,7 @@ def test_batched_peft_mixin_all_eight_wrappers_site_key_and_guards() -> None:
     assert _eval_last_dim(rand_lora, x2, inference=True).shape == (6, 32)
 
     # 5) FourierFTLinear
-    fft_mod = mxft.FourierFTLinear(
+    fft_mod = mxt.FourierFTLinear(
         comp,
         frequency_indices=jnp.arange(8, dtype=jnp.int32),
         coefficient_dtype="float32",
@@ -1532,7 +1532,7 @@ def test_batched_peft_mixin_all_eight_wrappers_site_key_and_guards() -> None:
     )
 
     # 6) AdaLoRAModule
-    adalora = mxft.AdaLoRAModule(comp, rank=4, alpha=8.0, key=jr.PRNGKey(15))
+    adalora = mxt.AdaLoRAModule(comp, rank=4, alpha=8.0, key=jr.PRNGKey(15))
     adalora = eqx.tree_at(
         lambda m: m.singular,
         adalora,
@@ -1547,23 +1547,23 @@ def test_batched_peft_mixin_all_eight_wrappers_site_key_and_guards() -> None:
     )
 
     # 7) IA3Linear
-    ia3_blk = mxft.apply_ia3(
+    ia3_blk = mxt.apply_ia3(
         _TwoLayerBlock(comp, _make_linear(32, 32, seed=54)),
-        mxft.IA3Config(target=mxft.TargetSpec(include=("fc1.weight",))),
+        mxt.IA3Config(target=mxt.TargetSpec(include=("fc1.weight",))),
     )
-    assert isinstance(ia3_blk.fc1, mxft.IA3Linear)
+    assert isinstance(ia3_blk.fc1, mxt.IA3Linear)
     assert wants_batched_dispatch(ia3_blk.fc1) is True
     ia3_blk = eqx.tree_at(lambda m: m.fc1.ia3, ia3_blk, jnp.full((32,), 1.25))
     y_ia3 = _eval_last_dim(ia3_blk.fc1, x2, inference=True)
     assert y_ia3.shape == (6, 32) and jnp.all(jnp.isfinite(y_ia3))
 
     # 8) VeRALinear
-    vera_blk = mxft.apply_vera(
+    vera_blk = mxt.apply_vera(
         _TwoLayerBlock(comp, _make_linear(32, 32, seed=55)),
-        mxft.VeRAConfig(rank=4, target=mxft.TargetSpec(include=("fc1.weight",))),
+        mxt.VeRAConfig(rank=4, target=mxt.TargetSpec(include=("fc1.weight",))),
         key=jr.PRNGKey(16),
     )
-    assert isinstance(vera_blk.fc1, mxft.VeRALinear)
+    assert isinstance(vera_blk.fc1, mxt.VeRALinear)
     assert wants_batched_dispatch(vera_blk.fc1) is True
     vera_blk = eqx.tree_at(
         lambda m: m.fc1.vera_output_scale,
@@ -1578,16 +1578,16 @@ def test_batched_peft_mixin_all_eight_wrappers_site_key_and_guards() -> None:
     )
 
     # 9) ScaleShiftWrapper with axis="channel" (paper_lian2022_vit) on 2D (T, D) tokens
-    ssf_blk = mxft.apply_scale_shift(
+    ssf_blk = mxt.apply_scale_shift(
         _TwoLayerBlock(comp, _make_linear(32, 32, seed=56)),
-        mxft.ScaleShiftConfig(
+        mxt.ScaleShiftConfig(
             axis="channel",
             scale_init=1.2,
             shift_init=-0.1,
-            target=mxft.TargetSpec(include=("fc1.weight",)),
+            target=mxt.TargetSpec(include=("fc1.weight",)),
         ),
     )
-    assert isinstance(ssf_blk.fc1, mxft.ScaleShiftWrapper)
+    assert isinstance(ssf_blk.fc1, mxt.ScaleShiftWrapper)
     assert wants_batched_dispatch(ssf_blk.fc1) is True
     y_ssf = _eval_last_dim(ssf_blk.fc1, x2, inference=True)
     y_ssf_ref = eqx.filter_jit(
@@ -1601,7 +1601,7 @@ def test_batched_peft_mixin_all_eight_wrappers_site_key_and_guards() -> None:
 
     # OrthogonalLinear fails closed across constructor, apply, and _orthogonal_from_state
     with pytest.raises(ValueError, match="strip_compute"):
-        mxft.OrthogonalLinear(
+        mxt.OrthogonalLinear(
             comp,
             side="input",
             parameterization="cayley",
@@ -1612,13 +1612,11 @@ def test_batched_peft_mixin_all_eight_wrappers_site_key_and_guards() -> None:
             mergeable=True,
         )
     with pytest.raises(ValueError, match="strip_compute"):
-        mxft.apply_orthogonal_adapters(
+        mxt.apply_orthogonal_adapters(
             _TwoLayerBlock(comp, _make_linear(32, 32, seed=57)),
-            mxft.OrthogonalAdapterConfig(
-                target=mxft.TargetSpec(include=("fc1.weight",))
-            ),
+            mxt.OrthogonalAdapterConfig(target=mxt.TargetSpec(include=("fc1.weight",))),
         )
-    from meristax.finetune.peft.adapters import _orthogonal_from_state
+    from meristax.training.peft.adapters import _orthogonal_from_state
 
     with pytest.raises(ValueError, match="strip_compute"):
         _orthogonal_from_state(
@@ -1653,9 +1651,9 @@ def test_compute_linear_merge_unwrap_float_vs_qarray() -> None:
     blk = _TwoLayerBlock(comp_float, _make_linear(32, 32, dtype=jnp.float32, seed=63))
     x = jr.normal(jr.PRNGKey(64), (4, 32), dtype=jnp.float32)
 
-    lora_m = mxft.apply_lora(
+    lora_m = mxt.apply_lora(
         blk,
-        mxft.LoRAConfig(rank=4, target=mxft.TargetSpec(include=("fc1.weight",))),
+        mxt.LoRAConfig(rank=4, target=mxt.TargetSpec(include=("fc1.weight",))),
         key=jr.PRNGKey(1),
     )
     lora_m = eqx.tree_at(
@@ -1663,18 +1661,18 @@ def test_compute_linear_merge_unwrap_float_vs_qarray() -> None:
         lora_m,
         jr.normal(jr.PRNGKey(2), lora_m.fc1.lora_B.shape) * 0.05,
     )
-    merged_lora = mxft.merge_lora(lora_m, unwrap=True)
+    merged_lora = mxt.merge_lora(lora_m, unwrap=True)
     assert isinstance(merged_lora.fc1, ComputeLinear)
 
-    ssf_m = mxft.apply_scale_shift(
+    ssf_m = mxt.apply_scale_shift(
         blk,
-        mxft.ScaleShiftConfig(
+        mxt.ScaleShiftConfig(
             scale_init=1.1,
             shift_init=0.05,
-            target=mxft.TargetSpec(include=("fc1.weight",)),
+            target=mxt.TargetSpec(include=("fc1.weight",)),
         ),
     )
-    merged_ssf = mxft.merge_scale_shift(ssf_m)
+    merged_ssf = mxt.merge_scale_shift(ssf_m)
     assert isinstance(merged_ssf.fc1, ComputeLinear)
     np.testing.assert_allclose(
         merged_ssf.fc1(x),
@@ -1685,20 +1683,20 @@ def test_compute_linear_merge_unwrap_float_vs_qarray() -> None:
 
     # QArray ComputeLinear rejects merge via require_linear_base
     q_blk = _TwoLayerBlock(q_comp, _make_linear(32, 32, seed=65))
-    q_lora = mxft.apply_lora(
+    q_lora = mxt.apply_lora(
         q_blk,
-        mxft.LoRAConfig(rank=4, target=mxft.TargetSpec(include=("fc1.weight",))),
+        mxt.LoRAConfig(rank=4, target=mxt.TargetSpec(include=("fc1.weight",))),
         key=jr.PRNGKey(3),
     )
     with pytest.raises(ValueError, match="Cannot merge"):
-        mxft.merge_lora(q_lora, unwrap=True)
-    q_dora = mxft.apply_dora(
+        mxt.merge_lora(q_lora, unwrap=True)
+    q_dora = mxt.apply_dora(
         q_blk,
-        mxft.DoRAConfig(rank=4, target=mxft.TargetSpec(include=("fc1.weight",))),
+        mxt.DoRAConfig(rank=4, target=mxt.TargetSpec(include=("fc1.weight",))),
         key=jr.PRNGKey(4),
     )
     with pytest.raises(ValueError, match="Cannot merge"):
-        mxft.merge_dora(q_dora)
+        mxt.merge_dora(q_dora)
 
 
 def test_native_dora_qdora_compute_linear_and_zero_dequant_residuals() -> None:
@@ -1849,18 +1847,18 @@ def test_masked_key_attention_zero_probe_skips_compute_linear(monkeypatch) -> No
     )
 
     dora_float = _make_dora(comp_qkv, seed=94, lora_b_scale=0.05, merged=True)
-    ssf_over_dora = mxft.ScaleShiftWrapper(
+    ssf_over_dora = mxt.ScaleShiftWrapper(
         dora_float,
-        mxft.ScaleShift(
+        mxt.ScaleShift(
             96, scale_init=1.15, shift_init=0.3, axis="channel", key=jr.PRNGKey(96)
         ),
     )
     ia3_over_ssf = eqx.tree_at(
         lambda m: m.base,
-        mxft.IA3Linear(comp_qkv, ia3=jnp.full((96,), 0.9, dtype=jnp.bfloat16)),
-        mxft.ScaleShiftWrapper(
+        mxt.IA3Linear(comp_qkv, ia3=jnp.full((96,), 0.9, dtype=jnp.bfloat16)),
+        mxt.ScaleShiftWrapper(
             comp_qkv,
-            mxft.ScaleShift(
+            mxt.ScaleShift(
                 96, scale_init=1.1, shift_init=0.25, axis="channel", key=jr.PRNGKey(97)
             ),
         ),
@@ -1894,7 +1892,7 @@ def test_masked_key_attention_zero_probe_skips_compute_linear(monkeypatch) -> No
 
 
 def test_block_and_model_peft_wrappers_and_heads_on_compute_models() -> None:
-    from meristax.finetune.heads import LinearHead, MLPHead
+    from meristax.training.heads import LinearHead, MLPHead
     from meristax.vision.models.vit import VisionTransformer
 
     vit = VisionTransformer(
@@ -1919,27 +1917,27 @@ def test_block_and_model_peft_wrappers_and_heads_on_compute_models() -> None:
 
     # 1-4) SerialAdapterBlock, OutputAdapterModule, ParallelAdapterBlock, AdaptFormerBlock
     for cfg in (
-        mxft.AdapterConfig(bottleneck=8, placement="after_mlp"),
-        mxft.ParallelAdapterConfig(bottleneck=8),
+        mxt.AdapterConfig(bottleneck=8, placement="after_mlp"),
+        mxt.ParallelAdapterConfig(bottleneck=8),
     ):
-        wrapped = mxft.apply_adapters(vit_comp, cfg, key=jr.PRNGKey(103))
+        wrapped = mxt.apply_adapters(vit_comp, cfg, key=jr.PRNGKey(103))
         out = _eval_vit(wrapped, img)
         assert out.shape == (4,) and jnp.all(jnp.isfinite(out))
 
-    wrapped_af = mxft.apply_adaptformer(
-        vit_comp, mxft.AdaptFormerConfig(bottleneck=8), key=jr.PRNGKey(104)
+    wrapped_af = mxt.apply_adaptformer(
+        vit_comp, mxt.AdaptFormerConfig(bottleneck=8), key=jr.PRNGKey(104)
     )
     assert jnp.all(jnp.isfinite(_eval_vit(wrapped_af, img)))
 
     # 5) PrefixTunedModel / PrefixAttention
-    prefixed = mxft.apply_prefixes(
-        vit_comp, mxft.PrefixConfig(num_prefix_tokens=4), key=jr.PRNGKey(105)
+    prefixed = mxt.apply_prefixes(
+        vit_comp, mxt.PrefixConfig(num_prefix_tokens=4), key=jr.PRNGKey(105)
     )
     assert jnp.all(jnp.isfinite(_eval_vit(prefixed, img)))
 
     # 6) PromptedModel
-    prompted = mxft.apply_prompts(
-        vit_comp, mxft.SoftPromptConfig(num_tokens=4), key=jr.PRNGKey(106)
+    prompted = mxt.apply_prompts(
+        vit_comp, mxt.SoftPromptConfig(num_tokens=4), key=jr.PRNGKey(106)
     )
     assert jnp.all(jnp.isfinite(_eval_vit(prompted, img)))
 

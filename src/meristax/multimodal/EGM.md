@@ -46,7 +46,7 @@ initializing JAX, Equinox, or `meristax.multimodal.models`. Pure-JAX multimodal 
 
 - Importing `meristax.multimodal` or `meristax.multimodal.preprocessing` never imports `jax`, `equinox`,
   `huggingface_hub`, `lignax`, `torch`, `tensorflow`, or `meristax.multimodal.models` \[__init__.py:__getattr__\].
-- Package-graph acyclicity is enforced in both directions: `meristax.multimodal` never top-level imports `finetune`,
+- Package-graph acyclicity is enforced in both directions: `meristax.multimodal` never top-level imports `training`,
   `quantize`, `vision`, `tabular`, `timeseries`, `conversion`, `jax2onnx`, `lignax`, `torch`, or `tensorflow`, and none
   of `core`, `vision`, `language`, `audio`, `tabular`, or `timeseries` top-level imports `meristax.multimodal`.
 - `float16` is rejected across `EmbeddingGemma2Input.astype`, `preprocess_image`, `preprocess_audio`, and

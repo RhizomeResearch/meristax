@@ -56,7 +56,7 @@ from ._plan import (
 )
 
 if TYPE_CHECKING:
-    from meristax.finetune.config import TargetSpec
+    from meristax.training.config import TargetSpec
 
 type ActivationSiteKind = Literal["input", "output", "q", "k", "v", "probs"]
 type AsymmetryPolicy = Literal["auto", "from_spec", "symmetric_only"]

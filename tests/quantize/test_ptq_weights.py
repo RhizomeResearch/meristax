@@ -1055,7 +1055,7 @@ import lignax
 import numpy as np
 from jax.experimental.multihost_utils import process_allgather
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-import meristax.finetune as mxft
+import meristax.training as mxt
 import meristax.quantize as mxq
 
 mesh = Mesh(np.asarray(jax.devices()), ("model",))
@@ -1088,7 +1088,7 @@ for layer, before in zip(calibrated.layers, local.layers):
     np.testing.assert_allclose(codes, before.bias / step, atol=0.51)
     assert np.any(gather(bias) != before.bias)
 
-lora = mxft.LoRAConfig(rank=2, alpha=2.0, target=mxft.TargetSpec(include=("*",)))
+lora = mxt.LoRAConfig(rank=2, alpha=2.0, target=mxt.TargetSpec(include=("*",)))
 config = mxq.WeightPTQConfig(spec=w4, min_in_features=1, include_head=True)
 inputs = {"fn": fn, "batches": batches}
 for method in (

@@ -21,10 +21,10 @@ SAM3_TESTS = tuple(
     )
 )
 SHARDS: dict[str, tuple[str, ...]] = {
-    "finetune": ("tests/finetune",),
+    "training": ("tests/training",),
     "sam3": SAM3_TESTS,
     "vision": ("tests/vision", *(f"--ignore={path}" for path in SAM3_TESTS)),
-    "other": ("tests", "--ignore=tests/finetune", "--ignore=tests/vision"),
+    "other": ("tests", "--ignore=tests/training", "--ignore=tests/vision"),
 }
 
 

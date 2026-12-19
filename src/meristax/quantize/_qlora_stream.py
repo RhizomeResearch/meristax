@@ -28,8 +28,8 @@ from ._paths import detach_act_quant, node_at, planned_specs
 from ._placement import Placement, place_like, place_tree, stage
 
 if TYPE_CHECKING:
-    from meristax.finetune.config import ProjectionSegment
-    from meristax.finetune.peft.lora import LoRAConfig
+    from meristax.training.config import ProjectionSegment
+    from meristax.training.peft.lora import LoRAConfig
 
 type SVDMethod = Literal["lowrank", "full"]
 
@@ -70,7 +70,7 @@ class QLoRALayers:
 
     @property
     def scaling(self) -> float:
-        from meristax.finetune.peft import lora
+        from meristax.training.peft import lora
 
         return lora._scaling(self.config.scaling, self.config.alpha, self.config.rank)
 
@@ -87,7 +87,7 @@ class QLoRALayers:
 
 
 def _validate_lora_config(config: Any, caller: str) -> None:
-    from meristax.finetune.peft import lora
+    from meristax.training.peft import lora
 
     if type(config) not in {lora.LoRAConfig, lora.RsLoRAConfig}:
         raise ValueError(
@@ -129,7 +129,7 @@ def select_qlora_layers(
     *plan* may have been built before or after ``prepare_activations``. Nothing is
     computed yet, so an invalid layer fails before any work is done. Errors name *caller*.
     """
-    from meristax.finetune.peft import _compat, lora
+    from meristax.training.peft import _compat, lora
 
     require_no_compute_layers(model, caller)
     if svd not in get_args(SVDMethod.__value__):
@@ -287,7 +287,7 @@ def attach_adapters(
 
     *adapters* holds the factors ``(A, B)`` by weight path, for all but the float targets.
     """
-    from meristax.finetune.peft import lora
+    from meristax.training.peft import lora
 
     wrapped = []
     for target in layers.targets:

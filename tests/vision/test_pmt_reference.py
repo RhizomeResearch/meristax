@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from meristax.core.layers.rotary import RotaryFactors
-from meristax.finetune.vision import pmt_head_finetune
+from meristax.training.vision import pmt_head_finetune
 from meristax.vision.models import (
     PMT,
     dinov3_vits16_pretrain_lvd1689m,

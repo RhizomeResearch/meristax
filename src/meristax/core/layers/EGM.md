@@ -433,7 +433,7 @@ Not re-exported from `meristax.core.layers.__all__`; import from `meristax.core.
 
   The `register_*` decorators mutate these registries at runtime. Other modalities depend on these names. Membership in
   `_NORM_REGISTRY` also gives the leaves an instance holds directly the `norm` tag in `meristax.core.parameters` masks
-  and fine-tuning tags, unless their field declares tags; the registry is read when the tags are computed.
+  and training tags, unless their field declares tags; the registry is read when the tags are computed.
 
 - `[generic.py:_core_layer_registries]`: imports the attention, ffn and mamba modules when it is called rather than when
   `generic.py` is imported, which already imports the dropout and norm modules.

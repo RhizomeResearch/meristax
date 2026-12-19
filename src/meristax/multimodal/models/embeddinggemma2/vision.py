@@ -29,7 +29,7 @@ from meristax.registry import register_model
 from .text import _check_checkpoint_flag, _check_inference_flag, _check_not_float16
 
 if TYPE_CHECKING:
-    from meristax.finetune.config import FeatureSpec
+    from meristax.training.config import FeatureSpec
 
 __all__ = ["EmbeddingGemma2VisionTower"]
 
@@ -477,7 +477,7 @@ class EmbeddingGemma2VisionTower(eqx.Module):
         }
 
     def default_feature_spec(self) -> FeatureSpec:
-        from meristax.finetune.config import FeatureSpec
+        from meristax.training.config import FeatureSpec
 
         return FeatureSpec("__call__", "BTC", "all", None)
 

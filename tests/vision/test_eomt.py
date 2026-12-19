@@ -15,9 +15,9 @@ import jax.tree_util as jtu
 import numpy as np
 import pytest
 
-from meristax.finetune import FeatureSpec, extract_features
-from meristax.finetune.vision import eomt_full_finetune
 from meristax.serialization import load_weights, save_model
+from meristax.training import FeatureSpec, extract_features
+from meristax.training.vision import eomt_full_finetune
 from meristax.vision import segmentation
 from meristax.vision.models import EoMT, VisionTransformer, vit5_small
 from meristax.vision.models.eomt import (

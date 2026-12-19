@@ -26,8 +26,8 @@ import numpy as np
 from benchmarks.reconstruction_rollback import _forward, _resolved, validation_veto
 from lignax import allocate
 
-import meristax.finetune as mxft
 import meristax.quantize as mxq
+import meristax.training as mxt
 from meristax.quantize._paths import node_at, with_leaves
 
 _SPECS = {"w4": lignax.presets.w4_per_channel, "w8": lignax.presets.w8_per_channel}
@@ -125,13 +125,13 @@ def _select(table, budget):
 
 
 def _recover(model, batches, paths, lr):
-    import auxinax.finetune as axft
+    import auxinax.training as axt
 
     def loss(net, state, key, rows, target):
         return jnp.mean((_readout(net, rows) - target) ** 2), state
 
-    plan = mxft.prepare_finetune(
-        mxq.prepare_fixed_codes(model), trainable=mxft.quant_scales_trainable_spec()
+    plan = mxt.prepare_training(
+        mxq.prepare_fixed_codes(model), trainable=mxt.quant_scales_trainable_spec()
     )
     # Scaling the last matrix by t gives t * (y - bias) + bias. Check the
     # training pullback at t = 1 against the hard model's scalar readout.
@@ -145,7 +145,7 @@ def _recover(model, batches, paths, lr):
     actual = jnp.vdot(grad.layers[-1].layers[-1].weight.scale, head.weight.scale)
     np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=1e-8)
 
-    bundle = axft.adamw_from_plan(
+    bundle = axt.adamw_from_plan(
         plan,
         total_steps=len(batches),
         base_lr=lr,
@@ -153,8 +153,8 @@ def _recover(model, batches, paths, lr):
         weight_decay=0.0,
     )
     params = plan.trainable
-    state = axft.init_finetune_step_state(bundle, params)
-    step = eqx.filter_jit(axft.make_finetune_update_step(loss, bundle))
+    state = axt.init_train_state(bundle, params)
+    step = eqx.filter_jit(axt.make_train_step(loss, bundle))
     for batch in batches:
         params, state, info = step(params, state, plan.frozen, *batch)
         assert bool(info.update_applied)

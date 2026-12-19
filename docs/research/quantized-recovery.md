@@ -7,7 +7,7 @@ For retrieval, [check the existing document index](#check-a-frozen-retrieval-ind
 
 ## Run the offline classifier example
 
-The [recovery script](../../examples/finetuning/quantized_recovery.py) uses a tiny random classifier, one frozen teacher
+The [recovery script](../../examples/training/quantized_recovery.py) uses a tiny random classifier, one frozen teacher
 and a single asymmetric INT4 grid. Run these commands from the Meristax checkout to install Meristax and Auxinax from
 your package index and run the example. For a candidate build, set `UV_FIND_LINKS` to your directory of
 [matching wheels](../dev/testing.md#isolated-sibling-builds).
@@ -15,7 +15,7 @@ your package index and run the example. For a candidate build, set `UV_FIND_LINK
 ```bash
 uv venv .venv-recovery --python 3.12
 uv pip install --python .venv-recovery/bin/python "meristax>=3,<4" "auxinax>=3,<4"
-.venv-recovery/bin/python examples/finetuning/quantized_recovery.py
+.venv-recovery/bin/python examples/training/quantized_recovery.py
 ```
 
 The script uses a temporary directory. To keep the model directories, checkpoint and adapter delta, call `compare(path)`
@@ -50,12 +50,11 @@ from training throughput.
 
 ## Resume at a clean boundary
 
-At the float-to-QAT transition, finish the window, prepare the current weights and rebuild the fine-tuning plan. Use
-`axft.transfer_optimizer_state` to continue the schedule. The example preserves the compatible bias history, starts
-fresh moments for new quantizer parameters and prints the transfer report. It initializes FP32 masters from the new
-visible student. Verify reset paths and compare against a fresh optimizer if your policy shares clocks. The
-[Auxinax integration guide](../how-to/finetuning/with-auxinax.md) explains how to pass the frozen model through the
-step.
+At the float-to-QAT transition, finish the window, prepare the current weights and rebuild the training plan. Use
+`axt.transfer_optimizer_state` to continue the schedule. The example preserves the compatible bias history, starts fresh
+moments for new quantizer parameters and prints the transfer report. It initializes FP32 masters from the new visible
+student. Verify reset paths and compare against a fresh optimizer if your policy shares clocks. The
+[Auxinax integration guide](../how-to/training/with-auxinax.md) explains how to pass the frozen model through the step.
 
 The example sets latent decay to zero, uses rate multipliers of 0.5 for scales and 0.25 for zero points, and freezes
 both after three **accepted** updates. These settings make the transition observable in four updates. Choose your own
@@ -64,7 +63,7 @@ each QAT step.
 
 After two accepted updates, save the complete prepared student and Auxinax step state. The student's `student.eqx` file
 includes the frozen base scales fitted after warmup. Saving only the trainable leaves would lose these scales. Bind the
-pair with a digest of the student file. Load it into a fresh template, rebuild the fine-tuning plan and optimizer, then
+pair with a digest of the student file. Load it into a fresh template, rebuild the training plan and optimizer, then
 restore with the expected update count and explicit size limits. Check both the combined model and the complete step
 state against their values at save time. The example injects a finite loss whose FP16 gradient overflows on the last
 microbatch before the freeze. Both trajectories must retain their parameters and successful count, halve the loss scale,
@@ -74,7 +73,7 @@ lookup and verify equivalent predictions after reloading the delta on an unpacke
 
 For larger runs, save the input cursor, model configuration, training configuration and any frozen model dependencies
 with the checkpoint. Resume with fresh data after a rejected window. Keep [QLoRA](https://arxiv.org/abs/2305.14314)
-adapters separate from quantized weights. See [the adapter guide](../how-to/finetuning/lora.md) and
+adapters separate from quantized weights. See [the adapter guide](../how-to/training/lora.md) and
 [reference implementation](https://github.com/artidoro/qlora).
 
 ## Test recovery on a trained MobileNet
@@ -127,10 +126,10 @@ These are single-run costs on a small training subset.
 
 ## Check a frozen retrieval index
 
-Run the [retrieval example](../../examples/finetuning/quantized_retrieval.py) in the same environment.
+Run the [retrieval example](../../examples/training/quantized_retrieval.py) in the same environment.
 
 ```bash
-.venv-recovery/bin/python examples/finetuning/quantized_retrieval.py
+.venv-recovery/bin/python examples/training/quantized_retrieval.py
 ```
 
 Look at the `rotated` control first. Negating all eight coordinates preserves every similarity between two rotated

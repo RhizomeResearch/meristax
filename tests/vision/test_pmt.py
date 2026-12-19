@@ -15,8 +15,8 @@ import jax.tree_util as jtu
 import numpy as np
 import pytest
 
-from meristax.finetune import extract_features
-from meristax.finetune.vision import pmt_head_finetune
+from meristax.training import extract_features
+from meristax.training.vision import pmt_head_finetune
 from meristax.utils import nearest_power_of_2_divisor
 from meristax.vision import pmt_checkpoint
 from meristax.vision.models import PMT, PlainMaskDecoder, PMTConfig, VisionTransformer

@@ -84,7 +84,7 @@ assert backbone(image, inference=True).shape == (32,)
 
 The pooled output of `__call__` follows `global_pool` (default `"avg"`, the mean of the normalized patch tokens; other
 values are `"token"`, `"cls_patch_mean"`, `"avgmax"`, `"max"` and `""`). For model-agnostic extraction with an explicit,
-serializable contract (endpoint, layout, token selection, pooling) use `mxft.extract_features` with a `FeatureSpec`,
+serializable contract (endpoint, layout, token selection, pooling) use `mxt.extract_features` with a `FeatureSpec`,
 described in [Feature specifications](../concepts/feature-specs.md).
 
 Other architectures expose the same `__call__`, `features` and `intermediate_features` names, but their feature shapes
@@ -205,12 +205,12 @@ importing JAX or Equinox, so host data workers stay JAX-free:
 
 Pack landscape, portrait, and square images into one fixed-budget batch and run both RoPE (`dinov3`) and learned-APE
 (`siglip2`) backbones in a single `eqx.filter_jit` + `jax.vmap` call, or extract masked patch means through
-`mxft.FeatureSpec`:
+`mxt.FeatureSpec`:
 
 ```python
 import numpy as np
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 from meristax.vision import NaFlexImage, collate_naflex, patchify_array
 
 # Three aspect ratios (2x4 landscape, 4x2 portrait, 3x3 square) at patch_size=16, packed into max_patches=12.
@@ -241,7 +241,7 @@ siglip_emb = encode_naflex_batch(siglip_like, jax_batch)  # (3, 32)
 assert dinov3_emb.shape == (3, 32) and siglip_emb.shape == (3, 32)
 
 # Masked FeatureSpec extraction over valid patch tokens only:
-patch_spec = mxft.FeatureSpec(
+patch_spec = mxt.FeatureSpec(
     endpoint="forward_features",
     output_layout="BNC",
     token_selection="patches",
@@ -250,7 +250,7 @@ patch_spec = mxft.FeatureSpec(
     mask_polarity="valid",
 )
 single_naflex = jax.tree.map(lambda a: a[0], jax_batch)
-masked_mean = mxft.extract_features(dinov3_like, single_naflex, feature_spec=patch_spec, inference=True)
+masked_mean = mxt.extract_features(dinov3_like, single_naflex, feature_spec=patch_spec, inference=True)
 assert jnp.allclose(masked_mean, dinov3_emb[0], atol=1e-4)
 ```
 
@@ -620,6 +620,6 @@ assert resize_bilinear_antialias(feature_map, (4, 4)).shape == (8, 4, 4)
 ## Next steps
 
 - [Segmentation](segmentation.md): EoMT and PMT heads on these backbones, and mask post-processing.
-- [Fine-tuning](finetuning/index.md): linear probes, LoRA and full fine-tuning of these backbones.
+- [Fine-tuning](training/index.md): linear probes, LoRA and full fine-tuning of these backbones.
 - [Export](export.md): ONNX export of feature extraction.
 - [Pretrained models](../reference/pretrained.md): every identifier, its license and its checksum.

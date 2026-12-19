@@ -6,8 +6,8 @@ unlabeled inputs. Task-aware sensitivity and evaluation may also need targets.
 The [quantization guide](quantization.md) shows how to choose a method. In `meristax.quantize` (`mxq`), use the same
 `fn` and `batches` convention for `quantize_ptq`, `quantize_weights`, `calibrate_activations`, `collect_input_stats`,
 `migrate_scales`, `score_sensitivity`, `reconstruct_blocks` and `apply_cloq`. Weight-only RTN and MSE and dynamic
-activation ranges can run without data. The [calibration collectors](finetuning/calibration-collectors.md) in
-`meristax.finetune` serve EVA initialization and model merging.
+activation ranges can run without data. The [calibration collectors](training/calibration-collectors.md) in
+`meristax.training` serve EVA initialization and model merging.
 
 For [fitted ranking and checkpoint comparisons](quantization.md#compare-reloaded-checkpoints), wrap the inputs of each
 batch in `mxq.PTQBatch(ids, inputs, targets)`. Supply a replayable sequence and one stable, unique string ID per

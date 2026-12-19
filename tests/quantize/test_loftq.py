@@ -18,8 +18,8 @@ import pytest
 
 import meristax.quantize as mxq
 from meristax.core.layers import ActQuantized
-from meristax.finetune.config import TargetSpec
-from meristax.finetune.peft.lora import (
+from meristax.training.config import TargetSpec
+from meristax.training.peft.lora import (
     AdaLoRAConfig,
     LoRAConfig,
     LoRAFAConfig,
@@ -521,7 +521,7 @@ import jax.tree_util as jtu
 import lignax
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-import meristax.finetune as mxft
+import meristax.training as mxt
 import meristax.quantize as mxq
 
 d0, d1 = jax.devices()[:2]
@@ -541,10 +541,10 @@ with jax.default_device(d0):
     model = Net(jr.PRNGKey(0))
     committed_key = jax.device_put(jr.PRNGKey(1), d0)
     plan = mxq.weight_plan(model, lignax.presets.make_nf4(block_size=16), min_in_features=64)
-    cfg = mxft.LoRAConfig(
+    cfg = mxt.LoRAConfig(
         rank=4,
         alpha=8.0,
-        target=mxft.TargetSpec(include=("big.weight", "small.weight")),
+        target=mxt.TargetSpec(include=("big.weight", "small.weight")),
     )
 
     # 1. Stream CPU/d0 weights + committed d0 key onto d1 with svd="lowrank"
@@ -570,7 +570,7 @@ with jax.default_device(d0):
     out_none = mxq.apply_loftq(
         model_d1,
         plan,
-        mxft.LoRAConfig(rank=4, alpha=8.0, target=mxft.TargetSpec(include=("big.weight",))),
+        mxt.LoRAConfig(rank=4, alpha=8.0, target=mxt.TargetSpec(include=("big.weight",))),
         num_iters=2,
         svd="lowrank",
         device=None,

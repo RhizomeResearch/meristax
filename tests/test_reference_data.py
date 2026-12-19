@@ -10,8 +10,8 @@ import equinox as eqx
 import jax.numpy as jnp
 import pytest
 
-from cases.finetune_cases import shared_model_invocation
 from cases.model_cases import MODEL_CASES, extract_features
+from cases.training_cases import shared_model_invocation
 from support.init_signal import with_signal
 
 ROOT = Path(__file__).parents[1]

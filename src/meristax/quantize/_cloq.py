@@ -69,7 +69,7 @@ from ._qlora_stream import (
 from ._report import Report
 
 if TYPE_CHECKING:
-    from meristax.finetune.peft.lora import LoRAConfig
+    from meristax.training.peft.lora import LoRAConfig
 
 type BaseMethod = Literal["gptq", "rtn"]
 
@@ -176,7 +176,7 @@ def _solve_adapter(
     solution is the truncated SVD of the whitened residual, times ``U`` on the right. Also
     returns the numbers of :class:`LeafCLoQEntry`.
     """
-    from meristax.finetune.peft.lora import _mask_projection_segments
+    from meristax.training.peft.lora import _mask_projection_segments
 
     with jax.default_matmul_precision("highest"):
         weight = weight.astype(jnp.float32)

@@ -1,4 +1,4 @@
-"""Generate the checked-in ``meristax.finetune`` API reference."""
+"""Generate the checked-in ``meristax.training`` API reference."""
 
 from __future__ import annotations
 
@@ -13,16 +13,16 @@ from typing import Any, TypeAliasType
 
 import mdformat
 
-import meristax.finetune as ft
+import meristax.training as mxt
 
 ROOT = Path(__file__).resolve().parents[2]
-DOCS_DIR = ROOT / "docs" / "how-to" / "finetuning"
-OUTPUT_DIR = ROOT / "docs" / "reference" / "api" / "finetuning"
-PUBLIC_MARKER = re.compile(r"<!-- meristax\.finetune:([A-Za-z_][A-Za-z0-9_]*) -->")
+DOCS_DIR = ROOT / "docs" / "how-to" / "training"
+OUTPUT_DIR = ROOT / "docs" / "reference" / "api" / "training"
+PUBLIC_MARKER = re.compile(r"<!-- meristax\.training:([A-Za-z_][A-Za-z0-9_]*) -->")
 LINK = re.compile(r"(?<!!)\[[^]]*]\(([^)]+)\)")
 ANCHOR = re.compile(r'<a id="([^"]+)"></a>')
 ADDRESS = re.compile(r" at 0x[0-9a-fA-F]+")
-PRIVATE_MODULE = re.compile(r"meristax\.finetune(?:\.[a-z_][a-z0-9_]*)+\.")
+PRIVATE_MODULE = re.compile(r"meristax\.training(?:\.[a-z_][a-z0-9_]*)+\.")
 
 
 GROUPS = (
@@ -79,28 +79,28 @@ GROUPS = (
 )
 
 MODULE_GROUPS = {
-    "meristax.finetune.config": "configs-plans",
-    "meristax.finetune.calibration": "configs-plans",
-    "meristax.finetune.paths": "selectors-tags",
-    "meristax.finetune.selectors": "selectors-tags",
-    "meristax.finetune.labels": "selectors-tags",
-    "meristax.finetune.masks": "selectors-tags",
-    "meristax.finetune.tags": "selectors-tags",
+    "meristax.training.config": "configs-plans",
+    "meristax.training.calibration": "configs-plans",
+    "meristax.training.paths": "selectors-tags",
+    "meristax.training.selectors": "selectors-tags",
+    "meristax.training.labels": "selectors-tags",
+    "meristax.training.masks": "selectors-tags",
+    "meristax.training.tags": "selectors-tags",
     "meristax.core.paths": "selectors-tags",
     "meristax.core.tags": "selectors-tags",
-    "meristax.finetune.heads": "heads-pooling",
-    "meristax.finetune.pooling": "heads-pooling",
-    "meristax.finetune.feature_extraction": "heads-pooling",
-    "meristax.finetune.recipes": "recipes-profiles",
-    "meristax.finetune.continued_ssl": "recipes-profiles",
-    "meristax.finetune.regularization": "regularization",
-    "meristax.finetune.merging": "merging",
-    "meristax.finetune.serialization": "serialization",
-    "meristax.finetune.audio": "integrations",
-    "meristax.finetune.language": "integrations",
-    "meristax.finetune.vision": "integrations",
-    "meristax.finetune.inspection": "inspection-surgery",
-    "meristax.finetune.surgery": "inspection-surgery",
+    "meristax.training.heads": "heads-pooling",
+    "meristax.training.pooling": "heads-pooling",
+    "meristax.training.feature_extraction": "heads-pooling",
+    "meristax.training.recipes": "recipes-profiles",
+    "meristax.training.continued_ssl": "recipes-profiles",
+    "meristax.training.regularization": "regularization",
+    "meristax.training.merging": "merging",
+    "meristax.training.serialization": "serialization",
+    "meristax.training.audio": "integrations",
+    "meristax.training.language": "integrations",
+    "meristax.training.vision": "integrations",
+    "meristax.training.inspection": "inspection-surgery",
+    "meristax.training.surgery": "inspection-surgery",
 }
 
 # Type aliases do not retain their assignment location at runtime. The constant is
@@ -129,7 +129,7 @@ def _group_for(name: str, obj: Any) -> str:
     if name in GROUP_OVERRIDES:
         return GROUP_OVERRIDES[name]
     module = _module_name(obj)
-    if module is not None and module.startswith("meristax.finetune.peft."):
+    if module is not None and module.startswith("meristax.training.peft."):
         return "peft"
     try:
         return MODULE_GROUPS[module]
@@ -152,7 +152,7 @@ def _alias_expression(obj: Any) -> str:
 
 
 def _declaration(name: str, obj: Any) -> str:
-    qualified_name = f"meristax.finetune.{name}"
+    qualified_name = f"meristax.training.{name}"
     if name in TYPE_ALIASES:
         return f"type {qualified_name} = {_alias_expression(obj)}"
     if isinstance(obj, ModuleType):
@@ -171,7 +171,7 @@ def _declaration(name: str, obj: Any) -> str:
 
 def _anchor(name: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
-    return f"meristax-finetune-{slug}"
+    return f"meristax-training-{slug}"
 
 
 def _docstring(name: str, obj: Any) -> str | None:
@@ -196,18 +196,18 @@ def _render_page(title: str, introduction: str, names: list[str]) -> str:
         "",
         introduction,
         "",
-        "[Fine-tuning overview](../../../how-to/finetuning/index.md) | [API reference index](index.md)",
+        "[Training overview](../../../how-to/training/index.md) | [API reference index](index.md)",
         "",
         "## Symbols",
         "",
     ]
     lines.extend(f"- [`{name}`](#{_anchor(name)})" for name in names)
     for name in names:
-        obj = getattr(ft, name)
+        obj = getattr(mxt, name)
         lines.extend(
             (
                 "",
-                f"<!-- meristax.finetune:{name} -->",
+                f"<!-- meristax.training:{name} -->",
                 f'<a id="{_anchor(name)}"></a>',
                 f"## `{name}`",
                 "",
@@ -231,11 +231,11 @@ def _render_index(grouped: dict[str, list[str]]) -> str:
     lines = [
         "<!-- Generated by docs/reference/generate_api_reference.py. Do not edit. -->",
         "",
-        "# `meristax.finetune` API reference",
+        "# `meristax.training` API reference",
         "",
-        f"This reference covers all {total} names exported by `meristax.finetune.__all__`.",
+        f"This reference covers all {total} names exported by `meristax.training.__all__`.",
         "Signatures and defaults are generated from the installed source objects.",
-        "See the [fine-tuning overview](../../../how-to/finetuning/index.md) for task-oriented guides.",
+        "See the [training overview](../../../how-to/training/index.md) for task-oriented guides.",
         "",
     ]
     for slug, title, introduction in GROUPS:
@@ -252,16 +252,16 @@ def _render_index(grouped: dict[str, list[str]]) -> str:
 
 
 def render_reference() -> dict[Path, str]:
-    names = tuple(ft.__all__)
+    names = tuple(mxt.__all__)
     duplicates = sorted(name for name, count in Counter(names).items() if count != 1)
     if duplicates:
-        raise ValueError(f"Duplicate names in meristax.finetune.__all__: {duplicates}")
+        raise ValueError(f"Duplicate names in meristax.training.__all__: {duplicates}")
 
     grouped = {slug: [] for slug, _, _ in GROUPS}
     for name in names:
-        if not hasattr(ft, name):
+        if not hasattr(mxt, name):
             raise ValueError(f"Public export {name!r} does not resolve")
-        grouped[_group_for(name, getattr(ft, name))].append(name)
+        grouped[_group_for(name, getattr(mxt, name))].append(name)
     for group_names in grouped.values():
         group_names.sort(key=str.casefold)
 
@@ -356,7 +356,7 @@ def _check(rendered: dict[Path, str]) -> int:
             file=sys.stderr,
         )
         return 1
-    print(f"Fine-tuning API reference is current ({len(ft.__all__)} exports).")
+    print(f"Training API reference is current ({len(mxt.__all__)} exports).")
     return 0
 
 
@@ -366,7 +366,7 @@ def _write(rendered: dict[Path, str]) -> None:
         path.unlink()
     for path, content in rendered.items():
         path.write_text(content)
-    print(f"Generated {len(ft.__all__)} exports across {len(GROUPS)} reference pages.")
+    print(f"Generated {len(mxt.__all__)} exports across {len(GROUPS)} reference pages.")
 
 
 def main(argv: list[str] | None = None) -> int:

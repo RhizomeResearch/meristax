@@ -13,8 +13,8 @@ import ml_dtypes
 import numpy as np
 import pytest
 
-import meristax.finetune as mxft
 import meristax.quantize as mxq
+import meristax.training as mxt
 import meristax.vision.models as mxvm
 from meristax.vision import (
     NaFlexImage,
@@ -1493,12 +1493,12 @@ class TestVisionTransformerNaFlex:
 
 
 # ---------------------------------------------------------------------------
-# 4. Ecosystem interop: finetune (FeatureSpec, LoRA, VPT), quantize, ONNX
+# 4. Ecosystem interop: training (FeatureSpec, LoRA, VPT), quantize, ONNX
 # ---------------------------------------------------------------------------
 
 
 class TestNaFlexEcosystemInterop:
-    def test_finetune_extract_features_probes_and_feature_specs_on_naflex(self):
+    def test_training_extract_features_probes_and_feature_specs_on_naflex(self):
         model = _build_family_vit("dinov3", depths=[2])
         model = eqx.tree_at(
             lambda m: m.norm.bias, model, jnp.full_like(model.norm.bias, 1.5)
@@ -1514,20 +1514,20 @@ class TestNaFlexEcosystemInterop:
         # 1. Default pool="auto", mean_patch, cls_patch_mean, mean_token,
         #    LinearProbe, and AttentionPoolingProbe (both positional and x= kwarg).
         for pool in ("auto", "mean_patch", "cls_patch_mean", "mean_token"):
-            ref = mxft.extract_features(model, image, pool=pool, inference=True)
+            ref = mxt.extract_features(model, image, pool=pool, inference=True)
             np.testing.assert_allclose(
-                mxft.extract_features(model, naflex, pool=pool, inference=True),
+                mxt.extract_features(model, naflex, pool=pool, inference=True),
                 ref,
                 rtol=1e-4,
                 atol=1e-4,
             )
             np.testing.assert_allclose(
-                mxft.extract_features(model, x=naflex, pool=pool, inference=True),
+                mxt.extract_features(model, x=naflex, pool=pool, inference=True),
                 ref,
                 rtol=1e-4,
                 atol=1e-4,
             )
-        linear_probe = mxft.make_linear_probe(
+        linear_probe = mxt.make_linear_probe(
             model, in_features=16, out_features=4, key=jr.PRNGKey(97)
         )
         linear_ref = linear_probe(image, inference=True)
@@ -1539,7 +1539,7 @@ class TestNaFlexEcosystemInterop:
         )
         for prepend_cls, n_last in ((False, None), (True, None), (True, 2)):
             in_features = 16 * (n_last or 1)
-            attn_probe = mxft.make_attention_pool_probe(
+            attn_probe = mxt.make_attention_pool_probe(
                 model,
                 in_features=in_features,
                 out_features=4,
@@ -1558,7 +1558,7 @@ class TestNaFlexEcosystemInterop:
             )
 
         # 2. Explicit FeatureSpec across endpoints, selections, and mask_field shapes.
-        spec = mxft.FeatureSpec(
+        spec = mxt.FeatureSpec(
             endpoint="forward_features",
             output_layout="BNC",
             token_selection="patches",
@@ -1567,7 +1567,7 @@ class TestNaFlexEcosystemInterop:
             mask_polarity="valid",
             return_metadata=True,
         )
-        result = mxft.extract_features(model, naflex, feature_spec=spec, inference=True)
+        result = mxt.extract_features(model, naflex, feature_spec=spec, inference=True)
         expected_native = model(image, inference=True)
         np.testing.assert_allclose(
             result.features, expected_native, rtol=1e-4, atol=1e-4
@@ -1577,10 +1577,10 @@ class TestNaFlexEcosystemInterop:
         assert result.levels[0].input_size is None
 
         np.testing.assert_allclose(
-            mxft.extract_features(
+            mxt.extract_features(
                 model,
                 x=naflex,
-                feature_spec=mxft.FeatureSpec(
+                feature_spec=mxt.FeatureSpec(
                     "forward_features", "BNC", "all", "native"
                 ),
                 inference=True,
@@ -1596,12 +1596,12 @@ class TestNaFlexEcosystemInterop:
 
         for sp, kw, expected in (
             (
-                mxft.FeatureSpec("forward_features", "BNC", "all", "native"),
+                mxt.FeatureSpec("forward_features", "BNC", "all", "native"),
                 {},
                 expected_native,
             ),
             (
-                mxft.FeatureSpec(
+                mxt.FeatureSpec(
                     "features",
                     "BNC",
                     "patches",
@@ -1613,7 +1613,7 @@ class TestNaFlexEcosystemInterop:
                 expected_patch_mean,
             ),
             (
-                mxft.FeatureSpec(
+                mxt.FeatureSpec(
                     "features",
                     "BNC",
                     "patches",
@@ -1625,7 +1625,7 @@ class TestNaFlexEcosystemInterop:
                 expected_patch_mean,
             ),
             (
-                mxft.FeatureSpec(
+                mxt.FeatureSpec(
                     "features",
                     "BNC",
                     "all",
@@ -1637,7 +1637,7 @@ class TestNaFlexEcosystemInterop:
                 expected_cls_patch,
             ),
             (
-                mxft.FeatureSpec(
+                mxt.FeatureSpec(
                     "features",
                     "BNC",
                     "all",
@@ -1649,7 +1649,7 @@ class TestNaFlexEcosystemInterop:
                 expected_cls_patch,
             ),
             (
-                mxft.FeatureSpec(
+                mxt.FeatureSpec(
                     "forward_features",
                     "BNC",
                     "all",
@@ -1661,7 +1661,7 @@ class TestNaFlexEcosystemInterop:
                 expected_cls_patch,
             ),
             (
-                mxft.FeatureSpec(
+                mxt.FeatureSpec(
                     "forward_features",
                     "BNC",
                     "all",
@@ -1673,16 +1673,16 @@ class TestNaFlexEcosystemInterop:
                 expected_cls_patch,
             ),
         ):
-            got = mxft.extract_features(
+            got = mxt.extract_features(
                 model, naflex, feature_spec=sp, inference=True, **kw
             )
             np.testing.assert_allclose(got, expected, rtol=1e-4, atol=1e-4)
 
         # Masked attention pooling & intermediate_features with patch-only mask.
-        att_ref = mxft.extract_features(
+        att_ref = mxt.extract_features(
             model,
             image,
-            feature_spec=mxft.FeatureSpec("features", "BNC", "patches", "attention"),
+            feature_spec=mxt.FeatureSpec("features", "BNC", "patches", "attention"),
             key=jr.PRNGKey(99),
             inference=True,
         )
@@ -1690,10 +1690,10 @@ class TestNaFlexEcosystemInterop:
             ("x.valid_mask", {}),
             ("attn_mask", {"attn_mask": full_valid}),
         ):
-            att_got = mxft.extract_features(
+            att_got = mxt.extract_features(
                 model,
                 naflex,
-                feature_spec=mxft.FeatureSpec(
+                feature_spec=mxt.FeatureSpec(
                     "features",
                     "BNC",
                     "patches",
@@ -1707,7 +1707,7 @@ class TestNaFlexEcosystemInterop:
             )
             np.testing.assert_allclose(att_got, att_ref, rtol=1e-4, atol=1e-4)
 
-        inter_spec = mxft.FeatureSpec(
+        inter_spec = mxt.FeatureSpec(
             "intermediate_features",
             "BNC",
             "patches",
@@ -1717,10 +1717,10 @@ class TestNaFlexEcosystemInterop:
             mask_field="x.valid_mask",
             mask_polarity="valid",
         )
-        inter_ref = mxft.extract_features(
+        inter_ref = mxt.extract_features(
             model,
             image,
-            feature_spec=mxft.FeatureSpec(
+            feature_spec=mxt.FeatureSpec(
                 "intermediate_features",
                 "BNC",
                 "patches",
@@ -1731,7 +1731,7 @@ class TestNaFlexEcosystemInterop:
             inference=True,
         )
         np.testing.assert_allclose(
-            mxft.extract_features(
+            mxt.extract_features(
                 model, naflex, feature_spec=inter_spec, inference=True
             ),
             inter_ref,
@@ -1749,9 +1749,9 @@ class TestNaFlexEcosystemInterop:
             base = eqx.tree_at(
                 lambda m: m.norm.bias, base, jnp.full_like(base.norm.bias, 1.5)
             )
-        prompted = mxft.apply_prompts(
+        prompted = mxt.apply_prompts(
             base,
-            mxft.PromptConfig(num_tokens=3, depth=depth, prepend_to="after_cls"),
+            mxt.PromptConfig(num_tokens=3, depth=depth, prepend_to="after_cls"),
             key=jr.PRNGKey(91),
         )
         image = jr.normal(jr.PRNGKey(92), (3, 16, 24))
@@ -1768,8 +1768,8 @@ class TestNaFlexEcosystemInterop:
             prompted(x=naflex, inference=True), dense_out, rtol=1e-4, atol=1e-4
         )
         np.testing.assert_allclose(
-            mxft.extract_features(prompted, naflex, pool="auto", inference=True),
-            mxft.extract_features(prompted, image, pool="auto", inference=True),
+            mxt.extract_features(prompted, naflex, pool="auto", inference=True),
+            mxt.extract_features(prompted, image, pool="auto", inference=True),
             rtol=1e-4,
             atol=1e-4,
         )
@@ -1806,10 +1806,10 @@ class TestNaFlexEcosystemInterop:
                 [jnp.ones((1 + 3 + 4,), dtype=jnp.bool_), naflex.valid_mask]
             )
             for excl in (True, False):
-                ref = mxft.extract_features(
+                ref = mxt.extract_features(
                     prompted,
                     image,
-                    feature_spec=mxft.FeatureSpec(
+                    feature_spec=mxt.FeatureSpec(
                         "forward_features",
                         "BNC",
                         "all",
@@ -1818,10 +1818,10 @@ class TestNaFlexEcosystemInterop:
                     ),
                     inference=True,
                 )
-                got_patch = mxft.extract_features(
+                got_patch = mxt.extract_features(
                     prompted,
                     naflex,
-                    feature_spec=mxft.FeatureSpec(
+                    feature_spec=mxt.FeatureSpec(
                         "forward_features",
                         "BNC",
                         "all",
@@ -1832,10 +1832,10 @@ class TestNaFlexEcosystemInterop:
                     ),
                     inference=True,
                 )
-                got_full = mxft.extract_features(
+                got_full = mxt.extract_features(
                     prompted,
                     naflex,
-                    feature_spec=mxft.FeatureSpec(
+                    feature_spec=mxt.FeatureSpec(
                         "forward_features",
                         "BNC",
                         "all",
@@ -1865,7 +1865,7 @@ class TestNaFlexEcosystemInterop:
             np.testing.assert_array_equal(gapped_feat[0], 0.0)
             assert float(jnp.max(jnp.abs(gapped_feat[1]))) > 0.0
 
-    def test_finetune_recipes_step_with_finite_gradients_on_naflex_batch(self):
+    def test_training_recipes_step_with_finite_gradients_on_naflex_batch(self):
         base = _build_family_vit("dinov3", depths=[2], num_classes=4)
         batch = _to_jax(
             collate_naflex(
@@ -1882,14 +1882,12 @@ class TestNaFlexEcosystemInterop:
                 max_patches=10,
             )
         )
-        lora_model = mxft.lora_transformer(base, key=jr.PRNGKey(103), rank=2, alpha=4.0)
-        vpt_model = mxft.vpt_deep(base, key=jr.PRNGKey(104), num_tokens=3)
+        lora_model = mxt.lora_transformer(base, key=jr.PRNGKey(103), rank=2, alpha=4.0)
+        vpt_model = mxt.vpt_deep(base, key=jr.PRNGKey(104), num_tokens=3)
         for plan in (
-            mxft.full_ft_llrd(base),
-            mxft.prepare_finetune(
-                lora_model, trainable=mxft.TrainableSpec(mode="peft")
-            ),
-            mxft.prepare_finetune(vpt_model, trainable=mxft.TrainableSpec(mode="peft")),
+            mxt.full_ft_llrd(base),
+            mxt.prepare_training(lora_model, trainable=mxt.TrainableSpec(mode="peft")),
+            mxt.prepare_training(vpt_model, trainable=mxt.TrainableSpec(mode="peft")),
         ):
 
             @eqx.filter_jit
@@ -1921,9 +1919,9 @@ class TestNaFlexEcosystemInterop:
             patchify_array(np.asarray(image), patch_size=8, max_patches=10)
         )
 
-        lora = mxft.apply_lora(
+        lora = mxt.apply_lora(
             base,
-            mxft.LoRAConfig(rank=2, alpha=4.0),
+            mxt.LoRAConfig(rank=2, alpha=4.0),
             key=jr.PRNGKey(94),
         )
         run = eqx.filter_jit(lambda m, x: m(x, inference=True))

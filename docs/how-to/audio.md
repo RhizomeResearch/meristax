@@ -175,5 +175,5 @@ Precomputed log-mel inputs need no optional dependency. Use the same normalizati
 Speech Commands v2 takes a normalized `(128, 128)` spectrogram and returns 35 logits. Its `forward_features` output
 includes a 768-value `x_norm_cls_token`.
 
-For fine-tuning AST on your own labels, see the [fine-tuning guide](finetuning/index.md); for reduced-precision
-inference, see [precision](../concepts/precision.md).
+For fine-tuning AST on your own labels, see the [fine-tuning guide](training/index.md); for reduced-precision inference,
+see [precision](../concepts/precision.md).

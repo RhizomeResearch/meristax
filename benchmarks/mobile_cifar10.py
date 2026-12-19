@@ -22,7 +22,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-import auxinax.finetune as axft
+import auxinax.training as axt
 import equinox as eqx
 import jax
 import jax2onnx
@@ -32,9 +32,9 @@ import pyarrow.parquet as pq
 from benchmarks.onnx_quantized import _emit, _group_norms, _qualify
 from PIL import Image
 
-import meristax.finetune as mxft
 import meristax.onnx as mxonnx
 import meristax.quantize as mxq
+import meristax.training as mxt
 from meristax.core.ops import softmax_cross_entropy_with_integer_labels
 from meristax.quantize._compare import _inventory
 from meristax.quantize._paired import paired_score
@@ -81,14 +81,14 @@ def train(x, y):
     model = eqx.filter_jit(mobilenetv3_small)(
         num_classes=10, inference_mode=False, key=jax.random.key(42)
     )
-    plan = mxft.prepare_finetune(model, trainable=mxft.TrainableSpec(mode="full"))
+    plan = mxt.prepare_training(model, trainable=mxt.TrainableSpec(mode="full"))
     steps = EPOCHS * len(x) // BATCH
-    optimizer = axft.adamw_from_plan(
+    optimizer = axt.adamw_from_plan(
         plan, total_steps=steps, schedule="warmup_cosine", base_lr=1.5e-3
     )
     params = plan.trainable
-    state = axft.init_finetune_step_state(optimizer, params)
-    update = eqx.filter_jit(axft.make_finetune_update_step(loss, optimizer))
+    state = axt.init_train_state(optimizer, params)
+    update = eqx.filter_jit(axt.make_train_step(loss, optimizer))
     rng = np.random.default_rng(42)
     for epoch in range(EPOCHS):
         losses = []
@@ -116,7 +116,7 @@ def candidates(source, calibration, narrow):
     # Let weight_plan adapt each channel scale to the convolution's kernel axes.
     wide = mxq.weight_plan(source, w4, min_filter_fan_in=64, **options)
     exceptions = mxq.weight_plan(
-        source, w8, target=mxft.TargetSpec(include=narrow), **options
+        source, w8, target=mxt.TargetSpec(include=narrow), **options
     )
     mixed = lignax.QuantPlan((*wide.rules, *exceptions.rules))
     net, _ = mxq.quantize_ptq(source, weights=mxq.WeightPTQConfig(mixed, method="rtn"))

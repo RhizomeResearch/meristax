@@ -141,4 +141,4 @@ Re-exported by `meristax.core.implicit` ([`__init__.py`](./__init__.py)): `DEQBl
 - Run: `devenv shell -- uv run pytest tests/core/test_implicit.py -q`. It checks that every injector, stabilizer,
   strategy, `DEQCell` and `DEQBlock` runs keyless under `inference=True` and that stochastic calls without a key raise.
 - `tests/core/test_implicit.py` has no low-precision case. The `deq` model case runs `DEQ` in bfloat16 against float32:
-  `devenv shell -- uv run pytest tests/finetune/test_feature_spec_model_coverage.py -k deq -q`.
+  `devenv shell -- uv run pytest tests/training/test_feature_spec_model_coverage.py -k deq -q`.

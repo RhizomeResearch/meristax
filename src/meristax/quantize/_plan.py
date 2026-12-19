@@ -33,7 +33,7 @@ from meristax.core.tags import (
 )
 
 if TYPE_CHECKING:
-    from meristax.finetune.config import TargetSpec
+    from meristax.training.config import TargetSpec
 
 # Both store their kernel as ``(out, in / groups, *spatial)`` and read channels-first inputs.
 CONV_TYPES = (eqx.nn.Conv, eqx.nn.ConvTranspose)
@@ -237,7 +237,7 @@ def resolve_target_owners(
     *,
     check_base_free: bool = True,
 ) -> frozenset[tuple[str | int, ...]]:
-    from meristax.finetune.peft._common import resolve_module_targets
+    from meristax.training.peft._common import resolve_module_targets
 
     resolved_targets = resolve_module_targets(
         model,

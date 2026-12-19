@@ -321,7 +321,7 @@ checkpoints, which stay byte-identical; weight-only checkpoints keep byte-identi
   first), `_FixedCodes` training weights (call `meristax.quantize.freeze_codes(model)` first), pre-packed arrays outside
   supported embedding lookups, non-serializable custom `OperandQuantizer`s (call
   `meristax.quantize.strip_compute(model)` first to save a plain float checkpoint), and any quantized or compute model
-  still holding PEFT wrappers (merge/strip or save adapter deltas with `meristax.finetune.save_delta`). Built-in
+  still holding PEFT wrappers (merge/strip or save adapter deltas with `meristax.training.save_delta`). Built-in
   `Provisional` presets (`mxfp4`, `nvfp4_four_over_six`, `nvfp4_quartet_ii`) are serializable for experimental runs,
   though their defaults and schemas track `lignax 0.x` evolution (see
   [stability policy](../reference/stability.md#explicitly-experimental-surface)).
@@ -415,7 +415,7 @@ nothing from you. Load your own archives with the release that wrote them, or tr
 
 ## Fine-Tuning Deltas and Bundles
 
-`meristax.finetune` saves PEFT deltas and fine-tuning bundles in the same directory-plus-safetensors style
+`meristax.training` saves PEFT deltas and fine-tuning bundles in the same directory-plus-safetensors style
 (`save_delta`, `load_delta`, `save_finetune_bundle`, `push_bundle_to_hub`), recording the base-model lineage; see
-[fine-tuning serialization](finetuning/serialization.md). Use `save_model` for complete models, including merged
+[fine-tuning serialization](training/serialization.md). Use `save_model` for complete models, including merged
 fine-tuned models.

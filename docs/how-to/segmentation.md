@@ -317,9 +317,9 @@ To build boolean masks from a model prediction, threshold its resized logits, fo
 
 ## Training
 
-- [EoMT fine-tuning](finetuning/eomt.md): the full fine-tuning plan, mask annealing, and evaluation protocol.
-- [PMT fine-tuning](finetuning/pmt.md): the decoder-only plan, BatchNorm state, feature caching and checkpoints.
-- [Query-segmentation training](finetuning/query-training.md): Hungarian matching, point sampling and Mask2Former-style
+- [EoMT fine-tuning](training/eomt.md): the full fine-tuning plan, mask annealing, and evaluation protocol.
+- [PMT fine-tuning](training/pmt.md): the decoder-only plan, BatchNorm state, feature caching and checkpoints.
+- [Query-segmentation training](training/query-training.md): Hungarian matching, point sampling and Mask2Former-style
   losses for both models.
 - [`examples/query_segmentation_training.py`](../../examples/query_segmentation_training.py): a complete training loop.
 - [SAM 3.1](sam3.md): concept and interactive segmentation, and video tracking.

@@ -2,8 +2,8 @@
 
 Meristax (formerly Equimo) is a research library of recent model architectures implemented in pure JAX and Equinox, with
 converted pretrained weights for vision, language, audio, multimodal, tabular, and time-series models, and model-side
-fine-tuning tools that work on any Equinox model. The name comes from *meristem*, a plant's reservoir of
-undifferentiated stem cells.
+training plans that work on any Equinox model. The name comes from *meristem*, a plant's reservoir of undifferentiated
+stem cells.
 
 Implementations follow the papers and the released checkpoints, and many are verified against upstream reference
 outputs. They are not guaranteed to be exact replicas; validate them for your use case before relying on them in
@@ -29,11 +29,11 @@ belongs to its rights holders and is not covered by Meristax's licenses.*
   migration, mixed precision, learned rounding, and host-streamed models larger than the GPU), streaming activation
   calibration, learned-scale QAT, LoftQ/CLoQ, and portable `safetensors` checkpoints
   ([quantization](docs/how-to/quantization.md), [calibration data](docs/how-to/calibration.md)).
-- **Fine-tuning on any Equinox model.** Trainability plans, layer-wise learning-rate decay, LoRA, DoRA, adapters,
-  prompts and other PEFT methods, heads and probes, regularizers, model merging, and delta checkpoints
-  ([fine-tuning](docs/how-to/finetuning/index.md)).
-- **Bring your own optimizer.** Plans compile to [Optax](docs/how-to/finetuning/with-optax.md) or
-  [Auxinax](docs/how-to/finetuning/with-auxinax.md) optimizers with per-group learning rates and weight decay.
+- **Train from scratch or adapt a checkpoint.** Shared parameter selection, layer-wise learning-rate decay, LoRA, DoRA,
+  adapters, prompts and other PEFT methods, heads and probes, regularizers, model merging, and delta checkpoints
+  ([training plans](docs/how-to/training/index.md)).
+- **Bring your own optimizer.** Plans compile to [Optax](docs/how-to/training/with-optax.md) or
+  [Auxinax](docs/how-to/training/with-auxinax.md) optimizers with per-group learning rates and weight decay.
 - **Composable building blocks.** String-keyed registries for attention, feed-forward, normalization, and model classes,
   plus `BlockChunk` for staged architectures ([customization](docs/how-to/customization.md)).
 - **Numerically careful.** Softmax, norms, and losses compute in float32 under `bfloat16`, with opt-in cuDNN attention
@@ -147,7 +147,7 @@ targets.
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Start here     | [Documentation index](docs/index.md), [Getting started](docs/getting-started.md), [Pretrained models](docs/reference/pretrained.md)                                                                                                                                                                          |
 | Modalities     | [Vision](docs/how-to/vision.md), [Segmentation](docs/how-to/segmentation.md), [SAM 3.1](docs/how-to/sam3.md), [Language](docs/how-to/language.md), [Audio](docs/how-to/audio.md), [Multimodal](docs/how-to/multimodal.md), [Tabular](docs/how-to/tabular.md), [time-series guide](docs/how-to/timeseries.md) |
-| Fine-tuning    | [Overview](docs/how-to/finetuning/index.md), [Tutorial](docs/tutorials/lora.md), [PEFT methods](docs/how-to/finetuning/peft-methods.md), [Optax](docs/how-to/finetuning/with-optax.md), [Auxinax](docs/how-to/finetuning/with-auxinax.md)                                                                    |
+| Training       | [Overview](docs/how-to/training/index.md), [From scratch](docs/tutorials/train-from-scratch.md), [LoRA](docs/tutorials/lora.md), [PEFT methods](docs/how-to/training/peft-methods.md), [Optax](docs/how-to/training/with-optax.md), [Auxinax](docs/how-to/training/with-auxinax.md)                          |
 | Infrastructure | [Checkpoints](docs/how-to/checkpoints.md), [Quantization](docs/how-to/quantization.md), [Calibration data](docs/how-to/calibration.md), [Customization and registries](docs/how-to/customization.md), [Mixed precision](docs/concepts/precision.md), [ONNX export](docs/how-to/export.md)                    |
 | Upgrading      | [Checkpoint compatibility](docs/reference/compatibility.md), [stability policy](docs/reference/stability.md), [changelog](CHANGELOG.md)                                                                                                                                                                      |
 
