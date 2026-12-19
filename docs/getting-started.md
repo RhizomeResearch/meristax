@@ -4,13 +4,16 @@ This page covers the conventions every Meristax model shares: installation and o
 lives, the unbatched-module contract, PRNG keys and the `inference` flag, compilation with `eqx.filter_jit`, and loading
 pretrained weights. Read it once before the modality guides; they assume these conventions.
 
-For a smaller model, start with [weight-only quantization](quantization.md#quick-start). If you have held-out examples,
-[compare checkpoint sizes and quality](quantization.md#compare-reloaded-checkpoints). Continue to
-[training and recovery](finetuning/quantized-recovery.md) when rounding alone costs too much accuracy.
+For a smaller model, start with [weight-only quantization](how-to/quantization.md#quick-start). If you have held-out
+examples, [compare checkpoint sizes and quality](how-to/quantization.md#compare-reloaded-checkpoints). Continue to
+[training and recovery](research/quantized-recovery.md) when rounding alone costs too much accuracy.
 
 ## Install
 
-Meristax 3.0.0 supports Python 3.12 to 3.14. Install it from PyPI to get a compatible Lignax 0.3 release automatically.
+Meristax 3.0.0 supports Python 3.12 to 3.14. The install commands assume your index has Meristax 3 and Lignax 0.3. To
+test a release candidate, set `PIP_FIND_LINKS` to the directory containing the
+[matching wheels](dev/testing.md#isolated-sibling-builds). Set `JAX_PLATFORMS=cpu` before starting Python to reproduce
+these examples on a machine with accelerators.
 
 ```bash
 pip install "meristax>=3,<4"
@@ -19,21 +22,21 @@ pip install "meristax>=3,<4"
 The core install includes JAX, Equinox and Lignax. Features that need heavier packages are optional extras, imported
 lazily. Using one without its extra raises an `ImportError` that names the extra to install.
 
-| Extra        | Installs                         | Needed for                                                                                    |
-| ------------ | -------------------------------- | --------------------------------------------------------------------------------------------- |
-| `extras`     | Pillow, scikit-learn, matplotlib | `meristax.vision.io.load_image`, `meristax.utils.PCAVisualizer`, `plot_image_and_feature_map` |
-| `tokenizers` | `tokenizers` (Rust)              | `ClipBpeTokenizer`, `SentencePieceTokenizer`, `EmbeddingGemma2Tokenizer`                      |
-| `multimodal` | `meristax[tokenizers]`, Pillow   | EmbeddingGemma 2 image and video host preprocessing alongside text and audio                  |
-| `onnx`       | jax2onnx, onnx, onnx-ir          | [ONNX export and CPU verification](export.md) including quantized models and files over 2 GiB |
-| `torch`      | torch, timm                      | Converting PyTorch checkpoints with `meristax.conversion`                                     |
+| Extra        | Installs                         | Needed for                                                                                           |
+| ------------ | -------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `extras`     | Pillow, scikit-learn, matplotlib | `meristax.vision.io.load_image`, `meristax.utils.PCAVisualizer`, `plot_image_and_feature_map`        |
+| `tokenizers` | `tokenizers` (Rust)              | `ClipBpeTokenizer`, `SentencePieceTokenizer`, `EmbeddingGemma2Tokenizer`                             |
+| `multimodal` | `meristax[tokenizers]`, Pillow   | EmbeddingGemma 2 image and video host preprocessing alongside text and audio                         |
+| `onnx`       | jax2onnx, onnx, onnx-ir          | [ONNX export and CPU verification](how-to/export.md) including quantized models and files over 2 GiB |
+| `torch`      | torch, timm                      | Converting PyTorch checkpoints with `meristax.conversion`                                            |
 
 ```bash
 pip install "meristax[extras,multimodal]>=3,<4"
 ```
 
 For joint training, follow the
-[Auxinax recovery example](finetuning/quantized-recovery.md#run-the-offline-classifier-example). For development, see
-[CONTRIBUTING.md](../CONTRIBUTING.md) and [isolated wheel checks](testing.md#isolated-sibling-builds).
+[Auxinax recovery example](research/quantized-recovery.md#run-the-offline-classifier-example). For development, see
+[CONTRIBUTING.md](../CONTRIBUTING.md) and [isolated wheel checks](dev/testing.md#isolated-sibling-builds).
 
 ## Import Layout
 
@@ -57,8 +60,9 @@ for its building blocks; shared layers live in `meristax.core`.
 | `meristax.catalog`       | Experimental model-variant discovery                                                              |
 | `meristax.utils`         | Parameter counting, cost analysis, feature visualization helpers                                  |
 
-The package root defines only `meristax.__version__`; import from the submodules. The examples in these guides use these
-aliases:
+The package root exposes the version and two lazy checkpoint loaders, `from_pretrained` and
+`from_pretrained_with_state`. Import model classes from their modality submodules. The examples in these guides use
+these aliases:
 
 ```python
 import equinox as eqx
@@ -108,12 +112,13 @@ Meristax models and layers process one example. A vision model takes `(channels,
 ```python
 images = jr.normal(key, (8, 3, 32, 32))
 batch_logits = jax.vmap(lambda x: model(x, inference=True))(images)
-print(batch_logits.shape)  # (8, 10)
+assert batch_logits.shape == (8, 10)
+assert jnp.isfinite(batch_logits).all()
 ```
 
 The modality guides state the per-example input contract of each model. Two models differ: TabPFN takes a whole table
 (rows of one task) per call, and T0's direct call takes flattened `(variates, time)` arrays while `T0.predict` takes
-batched contexts; see the [tabular](tabular.md) and [time-series](timeseries.md) guides.
+batched contexts; see the [tabular](how-to/tabular.md) and [time-series](how-to/timeseries.md) guides.
 
 ## PRNG Keys and the `inference` Flag
 
@@ -138,8 +143,8 @@ train_logits = jax.vmap(lambda x, k: model(x, key=k, inference=False))(images, k
 
 The key-free path is selected in Python, so `inference` must be the literal `True`, not a JAX array or a traced value.
 Under `eqx.filter_jit` a Python `bool` argument is static, which keeps the guarantee. This matters for exporters such as
-jax2onnx, which cannot lower JAX random primitives; see [ONNX export](export.md). Layers you register yourself are
-responsible for their own handling of `inference` and `key` ([customization](customization.md)).
+jax2onnx, which cannot lower JAX random primitives; see [ONNX export](how-to/export.md). Layers you register yourself
+are responsible for their own handling of `inference` and `key` ([customization](how-to/customization.md)).
 
 ## Compile with `eqx.filter_jit`
 
@@ -152,12 +157,13 @@ def predict(model, images):
     return jax.vmap(lambda x: model(x, inference=True))(images)
 
 
-print(predict(model, images).shape)  # (8, 10)
+compiled_logits = predict(model, images)
+assert jnp.allclose(compiled_logits, batch_logits, rtol=1e-4, atol=1e-5)
 ```
 
 Calling the compiled function with a model of the same structure reuses the compiled program. Changing a static value
 (for example `inference`, or switching attention implementation with
-[`with_attention_implementation`](precision.md#fused-attention-on-gpu)) recompiles.
+[`with_attention_implementation`](concepts/precision.md#fused-attention-on-gpu)) recompiles.
 
 ## Load Pretrained Weights
 
@@ -165,18 +171,10 @@ Factories with published checkpoints accept `pretrained=True`; other factories r
 trace the model without allocating random weights, download the checkpoint from its `RhizomeResearch` repository on the
 Hugging Face Hub at the commit this release pins, verify every file's SHA-256 digest, and stream the weights in. Files
 are cached in the Hugging Face cache, so later calls work offline. `dtype=` and `device=` load straight to the precision
-and device you need. [Pretrained models](pretrained.md) lists every identifier and the factory that loads it.
+and device you need. [Pretrained models](reference/pretrained.md) lists every identifier and the factory that loads it.
 
-```python docs-test:network
-import jax.random as jr
-
-import meristax.vision.models as mxvm
-
-# DINOv2 is trained at 518 px; dynamic_img_size=True accepts other multiples of the patch size.
-model = mxvm.dinov2_vits14_reg(pretrained=True, dynamic_img_size=True)
-image = jr.normal(jr.PRNGKey(0), (3, 224, 224))  # replace with a normalized image
-tokens = model.features(image, inference=True)  # (1 + 4 + 256, 384)
-```
+For example, the DINOv2 ViT-S/14 register variant with `dynamic_img_size=True` accepts a normalized image of shape
+`(3, 224, 224)`. Its feature sequence has 261 rows of width 384, including the class and four register tokens.
 
 Configuration overrides that do not change parameter shapes, such as `dynamic_img_size=True`, can be combined with
 `pretrained=True` (the SAM 3.1, `sam31_text`, and T0 factories reject overrides with `pretrained=True`). A pretrained
@@ -211,15 +209,16 @@ info = model_info("vision/dinov2_vits14_reg")
 print(info.constructor, info.inputs[0].shape)
 ```
 
-See [pretrained models](pretrained.md#experimental-model-catalog) for the full catalog API.
+See [pretrained models](reference/pretrained.md#experimental-model-catalog) for the full catalog API.
 
 ## Where Next
 
-- Models by modality: [vision](vision.md), [segmentation](segmentation.md), [SAM 3.1](sam3.md), [language](language.md),
-  [audio](audio.md), [tabular](tabular.md), [time series](timeseries.md).
-- [Pretrained models](pretrained.md): identifiers, factories, licenses, and the download cache.
-- [Fine-tuning](finetuning/index.md): trainability plans, PEFT, heads, and optimizer integration.
-- [Checkpoints](checkpoints.md): saving and loading your own models.
-- [Customization](customization.md): registering layers and models, and building new architectures.
-- [Mixed precision](precision.md): `bfloat16` inference and training, EMA, and GPU attention kernels.
-- [ONNX export](export.md) and the [stability policy](stability.md).
+- Models by modality: [vision](how-to/vision.md), [segmentation](how-to/segmentation.md), [SAM 3.1](how-to/sam3.md),
+  [language](how-to/language.md), [audio](how-to/audio.md), [tabular](how-to/tabular.md),
+  [time series](how-to/timeseries.md).
+- [Pretrained models](reference/pretrained.md): identifiers, factories, licenses, and the download cache.
+- [Fine-tuning](how-to/finetuning/index.md): trainability plans, PEFT, heads, and optimizer integration.
+- [Checkpoints](how-to/checkpoints.md): saving and loading your own models.
+- [Customization](how-to/customization.md): registering layers and models, and building new architectures.
+- [Mixed precision](concepts/precision.md): `bfloat16` inference and training, EMA, and GPU attention kernels.
+- [ONNX export](how-to/export.md) and the [stability policy](reference/stability.md).

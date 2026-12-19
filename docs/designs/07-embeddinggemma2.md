@@ -13,8 +13,8 @@ This specification covers two linked deliverables for `meristax` (building on im
 specs):
 
 - **Pre-3.0.0 zero-framework runtime helper unification:** Because `meristax 3.0.0` is unreleased and public optional
-  extras are not yet frozen under semantic versioning ([stability.md](../stability.md)), runtime preprocessing and
-  tokenization across Audio Spectrogram Transformer (AST, `meristax.audio.io`), SAM 3.1 (`ClipBpeTokenizer`), TIPS
+  extras are not yet frozen under semantic versioning ([stability.md](../reference/stability.md)), runtime preprocessing
+  and tokenization across Audio Spectrogram Transformer (AST, `meristax.audio.io`), SAM 3.1 (`ClipBpeTokenizer`), TIPS
   (`SentencePieceTokenizer`), and EmbeddingGemma 2 unify onto Rust `tokenizers`, Pillow, and pure NumPy. This retires
   the `[audio]`, `[clip]`, and `[language]` preprocessing/tokenization extras (`torch`, `torchaudio`, `tensorflow`,
   `tensorflow-text`, `ftfy`, `regex`) across Python 3.12–3.14 while keeping `[torch]` for PyTorch conversion and
@@ -79,7 +79,7 @@ Users wanting multimodal embeddings, fine-tuning, weight quantization, multi-GPU
   `tensorflow-text` for TIPS `SentencePieceTokenizer` (unsupported on Python 3.13–3.14), `torch` + `torchaudio` (~1.2
   GiB) for AST preprocessing, and `ftfy` + `regex` for SAM 3.1 `ClipBpeTokenizer`. Meanwhile
   `src/meristax/language/__init__.py` eagerly imported JAX whenever a host tokenizer was imported, and TIPS text
-  encoders were the sole published checkpoints without named factories ([pretrained.md](../pretrained.md)).
+  encoders were the sole published checkpoints without named factories ([pretrained.md](../reference/pretrained.md)).
 
 ## Goals
 
@@ -139,7 +139,7 @@ Users wanting multimodal embeddings, fine-tuning, weight quantization, multi-GPU
   multi-subfolder header pre-checking (`_load_built_components`).
 - **Public ONNX wrapper APIs inside `src/meristax/`:** `src/meristax/` stays free of `jax2onnx` imports and external
   ONNX tensor-naming schemas; the multi-file exporter CLI lives in `models/export_embeddinggemma2_onnx.py` alongside a
-  recipe in [export.md](../export.md).
+  recipe in [export.md](../how-to/export.md).
 - **`float16` execution, quantized ONNX Q/DQ export, and `jax2onnx` workarounds:** `float16` fails fast; quantized ONNX
   Q/DQ export belongs to Design 04 (`04-activation-quantization-and-onnx.md`); any `jax2onnx` bug is fixed upstream.
 
@@ -264,13 +264,12 @@ insertion.
 For retrieval truncate to a supported dimension before FP32 normalization. Archive corpus encoder and index digests and
 break ties deterministically. Keep frozen-index and rebuilt-index evaluations separate. In a frozen index, compare
 coordinates against the teacher or use teacher documents and negatives. Within-student similarities alone cannot detect
-an orthogonal rotation. The
-[small retrieval control](../finetuning/quantized-recovery.md#check-a-frozen-retrieval-index) exercises repeated IDs,
-padding and alternative lookup formats. The [five-language benchmark](../../benchmarks/multilingual_retrieval.py) uses
-the text tower on held-out translations at 128, 256, 512 and 768 dimensions. It measures nDCG@10 and Recall@10 by
-language and for queries containing a rare token, before and after restoring BF16 adapters. It pairs per-query outcomes
-with the same teacher and separates frozen and rebuilt index reports. Check the
-[recovery protocol](../finetuning/quantized-recovery.md#multilingual-text-retrieval) and
+an orthogonal rotation. The [small retrieval control](../research/quantized-recovery.md#check-a-frozen-retrieval-index)
+exercises repeated IDs, padding and alternative lookup formats. The
+[five-language benchmark](../../benchmarks/multilingual_retrieval.py) uses the text tower on held-out translations at
+128, 256, 512 and 768 dimensions. It measures nDCG@10 and Recall@10 by language and for queries containing a rare token,
+before and after restoring BF16 adapters. It pairs per-query outcomes with the same teacher and separates frozen and
+rebuilt index reports. Check the [recovery protocol](../research/quantized-recovery.md#multilingual-text-retrieval) and
 [paired evaluation](08-recipe-comparison.md).
 
 ### Implementation Contracts
@@ -528,7 +527,7 @@ Verified against pinned upstream `google/embeddinggemma-2@f9972ac22e696a105c4822
 - **Cons:** Pulls `jax2onnx` concerns and third-party tensor-naming schemas into `src/meristax/`'s semantic-versioned
   public API.
 - **Reason for Rejection:** Pure-JAX ONNX seams paired with `models/export_embeddinggemma2_onnx.py` and
-  [export.md](../export.md) keep `src/meristax/` minimal and framework-independent.
+  [export.md](../how-to/export.md) keep `src/meristax/` minimal and framework-independent.
 
 ## Risks & Mitigations
 
@@ -537,7 +536,7 @@ Verified against pinned upstream `google/embeddinggemma-2@f9972ac22e696a105c4822
 | Wide text attention (`head_dim = 256/512`) exceeds cuDNN `<= 128` limit                     | Text backbone runs on XLA rather than cuDNN FlashAttention on GPUs.                                                                          | Trace-time dense/block-local dispatch (`L <= 1,402` vs `O(L * (Bq + 2W))`), native GQA/MQA, `bfloat16` `weights @ v`, and `inference is False` chunk remat keep throughput and VRAM bounded; cuDNN accelerates the 16-layer `head_dim = 64` vision tower.                                                                   |
 | Upstream `jax2onnx 0.19.0` `rem.py` and `pad.py` fail on symbolic `"B"`                     | Dynamic-batch `"B"` ONNX export fails when `lax.rem` or `lax.pad` runs on a symbolic batch dim (e.g. `pos_ids // 3` or audio block padding). | Use non-negative `lax.div` where inputs are clamped `>= 0`, set vision `attention_chunk_size = 630` and skip `jnp.pad` when `Q % chunk_size == 0`, default exporter CLI to concrete `--batch-size 1` (failing fast on `--batch-size dynamic` when `jax2onnx` raises), and fix `rem.py` / `pad.py` upstream per `AGENTS.md`. |
 | Unbucketed text/audio/video lengths trigger XLA recompilation overhead                      | Repeated 744M-parameter compilations on every unique prompt or clip length.                                                                  | Expose explicit `text_pad_multiple = 64`, `audio_pad_multiple = 128`, 5 vision buckets `(70, 140, 280, 560, 1120)`, and `max_frames = 32` in `prepare_input` / `collate_inputs`.                                                                                                                                            |
-| Removing `[audio]`, `[clip]`, `[language]` extras and binary `.model` TIPS loading          | Breaks pre-3.0.0 callers pinning old extras or passing raw `.model` paths to `SentencePieceTokenizer`.                                       | `3.0.0` is unreleased; document exact migrations in [docs/migration-v3.md](../migration-v3.md), raise actionable `ImportError` / `ValueError` diagnostics naming `[tokenizers]` / `tokenizer.json`, and preserve older Hub commits by 40-char SHA.                                                                          |
+| Removing `[audio]`, `[clip]`, `[language]` extras and binary `.model` TIPS loading          | Breaks pre-3.0.0 callers pinning old extras or passing raw `.model` paths to `SentencePieceTokenizer`.                                       | `3.0.0` is unreleased; document exact migrations in [docs/reference/compatibility.md](../reference/compatibility.md), raise actionable `ImportError` / `ValueError` diagnostics naming `[tokenizers]` / `tokenizer.json`, and preserve older Hub commits by 40-char SHA.                                                    |
 | Bumping `[dependency-groups].reference` to `transformers>=5.18.0`                           | Upstream `transformers` API churn could break existing reference-parity or converter scripts.                                                | Verify existing `--group reference` parity scripts and `models/validate_references.py` under `transformers>=5.18.0`.                                                                                                                                                                                                        |
 | AST `5e-4` spectrogram tolerance relaxation and `ftfy` removal in `ClipBpeTokenizer`        | Slight FFT rounding drift in AST; broken mojibake text is no longer auto-repaired for SAM 3.1.                                               | Verify end-to-end AST model logits (feeding pure-NumPy spectrograms) stay within `5e-4` and pin multi-rate resampling in `tests/data/ast_resampling_reference.npz`; match `transformers.CLIPTokenizerFast` behavior and document mojibake caveat.                                                                           |
 | Integration with Design 03 (`meristax.quantize`, `core/_quantize.py`, `finetune/labels.py`) | `_FixedCodes`, `quant_scale`/`quant_zero_point` labels, or `lignax` lazy-import checks could diverge on multimodal models.                   | Reuse `core._quantize` (`logical_weight_dtype` extended for `_FixedCodes`), scope uniform-LR labels per `depth_scope`, test real `mxq` workflows on `EmbeddingGemma2`, and preserve `assert "lignax" not in sys.modules` in `test_distribution.py`.                                                                         |
@@ -597,8 +596,9 @@ ______________________________________________________________________
   subfolders, `_hub_manifest.json`, and `RhizomeResearch` publishing.
 - [docs/designs/03-core-qat-and-qlora.md](03-core-qat-and-qlora.md) — `lignax` QAT, QLoRA/QDoRA/LoftQ, and packed
   checkpoint invariants.
-- [docs/multimodal.md](../multimodal.md), [docs/testing.md](../testing.md), [docs/export.md](../export.md),
-  [docs/precision.md](../precision.md), [docs/stability.md](../stability.md), [docs/pretrained.md](../pretrained.md),
+- [docs/how-to/multimodal.md](../how-to/multimodal.md), [docs/dev/testing.md](../dev/testing.md),
+  [docs/how-to/export.md](../how-to/export.md), [docs/concepts/precision.md](../concepts/precision.md),
+  [docs/reference/stability.md](../reference/stability.md), [docs/reference/pretrained.md](../reference/pretrained.md),
   and [docs/designs/SITEMAP.md](SITEMAP.md).
 - Upstream [`google/embeddinggemma-2`](https://huggingface.co/google/embeddinggemma-2)
   (`f9972ac22e696a105c482202646979e33e4b5a1e`, Apache 2.0) and

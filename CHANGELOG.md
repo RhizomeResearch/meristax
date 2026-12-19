@@ -160,7 +160,7 @@ version 2.0.0 onward.
   emits a `FutureWarning` on import. All top-level imports move from `equimo.*` to `meristax.*`, environment variables
   rename from `EQUIMO_*` to `MERISTAX_*`, fine-tuning bundles record `FineTuneBundle.meristax_version`, and parameter
   tag/registry keys use the `meristax.` prefix. Checkpoints, bundles and pretrained weights also change format and
-  location (below). See `docs/migration-v3.md`.
+  location (below). See `docs/reference/compatibility.md`.
 
 - **Breaking:** Checkpoints are directories: `config.json` (format `meristax.checkpoint` version 1, with the registered
   `architecture`, `model_config`, `input_spec`, `provenance` and writing versions) beside `model.safetensors` (or 4 GiB
@@ -1012,7 +1012,7 @@ version 2.0.0 onward.
 
 - SAM 3.1 in `equimo.vision.models.sam3` (`Sam3`, `sam31_multiplex`, `decode_concepts`, the prompt and output types and
   an experimental video tracker), `sam31_text` and `ClipBpeTokenizer` in `equimo.language` with a `clip` extra, and
-  converted weights under the SAM License. See `docs/sam3.md`.
+  converted weights under the SAM License. See `docs/how-to/sam3.md`.
 - SAM 3.1 prompting helpers: `encode_concept`, `source_size` for prompts given in original pixels, default positive
   interactive labels with validation, and `decode_concepts` keeping every query by default.
 - `Sam3VideoTracker.remove_object`.
@@ -1237,7 +1237,7 @@ version 2.0.0 onward.
 - Bundled upstream license snapshots, a pretrained-model license index, and conversion attribution notices in source and
   wheel distributions. ConvNeXt V2 weights retain their upstream CC BY-NC 4.0 terms. T0 source provenance is documented
   separately from its checkpoint license.
-- A reproducible CPU performance benchmark and [performance audit](docs/performance.md).
+- A reproducible CPU performance benchmark and [performance audit](docs/research/performance.md).
 
 ### Changed
 
@@ -1283,7 +1283,7 @@ version 2.0.0 onward.
   `linear_probe`, `attention_pool_probe`, `adapter_transformer_strong`, `merge_and_save`), the unused
   `MergeMethod`/`MergePlan`/`KnOTSMerging` and `PEFTModuleMixin` protocols, and `CompactLeafMap`,
   `TokenClassificationHead`, `TokenIndexPool`, `is_layer_norm`. Method fidelity notes moved to
-  `docs/finetuning/method_defaults.md`.
+  `docs/reference/method-defaults.md`.
 - Constructor parameters that were accepted but silently ignored: `C3(n)`, `FasterNetBlock(kernel_size, padding)`,
   `DoubleConvBlock(norm_max_group)`, `LinearAngularAttention(qk_norm)`, `RFAttentionBlock(residual_mbconv)`,
   `ConvAttention(norm_kwargs)`, `Vssd(d_state, d_conv)`, and `interpolate_antialias` on `FasterViT`/`PartialFormer`.
@@ -1361,5 +1361,27 @@ version 2.0.0 onward.
 - The v1 top-level `equimo.models`, `equimo.layers`, `equimo.io`, `equimo.implicit`, and `equimo.experimental` layouts.
 - The v1 metadata-driven `load_model` constructor. Equimo v1 archives are not part of the v2 compatibility contract.
 
-Existing model archives uploaded for the v2 alpha releases remain loadable and do not need to be regenerated. See the
-[v2 migration guide](docs/migration-v2.md) and [stability policy](docs/stability.md).
+### Equimo 2 compatibility
+
+These notes apply to Equimo 2 only. For current checkpoints, see
+[Meristax compatibility](docs/reference/compatibility.md) and the [stability policy](docs/reference/stability.md).
+
+| v1 import                  | v2 import                                      |
+| -------------------------- | ---------------------------------------------- |
+| `equimo.models`            | `equimo.vision.models`                         |
+| `equimo.layers`            | `equimo.vision.layers` or `equimo.core.layers` |
+| `equimo.io.save_model`     | `equimo.serialization.save_model`              |
+| `equimo.io.load_weights`   | `equimo.serialization.load_weights`            |
+| `equimo.io.load_image`     | `equimo.vision.io.load_image`                  |
+| `equimo.experimental.text` | `equimo.language`                              |
+
+The 2.0 runtime required JAX 0.8.1 and Equinox 0.13.3 or later. The TensorFlow-based tokenizer extra supported Python
+3.12 and 3.13 only. Removed v1 modules had no compatibility aliases.
+
+Equimo 2 continued to read the schema-less `.tar.lz4` model archives and bundles released during the v2 alpha series.
+Its cache used `<archive>.extracted` to avoid overwriting the caller's directory. It required users to construct the
+model before loading leaves. Older v1 archives could require reconversion.
+
+For LoRA-family bundles, `save_delta` recorded changes to trainable heads and base weights relative to the original
+`base_model`. In persisted paths, `path_to_str` escaped dots and backslashes and distinguished numeric string keys with
+a `\s` prefix. Only `str_to_path` recovers the original key types.

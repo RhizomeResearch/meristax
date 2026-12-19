@@ -47,12 +47,11 @@ def test_stable_release_metadata_and_documents_are_present():
     )
     for relative_path in (
         "CHANGELOG.md",
-        "docs/licensing/sam3-provenance.md",
-        "docs/licensing/t0-source-provenance.md",
-        "docs/migration-v2.md",
-        "docs/migration-v3.md",
-        "docs/stability.md",
-        "docs/timeseries.md",
+        "docs/reference/licensing/sam3-provenance.md",
+        "docs/reference/licensing/t0-source-provenance.md",
+        "docs/reference/compatibility.md",
+        "docs/reference/stability.md",
+        "docs/how-to/timeseries.md",
         "LICENSE.md",
         "LICENSES/Apache-2.0.txt",
         "LICENSES/pretrained/README.md",
@@ -74,10 +73,12 @@ def test_stable_release_metadata_and_documents_are_present():
         assert (root / relative_path).is_file()
 
     readme = (root / "README.md").read_text()
-    assert "[v3 migration guide](docs/migration-v3.md)" in readme
-    assert "[v2 migration guide](docs/migration-v2.md)" in readme
-    assert "[stability policy](docs/stability.md)" in readme
-    assert "[time-series guide](docs/timeseries.md)" in readme
+    assert "[Checkpoint compatibility](docs/reference/compatibility.md)" in readme
+    changelog = (root / "CHANGELOG.md").read_text()
+    assert "### Equimo 2 compatibility" in changelog
+    assert "[Meristax compatibility](docs/reference/compatibility.md)" in changelog
+    assert "[stability policy](docs/reference/stability.md)" in readme
+    assert "[time-series guide](docs/how-to/timeseries.md)" in readme
     assert "[MIT License](LICENSE.md)" in readme
     assert "[NOTICE](NOTICE)" in readme
     assert "[pretrained-model license index](LICENSES/pretrained/README.md)" in readme

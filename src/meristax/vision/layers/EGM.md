@@ -340,8 +340,8 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
   (`[attention.py]`, `[convolution.py]`). `LearnedPosEmbed` resamples with `jax.image.scale_and_translate`, which
   jax2onnx exports as dense contractions. Do not reshape to NCHW to get past ONNX Runtime; the fix belongs in jax2onnx.
   `tests/interop/test_onnx_export.py::test_image_resize_exports_with_runtime_parity` holds a strict xfail for each
-  failure, so a jax2onnx fix turns them into failures that prompt removing this note and the matching docs/export.md
-  limitation.
+  failure, so a jax2onnx fix turns them into failures that prompt removing this note and the matching
+  docs/how-to/export.md limitation.
 - `LearnedPosEmbed` validates `cls_token` and `reg_tokens` shapes and resamples the grid part only, leaving prefix rows
   unchanged. `resample_for_positions`, `apply_for_positions`, and `VisionRoPE.get_factors_for_positions` validate
   `(N, 2)` coords and `(2,)` `grid_shape` via `[posemb.py:_parse_position_coords]`, add no static fields or leaves

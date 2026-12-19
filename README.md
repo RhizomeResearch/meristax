@@ -12,55 +12,56 @@ production.
 ![SAM 3.1 tracking the concept "person" through a film scene](https://rhizome-labs.com/equimo/sam31-video-tracking.gif)
 
 *SAM 3.1 video tracking from the text prompt `"person"`, with
-[the code in the guide](docs/sam3.md#tracking-a-film-clip). Excerpt from* Pulp Fiction *(1994, Miramax), which belongs
-to its rights holders and is not covered by Meristax's licenses.*
+[the code in the guide](docs/how-to/sam3.md#tracking-a-film-clip). Excerpt from* Pulp Fiction *(1994, Miramax), which
+belongs to its rights holders and is not covered by Meristax's licenses.*
 
 ## Highlights
 
 - **Pure JAX/Equinox models.** Every model is an `eqx.Module` that processes one unbatched example; batch with
   `jax.vmap`, compile with `jax.jit`, and run most models' inference without PRNG keys.
 - **Pretrained weights across modalities.** DINOv2, DINOv3, SigLIP2, TIPS, EUPE, LingBot, ConvNeXt, SAM 3.1, AST,
-  TabPFN-3, and T0, downloaded on demand with pinned digests ([pretrained models](docs/pretrained.md)).
+  TabPFN-3, and T0, downloaded on demand with pinned digests ([pretrained models](docs/reference/pretrained.md)).
 - **Segmentation.** EoMT and PMT mask transformers, query-segmentation losses, and SAM 3.1 concept segmentation,
-  interactive prompts, and video tracking ([segmentation](docs/segmentation.md), [SAM 3.1](docs/sam3.md)).
+  interactive prompts, and video tracking ([segmentation](docs/how-to/segmentation.md), [SAM 3.1](docs/how-to/sam3.md)).
 - **Quantization and low-precision hardware compute (FP8, MXFP8, NVFP4, PTQ, QAT, QLoRA/QDoRA).** Native FP8, MXFP8, and
   NVFP4 Tensor Core training, frozen-`QArray` serving, and batched QLoRA/QDoRA via `ComputeLinear` and
   `meristax.quantize.prepare_compute` (`lignax.compute`), alongside one-call PTQ (`quantize_ptq` with GPTQ, scale
   migration, mixed precision, learned rounding, and host-streamed models larger than the GPU), streaming activation
   calibration, learned-scale QAT, LoftQ/CLoQ, and portable `safetensors` checkpoints
-  ([quantization](docs/quantization.md), [calibration data](docs/calibration.md)).
+  ([quantization](docs/how-to/quantization.md), [calibration data](docs/how-to/calibration.md)).
 - **Fine-tuning on any Equinox model.** Trainability plans, layer-wise learning-rate decay, LoRA, DoRA, adapters,
   prompts and other PEFT methods, heads and probes, regularizers, model merging, and delta checkpoints
-  ([fine-tuning](docs/finetuning/index.md)).
-- **Bring your own optimizer.** Plans compile to [Optax](docs/finetuning/with_optax.md) or
-  [Auxinax](docs/finetuning/with_auxinax.md) optimizers with per-group learning rates and weight decay.
+  ([fine-tuning](docs/how-to/finetuning/index.md)).
+- **Bring your own optimizer.** Plans compile to [Optax](docs/how-to/finetuning/with-optax.md) or
+  [Auxinax](docs/how-to/finetuning/with-auxinax.md) optimizers with per-group learning rates and weight decay.
 - **Composable building blocks.** String-keyed registries for attention, feed-forward, normalization, and model classes,
-  plus `BlockChunk` for staged architectures ([customization](docs/customization.md)).
+  plus `BlockChunk` for staged architectures ([customization](docs/how-to/customization.md)).
 - **Numerically careful.** Softmax, norms, and losses compute in float32 under `bfloat16`, with opt-in cuDNN attention
-  and native FP8 / MXFP8 / NVFP4 linear compute ([mixed precision](docs/precision.md)).
+  and native FP8 / MXFP8 / NVFP4 linear compute ([mixed precision](docs/concepts/precision.md)).
 - **Safe, shareable checkpoints and ONNX export.** `config.json` plus named `safetensors`, streamed to any dtype and
   device, verified against pinned digests within resource limits, and pushed to or loaded from the Hugging Face Hub
-  ([checkpoints](docs/checkpoints.md)); lazy `meristax.onnx` profile validation, float and quantized (>2 GiB) export,
-  and dual-pass ONNX Runtime verification ([export](docs/export.md)).
+  ([checkpoints](docs/how-to/checkpoints.md)); lazy `meristax.onnx` profile validation, float and quantized (>2 GiB)
+  export, and dual-pass ONNX Runtime verification ([export](docs/how-to/export.md)).
 
 ## Supported Models
 
-| Modality     | Architectures                                                                                                                                                                              | Pretrained weights                                     | Guide                                                         |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------ | ------------------------------------------------------------- |
-| Vision       | ViT (DINOv2, DINOv3, SigLIP2, TIPS, EUPE, LingBot, ViT-5), ConvNeXt / ConvNeXt V2, FasterViT, IFormer, LowFormer, MLLA, VSSD, SHViT, ReduceFormer, PartialFormer, AttNet, MobileNetV3, DEQ | DINOv2, DINOv3, SigLIP2, TIPS, EUPE, LingBot, ConvNeXt | [Vision](docs/vision.md)                                      |
-| Segmentation | EoMT, PMT, SAM 3.1                                                                                                                                                                         | SAM 3.1                                                | [Segmentation](docs/segmentation.md), [SAM 3.1](docs/sam3.md) |
-| Language     | Text transformer encoders, causal text transformer, SentencePiece and CLIP BPE tokenizers                                                                                                  | TIPS text towers, SAM 3.1 text encoder                 | [Language](docs/language.md)                                  |
-| Audio        | Audio Spectrogram Transformer (AST)                                                                                                                                                        | AudioSet, Speech Commands V2                           | [Audio](docs/audio.md)                                        |
-| Multimodal   | EmbeddingGemma 2 (text, image, audio, video)                                                                                                                                               | Selective text / vision / audio towers                 | [Multimodal](docs/multimodal.md)                              |
-| Tabular      | TabPFN-3 classifier and regressor                                                                                                                                                          | 8 TabPFN-3 checkpoints                                 | [Tabular](docs/tabular.md)                                    |
-| Time series  | T0 quantile forecaster (experimental)                                                                                                                                                      | T0-alpha                                               | [time-series guide](docs/timeseries.md)                       |
+| Modality     | Architectures                                                                                                                                                                              | Pretrained weights                                     | Guide                                                                       |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------ | --------------------------------------------------------------------------- |
+| Vision       | ViT (DINOv2, DINOv3, SigLIP2, TIPS, EUPE, LingBot, ViT-5), ConvNeXt / ConvNeXt V2, FasterViT, IFormer, LowFormer, MLLA, VSSD, SHViT, ReduceFormer, PartialFormer, AttNet, MobileNetV3, DEQ | DINOv2, DINOv3, SigLIP2, TIPS, EUPE, LingBot, ConvNeXt | [Vision](docs/how-to/vision.md)                                             |
+| Segmentation | EoMT, PMT, SAM 3.1                                                                                                                                                                         | SAM 3.1                                                | [Segmentation](docs/how-to/segmentation.md), [SAM 3.1](docs/how-to/sam3.md) |
+| Language     | Text transformer encoders, causal text transformer, SentencePiece and CLIP BPE tokenizers                                                                                                  | TIPS text towers, SAM 3.1 text encoder                 | [Language](docs/how-to/language.md)                                         |
+| Audio        | Audio Spectrogram Transformer (AST)                                                                                                                                                        | AudioSet, Speech Commands V2                           | [Audio](docs/how-to/audio.md)                                               |
+| Multimodal   | EmbeddingGemma 2 (text, image, audio, video)                                                                                                                                               | Selective text / vision / audio towers                 | [Multimodal](docs/how-to/multimodal.md)                                     |
+| Tabular      | TabPFN-3 classifier and regressor                                                                                                                                                          | 8 TabPFN-3 checkpoints                                 | [Tabular](docs/how-to/tabular.md)                                           |
+| Time series  | T0 quantile forecaster (experimental)                                                                                                                                                      | T0-alpha                                               | [time-series guide](docs/how-to/timeseries.md)                              |
 
 Pretrained weights keep their upstream licenses, which vary by family. Check the
 [pretrained-model license index](LICENSES/pretrained/README.md) before using them.
 
 ## Installation
 
-Install Meristax 3.0.0 from [PyPI](https://pypi.org/project/meristax/).
+The [PyPI](https://pypi.org/project/meristax/) command below assumes the Meristax 3 and Lignax 0.3 releases. For a
+prerelease, use the [local wheel instructions](docs/dev/testing.md#isolated-sibling-builds).
 
 ```bash
 pip install "meristax>=3,<4"
@@ -68,13 +69,13 @@ pip install "meristax>=3,<4"
 
 Meristax supports Python 3.12 to 3.14. Optional extras add features that need heavier dependencies:
 
-| Extra        | Installs                         | Enables                                                                                            |
-| ------------ | -------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `extras`     | Pillow, scikit-learn, matplotlib | Image loading, NaFlex ViT preprocessing, and feature-map visualization                             |
-| `tokenizers` | `tokenizers` (Rust)              | `ClipBpeTokenizer`, `SentencePieceTokenizer`, and `EmbeddingGemma2Tokenizer`                       |
-| `multimodal` | `meristax[tokenizers]`, Pillow   | EmbeddingGemma 2 image/video preprocessing alongside text and audio                                |
-| `onnx`       | jax2onnx, onnx, onnx-ir          | [ONNX export and CPU verification](docs/export.md) including quantized models and files over 2 GiB |
-| `torch`      | torch, timm                      | Converting PyTorch checkpoints                                                                     |
+| Extra        | Installs                         | Enables                                                                                                   |
+| ------------ | -------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `extras`     | Pillow, scikit-learn, matplotlib | Image loading, NaFlex ViT preprocessing, and feature-map visualization                                    |
+| `tokenizers` | `tokenizers` (Rust)              | `ClipBpeTokenizer`, `SentencePieceTokenizer`, and `EmbeddingGemma2Tokenizer`                              |
+| `multimodal` | `meristax[tokenizers]`, Pillow   | EmbeddingGemma 2 image/video preprocessing alongside text and audio                                       |
+| `onnx`       | jax2onnx, onnx, onnx-ir          | [ONNX export and CPU verification](docs/how-to/export.md) including quantized models and files over 2 GiB |
+| `torch`      | torch, timm                      | Converting PyTorch checkpoints                                                                            |
 
 ```bash
 pip install "meristax[multimodal]>=3,<4"
@@ -108,69 +109,47 @@ def classify(model, images):
 
 
 images = jr.normal(jr.key(1), (4, 3, 64, 64))  # (batch, channels, height, width)
-logits = classify(model, images)  # (4, 10)
+logits = classify(model, images)
+assert logits.shape == (4, 10)
 ```
 
 Pretrained weights are published under [`RhizomeResearch`](https://huggingface.co/RhizomeResearch) on the Hugging Face
-Hub. Factories download and verify them on first use, then load them from the Hugging Face cache:
+Hub. Factories download and verify them on first use, then load them from the Hugging Face cache.
 
-```python docs-test:network
-import jax.random as jr
-import meristax.vision.models as mxvm
-
-dinov2 = mxvm.dinov2_vits14_reg(pretrained=True)
-image = jr.normal(jr.key(0), (3, 518, 518))  # use a normalized RGB image
-features = dinov2.forward_features(image, inference=True)
-cls_token = features["x_norm_cls_token"]  # (384,)
-patch_tokens = features["x_norm_patchtokens"]  # (1369, 384)
-```
+For DINOv2 ViT-S/14 with registers, a normalized 518-pixel image yields a 384-value class token and 1,369 patch tokens.
+See the [pretrained catalog](docs/reference/pretrained.md) for available variants.
 
 `meristax.from_pretrained` builds any checkpoint from its `config.json`: a published variant, a Hub repository, or a
 local directory written by `save_model`. Loading streams tensors straight to the requested `dtype=` and `device=`, and
-`verify=` (or `MERISTAX_VERIFY`) chooses whether cached files are hashed again on each load:
+`verify=` (or `MERISTAX_VERIFY`) chooses whether cached files are hashed again on each load.
 
-```python docs-test:network
-import jax.numpy as jnp
-import meristax
-
-backbone = meristax.from_pretrained("dinov3_vits16_pretrain_lvd1689m", dtype=jnp.bfloat16)
-text_encoder = meristax.from_pretrained("RhizomeResearch/tips-vits14-hr", subfolder="text")
-```
+The [local checkpoint guide](docs/how-to/checkpoints.md) walks through saving and reconstructing a model without
+downloading weights.
 
 Post-training quantization needs a few example inputs and no training. This stores the DINOv2 weights in 4 bits, which
-shrinks the model from 84 MiB to 13 MiB (see the [measured quality](docs/quantization.md#measured-results)):
+shrinks the model from 84 MiB to 13 MiB (see the [measured quality](docs/how-to/quantization.md#measured-results)).
 
-```python docs-test:network
-import equinox as eqx
-import lignax
-import meristax.quantize as mxq
-
-forward = eqx.filter_jit(lambda m, images: jax.vmap(lambda x: m(x, inference=True))(images))
-images = jr.normal(jr.key(0), (32, 3, 518, 518))  # use about 128 real images
-batches = [(images[i : i + 8],) for i in range(0, 32, 8)]
-w4_model, report = mxq.quantize_ptq(dinov2, forward, batches, weights=lignax.presets.w4_per_channel)
-print(report.summary())
-
-
-@eqx.filter_jit
-def embed(model, images):
-    return mxq.call_resolved(model, lambda m: forward(m, images))
-
-
-embeddings = embed(w4_model, images[:4])
-```
+Use [the CPU quantization recipe](docs/how-to/quantization.md#quick-start) to check the storage format against a small
+local model. Compare a reloaded candidate on independent data before deployment.
 
 [Getting started](docs/getting-started.md) covers these conventions in depth.
 
 ## Documentation
 
-| Topic          | Guides                                                                                                                                                                                                                                               |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Start here     | [Documentation index](docs/index.md), [Getting started](docs/getting-started.md), [Pretrained models](docs/pretrained.md)                                                                                                                            |
-| Modalities     | [Vision](docs/vision.md), [Segmentation](docs/segmentation.md), [SAM 3.1](docs/sam3.md), [Language](docs/language.md), [Audio](docs/audio.md), [Multimodal](docs/multimodal.md), [Tabular](docs/tabular.md), [time-series guide](docs/timeseries.md) |
-| Fine-tuning    | [Overview](docs/finetuning/index.md), [Tutorial](docs/finetuning/tutorial.md), [PEFT methods](docs/finetuning/peft_methods.md), [Optax](docs/finetuning/with_optax.md), [Auxinax](docs/finetuning/with_auxinax.md)                                   |
-| Infrastructure | [Checkpoints](docs/checkpoints.md), [Quantization](docs/quantization.md), [Calibration data](docs/calibration.md), [Customization and registries](docs/customization.md), [Mixed precision](docs/precision.md), [ONNX export](docs/export.md)        |
-| Upgrading      | [v3 migration guide](docs/migration-v3.md) (Equimo 2.x to Meristax 3.0), [v2 migration guide](docs/migration-v2.md), [stability policy](docs/stability.md), [changelog](CHANGELOG.md)                                                                |
+Use the [task index](docs/index.md) to choose between training, inference and research. See the
+[offline examples](examples/README.md) for complete scripts.
+
+For coding assistants, the wheel includes a Meristax skill. From a project with Meristax installed, use
+`uvx library-skills` and select `meristax`. See [Library Skills](https://library-skills.io/use/) for installation
+targets.
+
+| Topic          | Guides                                                                                                                                                                                                                                                                                                       |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Start here     | [Documentation index](docs/index.md), [Getting started](docs/getting-started.md), [Pretrained models](docs/reference/pretrained.md)                                                                                                                                                                          |
+| Modalities     | [Vision](docs/how-to/vision.md), [Segmentation](docs/how-to/segmentation.md), [SAM 3.1](docs/how-to/sam3.md), [Language](docs/how-to/language.md), [Audio](docs/how-to/audio.md), [Multimodal](docs/how-to/multimodal.md), [Tabular](docs/how-to/tabular.md), [time-series guide](docs/how-to/timeseries.md) |
+| Fine-tuning    | [Overview](docs/how-to/finetuning/index.md), [Tutorial](docs/tutorials/lora.md), [PEFT methods](docs/how-to/finetuning/peft-methods.md), [Optax](docs/how-to/finetuning/with-optax.md), [Auxinax](docs/how-to/finetuning/with-auxinax.md)                                                                    |
+| Infrastructure | [Checkpoints](docs/how-to/checkpoints.md), [Quantization](docs/how-to/quantization.md), [Calibration data](docs/how-to/calibration.md), [Customization and registries](docs/how-to/customization.md), [Mixed precision](docs/concepts/precision.md), [ONNX export](docs/how-to/export.md)                    |
+| Upgrading      | [Checkpoint compatibility](docs/reference/compatibility.md), [stability policy](docs/reference/stability.md), [changelog](CHANGELOG.md)                                                                                                                                                                      |
 
 ## Contributing
 
@@ -183,8 +162,8 @@ Meristax source and pretrained weights have separate terms. Meristax's original 
 [MIT License](LICENSE.md). Some utilities and the T0-derived modules incorporate Apache-2.0-licensed upstream work; see
 [NOTICE](NOTICE), the [Apache-2.0 license](LICENSES/Apache-2.0.txt), the
 [T0 Apache-2.0 license](LICENSES/tfc-t0-APACHE-2.0.txt), and the
-[T0 source-provenance audit](docs/licensing/t0-source-provenance.md). The package metadata therefore reports the
-combined expression `MIT AND Apache-2.0`.
+[T0 source-provenance audit](docs/reference/licensing/t0-source-provenance.md). The package metadata therefore reports
+the combined expression `MIT AND Apache-2.0`.
 
 Pretrained-model terms vary by family. The [pretrained-model license index](LICENSES/pretrained/README.md) contains
 bundled snapshots, current upstream links, attribution notices, and last-checked dates. Those snapshots may become

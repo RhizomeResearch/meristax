@@ -1,6 +1,10 @@
 # Design Sitemap
 
-An index of Meristax's design specs. Each spec is the authoritative description of the behavior it covers.
+Each spec is the authoritative description of the behavior it covers. Follow the
+[maintenance rules](../../AGENTS.md#blueprints-specs-and-docs) for approval and for keeping the affected package
+contracts, [guides](../index.md), [examples](../../examples/README.md) and
+[packaged skill](../../src/meristax/.agents/skills/meristax/SKILL.md) aligned. Link directly to current pages in this
+checkout. The portal uses [redirects](../redirects.json) for previous public URLs.
 
 | Document                                                                         | Author                | Primary Component                                                                                                                                                                                                                                                                                   |
 | -------------------------------------------------------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

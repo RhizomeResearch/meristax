@@ -99,7 +99,8 @@ The `sam31_multiplex` and `sam31_text` checkpoints are converted from Meta's SAM
 parameters to its JAX/Equinox layout and safetensors checkpoint format; they are not an official Meta product and no
 endorsement by Meta is implied. The license requires that a copy of it accompany any distribution, that publications
 using the materials acknowledge them (section 1.b.ii), and that uses comply with trade controls (sections 1.b.iii and
-1.b.v). Meristax's SAM 3.1 code is not SAM Materials in the author's reading; see `docs/licensing/sam3-provenance.md`.
+1.b.v). Meristax's SAM 3.1 code is not SAM Materials in the author's reading; see
+`docs/reference/licensing/sam3-provenance.md`.
 
 ### T0-alpha
 

@@ -119,7 +119,7 @@ quantization and ONNX deployment. The [technical plan](#technical-plan-architect
   both Lignax plugins. The locked `jax2onnx 0.19.0` and the PyPI 0.20.0 wheel lack those plugins. A supported opset
   alone cannot establish provider coverage or integer execution.
 - **Large model verification.** The [EmbeddingGemma 2 exporter](../../models/export_embeddinggemma2_onnx.py) and
-  [export guide](../export.md) share the Meristax API. Large models need external initializers to stay below the
+  [export guide](../how-to/export.md) share the Meristax API. Large models need external initializers to stay below the
   protobuf size limit. Dumping the optimized model to inspect kernel selection can duplicate weights or exceed that
   limit. ORT's CPU default can also select `MatMulNBits` level 4, permitting reduced activation precision. Verification
   must separate graph errors, optimizer drift and actual kernel execution.
@@ -166,7 +166,7 @@ quantization and ONNX deployment. The [technical plan](#technical-plan-architect
     canonical `meristax.*` `metadata_props`, recursive >2 GiB external-data threshold detection, and `onnx_ir.save`
     staging), and dual-pass `verify_onnx` (path-based `onnx.checker`, Pass A `ORT_DISABLE_ALL` vs. Pass B
     `ORT_ENABLE_ALL` tolerances, and first-run ORT profiler `Q/DQ` fusion telemetry).
-  - Migrate `models/export_embeddinggemma2_onnx.py` and `docs/export.md` onto `meristax.onnx`, and land offline
+  - Migrate `models/export_embeddinggemma2_onnx.py` and `docs/how-to/export.md` onto `meristax.onnx`, and land offline
     `ClosedJaxpr` `Q/DQ` contract tests and synthetic `onnx.helper` fusion/parity tests in CI.
 
 ## Non-Goals
@@ -187,7 +187,7 @@ quantization and ONNX deployment. The [technical plan](#technical-plan-architect
   sigmoid, weight-value product) and do not map onto kernel attention, whose products involve an intermediate `kᵀ v`
   state or sums over tokens; at best one of three products per layer would fuse. These products, and the two of the
   `VSSD` `Mamba2Mixer`, therefore stay `MatMul`/`Einsum` float kernels after export and appear in
-  `verify_onnx(...).float_kernel_ops`. `docs/quantization.md` documents the limitation for users.
+  `verify_onnx(...).float_kernel_ops`. `docs/how-to/quantization.md` documents the limitation for users.
 - **Outlier-resistant PTQ calibrators and cross-layer folding:** Histogram, percentile, and MSE range calibrators,
   `SmoothQuant`, `AWQ`, `RepQ-ViT`, `GPTQ`, `QEP`/`GPTAQ`, `MagR`, `AdaRound`/`FIMA-Q`, `CLoQ`, and mixed-precision
   allocation belong to `lignax` `02-calibration-and-ptq.md` and Meristax `05-calibration-and-ptq.md`.
@@ -1004,8 +1004,8 @@ Invariants:
   wheels for 0.19.0, 0.19.1 and 0.20.0 require `onnxruntime>=1.24.1` transitively. Its Python module overlaps with
   `onnxruntime-gpu`.
   [Use only one runtime distribution per environment](https://onnxruntime.ai/docs/get-started/with-python.html). The
-  [export guide](../export.md) separates CPU verification from GPU serving. `verify_onnx` raises an `ImportError` naming
-  both packages if it cannot import the runtime.
+  [export guide](../how-to/export.md) separates CPU verification from GPU serving. `verify_onnx` raises an `ImportError`
+  naming both packages if it cannot import the runtime.
 - `[dependency-groups].dev` sets `onnxruntime>=1.28.0` for verification, alongside `onnx>=1.20.0` and `onnx-ir>=1.1.0`.
   `[tool.ty.analysis].allowed-unresolved-imports`: add `"jax2onnx.**"`, `"onnx.**"`, `"onnx_ir.**"`, `"onnxruntime.**"`.
 - `import meristax.onnx` leaves `jax2onnx`, `onnx`, `onnx_ir`, `onnxruntime`, and `lignax` unloaded; pure-float
@@ -1118,8 +1118,8 @@ def export_onnx(
 1. **Fixed W4 layout.** Only explicit `profile="ort_cpu"` accepts `optimize_w4=True`. A missing
    `StateInput(allow_layout_change=...)` capability raises `RuntimeError`. Meristax passes that permission only for
    immutable, two-dimensional INT4/UINT4 code arrays and records `meristax.onnx.optimize_w4="true"` when requested. Both
-   the caller's checkpoint and the exporter's default state contract retain their original layout. In jax2onnx,
-   `docs/user_guide/state_inputs.md` clause K7 defines the fixed-weight exception. K8 preserves metadata and K9 requires
+   the caller's checkpoint and the exporter's default state contract retain their original layout. Clause K7 of
+   `jax2onnx/docs/user_guide/state_inputs.md` defines the fixed-weight exception. K8 preserves metadata and K9 requires
    the same graph after removing payloads for two sets of state values with identical options.
    - jax2onnx proves private single use after attaching the state defaults. It can replace `DQ → Gemm(transB=1)`,
      `DQ → Transpose → MatMul` and `DQ → Transpose → Gemm(transB=0)`. It preserves any intervening elementwise cast. An
@@ -1238,8 +1238,8 @@ without changing logical values, and the execution provider must run the intende
 [four-bit storage rules](https://onnx.ai/onnx/technical/int4.html),
 [DequantizeLinear specification](https://onnx.ai/onnx/operators/onnx__DequantizeLinear.html) and ORT
 [MatMulNBits schema](https://github.com/microsoft/onnxruntime/blob/main/docs/ContribOperators.md#com.microsoft.MatMulNBits)
-define the representation and accuracy options. [The user guide](../export.md#verify-a-four-bit-linear-layer-on-cpu)
-shows the public controls.
+define the representation and accuracy options.
+[The user guide](../how-to/export.md#verify-a-four-bit-linear-layer-on-cpu) shows the public controls.
 
 The 2026-12-17 CPU run used a clean Python 3.12 environment with Meristax 3.0.0, Lignax 0.3.0, JAX 0.11.2, ONNX 1.22.0,
 onnx-ir 1.2.0 and ONNX Runtime 1.28.0 at opset 21. The candidate jax2onnx build was based on `d2cc9bcf` with the
@@ -1350,10 +1350,11 @@ a shared process in that order, so the one-off export times include different ca
 **Pretrained encoder.** DINOv2 ViT-S/14 with four registers used 112-pixel CIFAR-10 images. The first 64 training
 examples supplied calibration, the next 512 supplied the frozen float index, and the first 512 test examples supplied 32
 batches of 16 queries. Predictions use a 10-neighbour vote on normalized CLS tokens, taking the smallest class ID on
-ties. The four weight checkpoints are the [repeatable GPU fits](../performance.md#quantized-encoder-comparison). The
-benchmark reused the saved GPU index and labels after checking the file digest. A separate control recomputed the index
-on CPU and reproduced the counts below. The benchmark defaults to recomputation for older runs without an index. Scores
-describe development data and cannot establish a deployment quality margin on held-out data.
+ties. The four weight checkpoints are the
+[repeatable GPU fits](../research/performance.md#quantized-encoder-comparison). The benchmark reused the saved GPU index
+and labels after checking the file digest. A separate control recomputed the index on CPU and reproduced the counts
+below. The benchmark defaults to recomputation for older runs without an index. Scores describe development data and
+cannot establish a deployment quality margin on held-out data.
 
 | Reloaded model       | Correct in JAX | Correct with default ORT | Decisions changed vs. JAX | Executed projection kernels |
 | -------------------- | -------------- | ------------------------ | ------------------------- | --------------------------- |
@@ -1478,7 +1479,7 @@ must read the same graph. For a strict comparison against FP32 CPU JAX, disable
 [TF32 on the CUDA provider](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#use_tf32).
 Disabling graph optimizations alone leaves the provider's matrix precision unchanged.
 
-On 2026-12-18, the [projection example](../export.md#verify-a-four-bit-linear-layer-on-cpu) supplied a 128-input,
+On 2026-12-18, the [projection example](../how-to/export.md#verify-a-four-bit-linear-layer-on-cpu) supplied a 128-input,
 32-output linear layer and the first of two consecutive NumPy batches, each 16 × 128 FP32 with seed 42. The comparison
 used JAX 0.11.2 on CPU, the second local exporter build in §6.5 at opset 21 and ORT 1.28.0 and 1.32.0 separately. Each
 runtime used two intra-op threads and requested MatMulNBits accuracy level 1. The RTX 4080 ran the
@@ -1640,7 +1641,7 @@ instruction sequence or predict end-to-end speed.
   `jax.vmap(model)(batch)` computes `n_group` per example rather than across `B * n_group`, scaling `LSQ`'s
   $1/\sqrt{N \cdot q_{\max}}$ step-size gradient multiplier by $\sqrt{B}$ relative to weight `LSQ`. *Mitigation:*
   Activation quantizer parameters route to dedicated `quant_act_scale` / `quant_act_zero_point` groups preserving
-  `"quant.activation"`, documented in `docs/quantization.md` so callers can set an `auxinax`
+  `"quant.activation"`, documented in `docs/how-to/quantization.md` so callers can set an `auxinax`
   `GroupRule(tag="quant.activation", lr_multiplier=1 / sqrt(B))` when needed.
 - **Multi-host SPMD calibration divergence:** Host callbacks execute per JAX process on local device shards, which would
   produce divergent scales across hosts if finalized locally. *Mitigation:* `calibrate_activations` all-gathers per-site
@@ -1653,7 +1654,7 @@ instruction sequence or predict end-to-end speed.
   `optimized_model_filepath`.
 - **Min-max outlier sensitivity on Vision Transformers:** Min-max PTQ calibration captures extreme outlier/register
   tokens on `DINOv2`/`DINOv3` and unmasked padding tokens if `fn` feeds padded sequences to projections. *Mitigation:*
-  Documented in `docs/quantization.md`, pointing users to `mode="learned"` `LSQ`/`LSQ+` QAT or dynamic per-token
+  Documented in `docs/how-to/quantization.md`, pointing users to `mode="learned"` `LSQ`/`LSQ+` QAT or dynamic per-token
   activations, or to the percentile, MSE, and `RepQ-ViT` calibration of `05-calibration-and-ptq.md`. Attention
   probability sites add to it on long sequences, where most of a row is below one step of an 8-bit grid over `[0, 1]`:
   on the pretrained TIPS ViT-B/14 at 448 px (1026 tokens) the cosine similarity between static min-max W8A8 features and
@@ -1701,10 +1702,12 @@ ______________________________________________________________________
 - **Float and weight-only checkpoint compatibility.** Plain float checkpoints omit `config.json["quantization"]`.
   Weight-only checkpoints without resident packed lookups keep `fingerprint == weights_manifest.fingerprint()`. See the
   [weight checkpoint contract](03-core-qat-and-qlora.md#5-pure-numpy-host-streamed-packed-safetensors-checkpoints).
-- **Documentation and contract sync:** Implementation updates affected per-directory `EGM.md` contracts,
-  `docs/export.md`, `docs/quantization.md` (including min-max calibration limits, `asymmetry="auto"`, and $\sqrt{B}$
-  activation `LSQ` LR scaling), `docs/stability.md`, `docs/designs/SITEMAP.md`, and `AGENTS.md`, verified by
-  `docs/finetuning/generate_api_reference.py --check` and `tests/test_docs_snippets.py`.
+- **Documentation and contract sync.** Follow the [maintenance rules](../../AGENTS.md#blueprints-specs-and-docs) for the
+  affected `EGM.md` files, the [design index](SITEMAP.md), [export](../how-to/export.md),
+  [quantization](../how-to/quantization.md) and [stability policy](../reference/stability.md). Retain coverage of
+  min-max calibration limits, `asymmetry="auto"` and $\sqrt{B}$ activation `LSQ` LR scaling. Run
+  `uv run python docs/reference/generate_api_reference.py --check` and the
+  [offline examples](../dev/testing.md#testing-the-guides).
 
 ______________________________________________________________________
 
@@ -1712,9 +1715,9 @@ ______________________________________________________________________
 
 - Implementation contracts listed under [Implementation Contracts](#implementation-contracts).
 - Meristax design specifications and guides: [docs/designs/02-pretrained-weights.md](02-pretrained-weights.md),
-  [docs/designs/03-core-qat-and-qlora.md](03-core-qat-and-qlora.md), [docs/export.md](../export.md),
-  [docs/quantization.md](../quantization.md), [docs/performance.md](../performance.md), and
-  [docs/testing.md](../testing.md).
+  [docs/designs/03-core-qat-and-qlora.md](03-core-qat-and-qlora.md), [docs/how-to/export.md](../how-to/export.md),
+  [docs/how-to/quantization.md](../how-to/quantization.md), [docs/research/performance.md](../research/performance.md),
+  and [docs/dev/testing.md](../dev/testing.md).
 - Companion repository specifications (external sibling repositories): `lignax` `docs/designs/01-core-spine.md`,
   `auxinax` `docs/designs/01-quantization-routing-and-steps.md`, and `auxinax`
   `docs/designs/02-qat-recipes-cautious-adamw-and-dynamic-projection.md`.
@@ -1745,11 +1748,12 @@ interop, loop and encoder checks in §6.5. Keep the missing-capability test and 
 
 These experiments need additional runtime behavior. The current affine export and verification paths do not provide it.
 
-- **Long attention rows.** On [TIPS ViT-B/14](../quantization.md#attention-probabilities-on-long-sequences), leaving
-  probabilities in float raised feature cosine similarity from 0.88 to 0.97. [AdaLog](https://arxiv.org/abs/2407.12951)
-  searches for a logarithmic base ([implementation](https://github.com/GoatWu/AdaLog)). Compare against float and
-  row-wise affine grids at fixed sequence lengths. Verify exact zeros on masked entries and error after multiplying by
-  values. Test its post-GELU bias shift separately. A logarithmic code needs a matching decoder outside affine Q/DQ.
+- **Long attention rows.** On [TIPS ViT-B/14](../how-to/quantization.md#attention-probabilities-on-long-sequences),
+  leaving probabilities in float raised feature cosine similarity from 0.88 to 0.97.
+  [AdaLog](https://arxiv.org/abs/2407.12951) searches for a logarithmic base
+  ([implementation](https://github.com/GoatWu/AdaLog)). Compare against float and row-wise affine grids at fixed
+  sequence lengths. Verify exact zeros on masked entries and error after multiplying by values. Test its post-GELU bias
+  shift separately. A logarithmic code needs a matching decoder outside affine Q/DQ.
 - **Activation drift.** [QuAR](https://arxiv.org/abs/2610.08358) uses
   [running channel statistics](https://github.com/chahh9808/QuAR) to adjust inputs to frozen quantizers. First measure
   drift on a frozen model using
@@ -1759,7 +1763,8 @@ These experiments need additional runtime behavior. The current affine export an
 - **Fused attention.** [SageAttention2](https://arxiv.org/abs/2411.10958) combines INT4 query-key and FP8
   probability-value products in [specialized kernels](https://github.com/thu-ml/SageAttention). Only pursue a backend if
   attention dominates the measured workload. Check masking, causal and unequal query and key lengths against
-  [fused BF16](../performance.md#fused-attention). Include quantization and smoothing in latency and peak memory.
+  [fused BF16](../research/performance.md#fused-attention). Include quantization and smoothing in latency and peak
+  memory.
 - **Cached decoding.** [KIVI](https://arxiv.org/abs/2402.02750) groups keys per channel and values per token
   ([implementation](https://github.com/jy-yuan/KIVI)). Revisit for a decoder that retains keys and values across calls.
   Compare predictions throughout generation, cache bytes per token, prefill time and p95 decode latency against a dense

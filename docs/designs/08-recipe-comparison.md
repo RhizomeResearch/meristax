@@ -16,7 +16,7 @@ deployment decision.
 [Calibration and PTQ](05-calibration-and-ptq.md) defines how weights are fitted.
 [Weight and adapter identity](03-core-qat-and-qlora.md) defines what can be reloaded.
 [ONNX qualification](04-activation-quantization-and-onnx.md) is a separate measurement for a different artifact and
-runtime. [Quantization](../quantization.md) gives a quick start.
+runtime. [Quantization](../how-to/quantization.md) gives a quick start.
 
 ## The Problem
 
@@ -111,8 +111,8 @@ The protocol records digests of ordered split IDs and sorted group memberships, 
 backend, matmul precision, inference mode, a source weight digest, callable names and the decision settings. Record
 immutable data revisions, preprocessing, implementation versions, validity rules, runtime settings and index metadata
 via `provenance`. IDs do not identify data contents. See
-[hashing the actual inputs](../calibration.md#record-the-inputs-used) for a bounded check including masks. Pass model
-construction settings in `model_config`.
+[hashing the actual inputs](../how-to/calibration.md#record-the-inputs-used) for a bounded check including masks. Pass
+model construction settings in `model_config`.
 
 | Measurement                 | Scope                                                                                                      |
 | --------------------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -231,9 +231,9 @@ uses RGB CIFAR-10 images resized to 112 × 112 with bicubic interpolation and Im
 training rows 0 through 63. Freeze the floating index on the next 512 rows and compare the first 512 test queries by
 cosine 10-nearest-neighbor voting. Break equal similarities in corpus order and class vote ties by the lowest class
 index. Rebuilding the index with a quantized encoder is a separate descriptive result. None of these measurements
-selects a recipe. The [GPU replay protocol](../performance.md#quantized-encoder-comparison) fixes the matmul precision
-and XLA choices. Keep the actual checkpoint and index digests with every score. Sequential GPTQ can amplify small
-floating-point changes in the first block into different rounding decisions in later blocks.
+selects a recipe. The [GPU replay protocol](../research/performance.md#quantized-encoder-comparison) fixes the matmul
+precision and XLA choices. Keep the actual checkpoint and index digests with every score. Sequential GPTQ can amplify
+small floating-point changes in the first block into different rounding decisions in later blocks.
 
 The image benchmark saves `index.npz` with normalized document vectors and labels. It binds the file hash and embedding
 hash to the report. With `--use-saved-index`, the ONNX benchmark checks both as well as the labels from the pinned

@@ -414,7 +414,7 @@ def sam31_text(
     """Build the SAM 3.1 text encoder.
 
     The weights are under the SAM License: publications must acknowledge their
-    use, and uses must comply with its trade-control terms. See ``docs/sam3.md``.
+    use, and uses must comply with its trade-control terms. See ``docs/how-to/sam3.md``.
     """
     return build_model_variant(
         CausalTextTransformer,

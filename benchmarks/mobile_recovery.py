@@ -2,7 +2,7 @@
 
 Run each arm in a fresh process, starting with PTQ. Use the same input
 checkpoint from benchmarks.mobile_cifar10 and one output root. Run confirm
-once after freezing the four artifacts. See docs/finetuning/quantized-recovery.md.
+once after freezing the four artifacts. See docs/research/quantized-recovery.md.
 
 https://arxiv.org/abs/1902.08153
 https://arxiv.org/abs/2004.09576

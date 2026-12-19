@@ -1,3 +1,5 @@
+import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -91,6 +93,10 @@ def test_built_distributions_contain_all_package_modules(built_distributions):
     with zipfile.ZipFile(wheel) as archive:
         wheel_modules = {path for path in archive.namelist() if path.endswith(".py")}
         wheel_contents = set(archive.namelist())
+        skill = "meristax/.agents/skills/meristax/SKILL.md"
+        assert archive.read(skill) == (ROOT / "src" / skill).read_bytes()
+        assert "meristax/py.typed" in wheel_contents
+        assert not any(name.endswith("/EGM.md") for name in wheel_contents)
         wheel_licenses = {
             path
             for path in archive.namelist()
@@ -100,6 +106,9 @@ def test_built_distributions_contain_all_package_modules(built_distributions):
     sdist_root = f"{project['name'].lower()}-{project['version']}"
     with tarfile.open(sdist, "r:gz") as archive:
         sdist_contents = set(archive.getnames())
+        changelog = archive.extractfile(f"{sdist_root}/CHANGELOG.md")
+        assert changelog is not None
+        assert changelog.read() == (ROOT / "CHANGELOG.md").read_bytes()
         sdist_modules = {
             path.removeprefix(f"{sdist_root}/src/")
             for path in sdist_contents
@@ -115,9 +124,10 @@ def test_built_distributions_contain_all_package_modules(built_distributions):
     assert sdist_modules == source_modules
     assert {
         f"{sdist_root}/PKG-INFO",
+        f"{sdist_root}/src/{skill}",
         f"{sdist_root}/CHANGELOG.md",
-        f"{sdist_root}/docs/licensing/sam3-provenance.md",
-        f"{sdist_root}/docs/licensing/t0-source-provenance.md",
+        f"{sdist_root}/docs/reference/licensing/sam3-provenance.md",
+        f"{sdist_root}/docs/reference/licensing/t0-source-provenance.md",
         f"{sdist_root}/LICENSE.md",
         *(f"{sdist_root}/{path}" for path in EXPECTED_LICENSE_FILES),
         f"{sdist_root}/models/huggingface/NOTICE",
@@ -125,10 +135,9 @@ def test_built_distributions_contain_all_package_modules(built_distributions):
         f"{sdist_root}/models/huggingface/convnext-conversion.json",
         f"{sdist_root}/models/huggingface/repositories.toml",
         f"{sdist_root}/README.md",
-        f"{sdist_root}/docs/migration-v2.md",
-        f"{sdist_root}/docs/migration-v3.md",
-        f"{sdist_root}/docs/stability.md",
-        f"{sdist_root}/docs/timeseries.md",
+        f"{sdist_root}/docs/reference/compatibility.md",
+        f"{sdist_root}/docs/reference/stability.md",
+        f"{sdist_root}/docs/how-to/timeseries.md",
         f"{sdist_root}/pyproject.toml",
         f"{sdist_root}/src/meristax/language/data/bpe_simple_vocab_16e6.txt.gz",
         f"{sdist_root}/src/meristax/_hub_manifest.json",
@@ -184,9 +193,22 @@ assert "huggingface_hub" not in sys.modules
 assert "lignax" not in sys.modules
 for opt in ("jax2onnx", "onnx", "onnx_ir", "onnxruntime"):
     assert opt not in sys.modules
+
+for symbol in sys.argv[2:]:
+    module, _, name = symbol.rpartition(".")
+    assert callable(getattr(importlib.import_module(module), name)), symbol
 """
+    index = (ROOT / "docs/reference/api/index.md").read_text()
+    symbols = re.findall(r"`(meristax(?:\.\w+)+)`", index)
+    assert symbols
     subprocess.run(
-        [str(python), "-I", "-c", smoke_test, project["version"]],
+        [str(python), "-I", "-c", smoke_test, project["version"], *symbols],
+        check=True,
+        cwd=tmp_path,
+    )
+    shutil.copyfile(ROOT / "tests/consumer.py", tmp_path / "consumer.py")
+    subprocess.run(
+        ["ty", "check", "--python", str(venv), "consumer.py"],
         check=True,
         cwd=tmp_path,
     )

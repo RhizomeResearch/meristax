@@ -6,7 +6,8 @@ setting up a development checkout.
 ## Set up the repository
 
 If `[tool.uv.sources]` points to `../lignax`, clone the matching [Lignax](https://github.com/RhizomeResearch/lignax)
-checkout alongside Meristax before syncing. [Release builds](docs/testing.md#release-order) resolve Lignax from PyPI.
+checkout alongside Meristax before syncing. [Release builds](docs/dev/testing.md#release-order) resolve Lignax from
+PyPI.
 
 ```bash
 git clone https://github.com/RhizomeResearch/meristax.git
@@ -27,8 +28,8 @@ is an optional shell environment; `uv` and `uv.lock` remain the canonical depend
 ## Verify a change
 
 Before running distribution tests against an unpublished Lignax,
-[build its wheel](docs/testing.md#isolated-sibling-builds) and set `UV_FIND_LINKS` to the wheel directory. These tests
-install the package in an isolated environment.
+[build its wheel](docs/dev/testing.md#isolated-sibling-builds) and set `UV_FIND_LINKS` to the wheel directory. These
+tests install the package in an isolated environment.
 
 Format changed Python and Markdown files while iterating:
 

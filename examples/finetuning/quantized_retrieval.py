@@ -1,7 +1,7 @@
 """Train low-precision retrievers against a frozen index on a synthetic single-token task.
 
 The loss combines supervised retrieval with three illustrative distillation terms.
-See docs/finetuning/quantized-recovery.md for the controls and their limitations.
+See docs/research/quantized-recovery.md for the controls and their limitations.
 """
 
 from time import perf_counter

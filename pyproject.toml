@@ -85,12 +85,11 @@ build-backend = "uv_build"
 [tool.uv.build-backend]
 source-include = [
   "CHANGELOG.md",
-  "docs/licensing/sam3-provenance.md",
-  "docs/licensing/t0-source-provenance.md",
-  "docs/migration-v2.md",
-  "docs/migration-v3.md",
-  "docs/stability.md",
-  "docs/timeseries.md",
+  "docs/reference/licensing/sam3-provenance.md",
+  "docs/reference/licensing/t0-source-provenance.md",
+  "docs/reference/compatibility.md",
+  "docs/reference/stability.md",
+  "docs/how-to/timeseries.md",
   "models/huggingface/NOTICE",
   "models/huggingface/README.md",
   "models/huggingface/convnext-conversion.json",

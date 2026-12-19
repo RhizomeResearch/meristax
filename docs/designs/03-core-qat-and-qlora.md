@@ -163,7 +163,7 @@ concrete failures:
     presets, plan audits, byte accounting, compute-dtype switching, host codecs, and prefix-aware resolution to
     `lignax v0.3.0`.
   - Run all quantization tests offline across the existing `finetune` and `other` CI shards (`tests/ci_shards.py`, \<4
-    GB per `pytest-xdist` worker) and keep `docs/finetuning/` API reference synced.
+    GB per `pytest-xdist` worker) and keep `docs/reference/api/finetuning/` API reference synced.
 
 ## Non-Goals
 
@@ -347,8 +347,8 @@ readers and native layout checks are exercised in
 
 Quantized content hashes stream the same logical codes and calibration arrays regardless of residency. Changing a scale
 changes the value digest. The separate structural fingerprint records the encoding. A packed table stays frozen and
-outside linear adapter targeting. The [offline recovery example](../finetuning/quantized-recovery.md) compares
-scale-only fitting, QAT and adapters on independent copies with separate optimizer states. See
+outside linear adapter targeting. The [offline recovery example](../research/quantized-recovery.md) compares scale-only
+fitting, QAT and adapters on independent copies with separate optimizer states. See
 [QLoRA](https://arxiv.org/abs/2305.14314) and its [reference implementation](https://github.com/artidoro/qlora) for the
 frozen-base approach.
 
@@ -515,7 +515,7 @@ controls. The combined loss is specific to this example.
 [Recovery tests](../../tests/quantize/test_recovery.py) compare compact NumPy calculations with padded JIT losses,
 differentiate through both teacher inputs and the student, and verify a frozen-versus-rebuilt index counterexample. With
 one relevant item at one-based rank `r`, nDCG@10 is `1 / log2(r + 1)` for `r <= 10` and zero otherwise. Break ties in
-index order. See [the retrieval guide](../finetuning/quantized-recovery.md#check-a-frozen-retrieval-index) for cache
+index order. See [the retrieval guide](../research/quantized-recovery.md#check-a-frozen-retrieval-index) for cache
 identity, memory costs and deployment evaluation.
 
 ### 3. Two-Level Physical vs. Logical PEFT, QDoRA, LoftQ, Accounting, and Lineage
@@ -845,8 +845,8 @@ eligible paths remain.
   without setting `_reads_base_weight = True` would hit an unresolved `QArray` under `checkpoint=True`; one omitting
   `_is_peft_wrapper = True` could bypass `save_model`'s quantized PEFT guard. *Mitigation:* Both class-marker contracts
   are documented in [src/meristax/finetune/peft/EGM.md](../../src/meristax/finetune/peft/EGM.md) and
-  [docs/quantization.md](../quantization.md), and `QArray`'s `_NoDirectOpsMixin` fails fast with an explicit error
-  rather than silently corrupting math.
+  [docs/how-to/quantization.md](../how-to/quantization.md), and `QArray`'s `_NoDirectOpsMixin` fails fast with an
+  explicit error rather than silently corrupting math.
 - **7B LoftQ memory and base identity.** Budget roughly 14 GB (BF16) to 27 GB (FP32) of host memory for source weights,
   plus transfer and solver buffers. `num_iters >= 2` can change base codes. Save the actual stripped base and pass it to
   `save_delta`. The structural fingerprint alone cannot detect different values on the same grid.
@@ -916,9 +916,10 @@ storage. Actual device allocation depends on backend storage and compiler schedu
 - **Float compatibility.** Float checkpoints omit `config.json["quantization"]` and preserve the
   [pretrained checkpoint format](02-pretrained-weights.md). Keep legacy digest framing when the logical content and
   encoder metadata are unchanged.
-- **Documentation.** Regenerate the [fine-tuning API](../finetuning/api/index.md) with
-  `docs/finetuning/generate_api_reference.py` and run [guide snippets](../../tests/test_docs_snippets.py) with their
-  required dependencies. Designs and generated API pages are outside that executable suite.
+- **Documentation.** Regenerate the [fine-tuning API](../reference/api/finetuning/index.md) with
+  `uv run python docs/reference/generate_api_reference.py`. Run the
+  [offline guide and example checks](../dev/testing.md#testing-the-guides) with their required dependencies. The
+  generator verifies the published API signatures separately.
 
 ______________________________________________________________________
 
@@ -926,8 +927,8 @@ ______________________________________________________________________
 
 - Implementation contracts listed under [Implementation Contracts](#implementation-contracts).
 - Meristax design and policy docs: [docs/designs/02-pretrained-weights.md](02-pretrained-weights.md),
-  [docs/quantization.md](../quantization.md), [docs/stability.md](../stability.md), [docs/testing.md](../testing.md),
-  and [docs/performance.md](../performance.md).
+  [docs/how-to/quantization.md](../how-to/quantization.md), [docs/reference/stability.md](../reference/stability.md),
+  [docs/dev/testing.md](../dev/testing.md), and [docs/research/performance.md](../research/performance.md).
 - Companion repository specifications (external repositories): `lignax` `docs/designs/01-core-spine.md` and `auxinax`
   `docs/designs/01-quantization-routing-and-steps.md`.
 - Reference papers:

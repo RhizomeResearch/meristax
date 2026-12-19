@@ -382,6 +382,10 @@ only writer of `_hub_manifest.json`.
 
 ## System Verification
 
+- The wheel carries inline types (`py.typed`) and the [Meristax skill](.agents/skills/meristax/SKILL.md). Keep EGM files
+  in the source tree only. After `uv build --clear --no-sources`, use `uv run pytest -n 0 -q tests/test_distribution.py`
+  to check the installed [API map](../../docs/reference/api/index.md) and consumer types outside this tree. While Lignax
+  is a local dependency, set `UV_FIND_LINKS` to a directory containing its built wheel for that check.
 - Run: `devenv shell -- uv run pytest -q`
 - Focused root-module tests:
   `devenv shell -- uv run pytest tests/test_serialization.py tests/test_stateful_serialization.py tests/test_hub_manifest.py tests/test_registry.py tests/test_checkpoint_expectations.py tests/test_checkpoint_signature_stability.py tests/test_catalog.py tests/test_pretrained_coverage.py -q`

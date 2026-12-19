@@ -22,8 +22,9 @@ denotes `meristax.quantize`, `mxft` denotes `meristax.finetune` and `mxonnx` den
   `nvfp4_quartet_ii` policies and the `OperandQuantizer` protocol expose experimental arithmetic. Delayed FP8 is a
   [benchmark experiment](#delayed-fp8-observation-experiment).
 
-For executable examples see [the quantization guide](../quantization.md#low-precision-hardware-compute-fp8-mxfp8-nvfp4).
-Related designs cover [weight quantization](03-core-qat-and-qlora.md),
+For executable examples see
+[the quantization guide](../how-to/quantization.md#low-precision-hardware-compute-fp8-mxfp8-nvfp4). Related designs
+cover [weight quantization](03-core-qat-and-qlora.md),
 [activation quantization and ONNX](04-activation-quantization-and-onnx.md) and
 [PTQ and adapter initialization](05-calibration-and-ptq.md). The [implementation contracts](#implementation-contracts)
 document the corresponding modules.
@@ -189,7 +190,7 @@ ______________________________________________________________________
 - **Then** ordinary inference with built-in policies needs no random key. Call the model directly if every quantized
   weight belongs to a compute layer. Use `mxq.call_resolved` for a mix with ordinary quantized leaves. Loading with
   `compute=False` preserves the stored weight representation while bypassing the compute policy. See
-  [the complete example](../quantization.md#frozen-qarray-serving-and-native-qlora--qdora).
+  [the complete example](../how-to/quantization.md#frozen-qarray-serving-and-native-qlora--qdora).
 
 ### CUJ 3: Train QLoRA and QDoRA
 
@@ -570,12 +571,12 @@ In `auxinax` (`src/auxinax/optim/{convolution.py,dimension_numbers.py}`, documen
 
 ### 8. Empirical Hardware Benchmark Gates and Measured Outcomes
 
-[GPU workload profiling](../gpu-workloads.md#low-precision-hardware-compute-ada-hopper-blackwell) gives the commands for
-[the current harness](../../benchmarks/low_precision_compute.py). Use synthetic BF16 workloads and record the device,
-JAX and CUDA library versions, input shape, selected projections, warmup count, median, interquartile range and speed
-relative to BF16. The defaults interleave 50 synchronized steps per arm after 10 warmups, alternating order. Compilation
-and validation are outside the timed interval. Record compiled memory and GPU peak memory separately. Forward logits and
-scalar training losses must be finite.
+[GPU workload profiling](../dev/gpu-workloads.md#low-precision-hardware-compute-ada-hopper-blackwell) gives the commands
+for [the current harness](../../benchmarks/low_precision_compute.py). Use synthetic BF16 workloads and record the
+device, JAX and CUDA library versions, input shape, selected projections, warmup count, median, interquartile range and
+speed relative to BF16. The defaults interleave 50 synchronized steps per arm after 10 warmups, alternating order.
+Compilation and validation are outside the timed interval. Record compiled memory and GPU peak memory separately.
+Forward logits and scalar training losses must be finite.
 
 The original comparisons below use JAX 0.12.1 on Ada RTX 4080, Hopper H100 and Blackwell B200 (the CUDA 13 runs used
 `nvidia-cublas==13.11.0.59`). They predate the current observation, key handling and validation checks. Each group uses

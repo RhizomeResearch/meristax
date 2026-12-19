@@ -269,3 +269,5 @@ devenv.local.nix
 /.claude/workflows
 !/.claude/workflows/
 
+# Local issue drafts
+.rhizome/issues/

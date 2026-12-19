@@ -13,9 +13,9 @@ import pytest
 import meristax.finetune as mxft
 
 ROOT = Path(__file__).parents[2]
-REFERENCE_DIR = ROOT / "docs" / "finetuning" / "api"
-GENERATOR = ROOT / "docs" / "finetuning" / "generate_api_reference.py"
-DEFAULTS_DOC = ROOT / "docs" / "finetuning" / "method_defaults.md"
+REFERENCE_DIR = ROOT / "docs" / "reference" / "api" / "finetuning"
+GENERATOR = ROOT / "docs" / "reference" / "generate_api_reference.py"
+DEFAULTS_DOC = ROOT / "docs" / "reference" / "method-defaults.md"
 PUBLIC_MARKER = re.compile(r"<!-- meristax\.finetune:([A-Za-z_][A-Za-z0-9_]*) -->")
 
 

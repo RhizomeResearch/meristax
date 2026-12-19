@@ -106,5 +106,5 @@ Meristax's sam31_multiplex and sam31_text archives are converted from Meta's
 SAM 3.1 checkpoint and remain under the SAM License; see
 LICENSES/pretrained/sam-License.md. No SAM Materials are included in this
 distribution: the archives are downloaded separately. Meristax's SAM 3.1 code is
-under Meristax's license; docs/licensing/sam3-provenance.md records how it was
-written.
+under Meristax's license; docs/reference/licensing/sam3-provenance.md records how
+it was written.

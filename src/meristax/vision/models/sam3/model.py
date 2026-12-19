@@ -271,7 +271,7 @@ def sam31_multiplex(
 
     Text prompts need the separate ``sam31_text`` model. The weights are under
     the SAM License: publications must acknowledge their use, and uses must
-    comply with its trade-control terms. See ``docs/sam3.md``.
+    comply with its trade-control terms. See ``docs/how-to/sam3.md``.
     """
     return build_model_variant(
         Sam3,

@@ -289,8 +289,8 @@ helpers. Only wrappers that declare support consume the extra argument. A resolv
 rematerialization. Probes reduce only valid elements or whole vectors, merging sums and counts across batches. All-zero
 valid rows count. Empty total support cannot calibrate a scale. Input reports include `excluded_rows`, activation
 reports `excluded_elements`. The caller records the mask convention and preprocessing in provenance. See
-[calibration data](../calibration.md#padding) for model coverage and [EmbeddingGemma 2](07-embeddinggemma2.md) for chunk
-rules.
+[calibration data](../how-to/calibration.md#padding) for model coverage and [EmbeddingGemma 2](07-embeddinggemma2.md)
+for chunk rules.
 
 #### 3.1 Collectors
 
@@ -865,10 +865,10 @@ plan from the original model with the same input moments. A sequential refit can
 separate experiment. Report the full model's packed bytes, frozen and rebuilt index results, restoration and refit times
 and the number of weights refitted. These trials test sensitivity. They do not select a deployment.
 
-On the [512-query DINOv2 workload](../performance.md#quantized-encoder-comparison), each trial restored one weight and
-one bias among 48 fitted weights. The raw features of all 1,024 corpus and query images matched a fresh 47-weight fit
-exactly. Each change improved mean cosine agreement with the float encoder and reduced accuracy on the frozen index. RTX
-4080 timings below exclude inference. The initial fit warmed compilation caches.
+On the [512-query DINOv2 workload](../research/performance.md#quantized-encoder-comparison), each trial restored one
+weight and one bias among 48 fitted weights. The raw features of all 1,024 corpus and query images matched a fresh
+47-weight fit exactly. Each change improved mean cosine agreement with the float encoder and reduced accuracy on the
+frozen index. RTX 4080 timings below exclude inference. The initial fit warmed compilation caches.
 
 | Restored weight                           | Packed bytes | Frozen correct | Rebuilt correct | Restore ms | Fresh fit ms |
 | ----------------------------------------- | -----------: | -------------: | --------------: | ---------: | -----------: |
@@ -929,8 +929,8 @@ not accumulate across layers.
 To compare independently fitted adapters, check the decoded base, the scaled product $cBA$ and its residual on the same
 inputs. Singular vectors can change sign or rotate within a repeated singular subspace. Different factors can therefore
 represent the same update. A fixed key controls the random sketch, while
-[GPU kernel selection](../performance.md#quantized-encoder-comparison) can still affect the numerical result. For a
-checkpoint round trip, compare the actual stored factors exactly.
+[GPU kernel selection](../research/performance.md#quantized-encoder-comparison) can still affect the numerical result.
+For a checkpoint round trip, compare the actual stored factors exactly.
 
 Adapters carry metadata with the prefix `cloq_`. The prefix `calibration_` is taken: fine-tuning bundles read such keys
 as references to EVA artifacts. To save the result, save the stripped base with `save_model` and the adapters with
@@ -1147,8 +1147,8 @@ Statistics, input chunks, histograms, and the host cache have default limits. Th
 - Quantization never changes the model signature, and migration changes values only.
 - `lignax` is pinned to `>=0.3.0,<0.4.0`. Local development uses the sibling checkout. Test release artifacts from
   isolated wheels.
-- `magr=True` and `loss="fim"` are [experimental](../stability.md#explicitly-experimental-surface) and may change in a
-  minor release. The other functions and settings are part of the stable public API.
+- `magr=True` and `loss="fim"` are [experimental](../reference/stability.md#explicitly-experimental-surface) and may
+  change in a minor release. The other functions and settings are part of the stable public API.
 
 ______________________________________________________________________
 
@@ -1157,7 +1157,8 @@ ______________________________________________________________________
 - **Internal specifications and contracts:**
   - [docs/designs/SITEMAP.md](SITEMAP.md), [docs/designs/03-core-qat-and-qlora.md](03-core-qat-and-qlora.md),
     [docs/designs/04-activation-quantization-and-onnx.md](04-activation-quantization-and-onnx.md)
-  - [docs/stability.md](../stability.md), [docs/testing.md](../testing.md), [docs/performance.md](../performance.md)
+  - [docs/reference/stability.md](../reference/stability.md), [docs/dev/testing.md](../dev/testing.md),
+    [docs/research/performance.md](../research/performance.md)
   - [src/meristax/EGM.md](../../src/meristax/EGM.md),
     [src/meristax/quantize/EGM.md](../../src/meristax/quantize/EGM.md),
     [src/meristax/core/layers/EGM.md](../../src/meristax/core/layers/EGM.md),
@@ -1204,14 +1205,14 @@ Meristax or Lignax choices. Use the independent checks above to compare the over
 
 [A PyTorch calibration study](https://arxiv.org/abs/2612.26652) found that changing the execution backend can affect the
 fitted checkpoint. Repeat the same build first under
-[controlled JAX settings](../performance.md#quantized-encoder-comparison). Then compare random sampling with explicit
-strata by domain or sequence length. For a reusable vision encoder, [VLE-Quant](https://arxiv.org/abs/2612.21345)
-selects diverse images by maximizing a regularized log determinant of the embedding Gram matrix
-([code](https://github.com/snudatalab/VLE-Quant)). Separate this choice from its alignment and distillation losses.
-[COVERCAL](https://arxiv.org/abs/2604.24008) instead targets coverage of outlier channels in language models. Check its
-greedy weighted set cover against exact enumeration on a tiny pool before adapting it to encoders. The comparison still
-needs verified author code. Compare at equal sample counts on held-out domains and include the cost of scanning the full
-pool.
+[controlled JAX settings](../research/performance.md#quantized-encoder-comparison). Then compare random sampling with
+explicit strata by domain or sequence length. For a reusable vision encoder,
+[VLE-Quant](https://arxiv.org/abs/2612.21345) selects diverse images by maximizing a regularized log determinant of the
+embedding Gram matrix ([code](https://github.com/snudatalab/VLE-Quant)). Separate this choice from its alignment and
+distillation losses. [COVERCAL](https://arxiv.org/abs/2604.24008) instead targets coverage of outlier channels in
+language models. Check its greedy weighted set cover against exact enumeration on a tiny pool before adapting it to
+encoders. The comparison still needs verified author code. Compare at equal sample counts on held-out domains and
+include the cost of scanning the full pool.
 
 ### When to change the sensitivity score
 

@@ -749,8 +749,8 @@ ______________________________________________________________________
 - The `EGM.md` contracts listed under [Implementation Contracts](#implementation-contracts) (signatures, errors, and
   invariants of the code implementing this design)
 - `LICENSES/pretrained/README.md` (upstream model family licenses, checked dates, and attribution notices)
-- `docs/stability.md` (checkpoint format stability and integrity contract)
-- `docs/model_catalog.md` (model variant catalog authorities and input specs)
+- `docs/reference/stability.md` (checkpoint format stability and integrity contract)
+- `docs/reference/model-catalog.md` (model variant catalog authorities and input specs)
 - `docs/designs/01-sam3.md` (SAM 3.1 component split and provenance requirements)
 
 ### Future Improvements
