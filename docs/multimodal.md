@@ -23,8 +23,8 @@ modalities you run:
 | `multimodal` | `meristax[tokenizers]`, `pillow` | Images, video frames, and full multimodal `prepare_input` |
 
 ```bash
-pip install "meristax[tokenizers]"   # text-only embeddings
-pip install "meristax[multimodal]"   # text + image + audio + video
+pip install "meristax[tokenizers]>=3,<4"   # text-only embeddings
+pip install "meristax[multimodal]>=3,<4"   # text + image + audio + video
 ```
 
 ## Input and Endpoint Contract

@@ -1,15 +1,14 @@
 # Contributing to Meristax
 
-Meristax supports Python 3.12 and newer. Install [`uv`](https://docs.astral.sh/uv/getting-started/installation/) before
+Meristax supports Python 3.12 to 3.14. Install [`uv`](https://docs.astral.sh/uv/getting-started/installation/) before
 setting up a development checkout.
 
 ## Set up the repository
 
-The locked environment uses the editable Lignax checkout at `../lignax`. Place matching revisions next to one another.
-For a fresh workspace, run the following commands.
+If `[tool.uv.sources]` points to `../lignax`, clone the matching [Lignax](https://github.com/RhizomeResearch/lignax)
+checkout alongside Meristax before syncing. [Release builds](docs/testing.md#release-order) resolve Lignax from PyPI.
 
 ```bash
-git clone https://github.com/RhizomeResearch/lignax.git
 git clone https://github.com/RhizomeResearch/meristax.git
 cd meristax
 uv sync --locked --group dev

@@ -10,7 +10,7 @@ Replace `equimo` with `meristax` in your environment and dependency declarations
 
 ```bash
 pip uninstall equimo
-pip install meristax
+pip install "meristax>=3,<4"
 ```
 
 Optional extras have been consolidated for 3.0.0: AST waveform preprocessing now runs in pure NumPy (retiring
@@ -18,10 +18,10 @@ Optional extras have been consolidated for 3.0.0: AST waveform preprocessing now
 `[clip]` `ftfy`/`regex` in favor of `[tokenizers]` and `[multimodal]`):
 
 ```bash
-pip install "meristax[extras]"
-pip install "meristax[tokenizers]"
-pip install "meristax[multimodal]"
-pip install "meristax[torch]"
+pip install "meristax[extras]>=3,<4"
+pip install "meristax[tokenizers]>=3,<4"
+pip install "meristax[multimodal]>=3,<4"
+pip install "meristax[torch]>=3,<4"
 ```
 
 ## Import paths

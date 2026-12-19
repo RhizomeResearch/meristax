@@ -8,12 +8,12 @@ For retrieval, [check the existing document index](#check-a-frozen-retrieval-ind
 ## Run the offline classifier example
 
 The [recovery script](../../examples/finetuning/quantized_recovery.py) uses a tiny random classifier, one frozen teacher
-and a single asymmetric INT4 grid. It needs the optional Auxinax installation. With all three source checkouts side by
-side, run these commands from the Meristax checkout in a shell with the JAX runtime libraries available.
+and a single asymmetric INT4 grid. Run these commands from the Meristax checkout to install Meristax and Auxinax from
+PyPI and run the example.
 
 ```bash
-uv venv .venv-recovery
-uv pip install --python .venv-recovery/bin/python -e . -e ../lignax -e ../auxinax
+uv venv .venv-recovery --python 3.12
+uv pip install --python .venv-recovery/bin/python "meristax>=3,<4" "auxinax>=3,<4"
 .venv-recovery/bin/python examples/finetuning/quantized_recovery.py
 ```
 

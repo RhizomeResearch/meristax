@@ -10,19 +10,7 @@ For a smaller model, start with [weight-only quantization](quantization.md#quick
 
 ## Install
 
-Meristax supports Python 3.12 to 3.14. These guides describe Meristax 3.0 with Lignax 0.3. To use the source versions
-before publication, check out [Lignax](https://github.com/RhizomeResearch/lignax) next to Meristax as `../lignax`. Run
-these commands from the Meristax checkout.
-
-```bash
-uv venv .venv --python 3.12
-uv pip install --python .venv/bin/python -e ../lignax -e .
-.venv/bin/python -c "import meristax.quantize"
-```
-
-For joint training, the [offline recovery example](finetuning/quantized-recovery.md#run-the-offline-classifier-example)
-also installs the adjacent Auxinax checkout. Once the packages are published, install the matching major release from
-PyPI.
+Meristax 3.0.0 supports Python 3.12 to 3.14. Install it from PyPI to get a compatible Lignax 0.3 release automatically.
 
 ```bash
 pip install "meristax>=3,<4"
@@ -43,9 +31,9 @@ lazily. Using one without its extra raises an `ImportError` that names the extra
 pip install "meristax[extras,multimodal]>=3,<4"
 ```
 
-For extras from source, replace `-e .` above with `-e ".[extras,multimodal]"`. For development, run
-`uv sync --locked --group dev` with `../lignax` in place. See [CONTRIBUTING.md](../CONTRIBUTING.md) and
-[isolated wheel checks](testing.md#isolated-sibling-builds).
+For joint training, follow the
+[Auxinax recovery example](finetuning/quantized-recovery.md#run-the-offline-classifier-example). For development, see
+[CONTRIBUTING.md](../CONTRIBUTING.md) and [isolated wheel checks](testing.md#isolated-sibling-builds).
 
 ## Import Layout
 

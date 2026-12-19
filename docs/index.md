@@ -1,4 +1,4 @@
-# Meristax Documentation
+# Meristax 3.0.0 Documentation
 
 Meristax implements recent vision, language, audio, multimodal, tabular, and time-series architectures in JAX and
 Equinox, ships converted pretrained weights for many of them, and provides model-side fine-tuning tools that work on any

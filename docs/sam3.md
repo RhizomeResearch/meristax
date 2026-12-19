@@ -15,7 +15,7 @@ Fiction *(1994, Miramax), which belongs to its rights holders and is not covered
 ## Weights and license
 
 ```bash
-pip install "meristax[tokenizers]"  # the tokenizer uses Rust tokenizers
+pip install "meristax[tokenizers]>=3,<4"  # the tokenizer uses Rust tokenizers
 ```
 
 `sam31_multiplex(pretrained=True)` downloads the vision model (2.1 GB) and `sam31_text(pretrained=True)` the text model

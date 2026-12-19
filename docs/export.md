@@ -6,10 +6,7 @@ quantized models (including >2 GiB external-data graphs), and verify outputs and
 [ONNX Runtime](https://onnxruntime.ai/). Use it when deploying a Meristax backbone outside JAX.
 
 For export and CPU verification, use a fresh environment. The `onnx` extra installs jax2onnx, which depends on the CPU
-`onnxruntime` package. Request the tested runtime range explicitly. From a [local checkout](getting-started.md#install)
-with the sibling Lignax source, use
-`uv pip install --python .venv/bin/python -e ../lignax -e ".[onnx]" "onnxruntime>=1.28"`. After publication, install the
-matching major release.
+`onnxruntime` package. Request the tested runtime range explicitly. Install both packages from PyPI.
 
 ```bash
 pip install "meristax[onnx]>=3,<4" "onnxruntime>=1.28"

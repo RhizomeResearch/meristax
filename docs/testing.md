@@ -175,12 +175,11 @@ runnable examples aligned.
 
 ### Isolated sibling builds
 
-The development lock resolves Lignax from an editable `../lignax`. A clean checkout or CI runner needs that directory
-before `uv sync --locked`. The built Meristax wheel instead declares `lignax>=0.3.0,<0.4.0`. Its clean installation test
-resolves dependencies outside the project, so a sibling checkout alone cannot satisfy it.
+The Meristax wheel requires `lignax>=0.3.0,<0.4.0`. The distribution test installs the wheel outside the checkout, so an
+editable sibling alone cannot satisfy it.
 
-Before publication, use the three matching checkouts side by side. Record their revisions, then run these commands from
-Meristax using an empty directory outside the checkouts.
+To test local builds, place the three matching checkouts side by side. Record their revisions, then run these commands
+from Meristax using an empty directory outside the checkouts.
 
 ```bash
 mkdir -p ../artifact-staging
@@ -202,11 +201,24 @@ uv build --no-sources
 UV_FIND_LINKS="$wheels" uv run --locked python -m pytest -n 0 tests/test_distribution.py
 ```
 
-The same wheel directory can supply the Auxinax development and minimum-version jobs through `UV_FIND_LINKS`. These
-checks qualify local artifacts. After Lignax 0.3 is published, test Meristax's dependency resolution again in a clean
-environment with no local wheel source. Before relying on a standalone CI checkout, replace the editable source in
-`pyproject.toml`, regenerate `uv.lock` against the index and verify `uv sync --locked` without `../lignax`. Keep ONNX
-runtime checks separate because the new W4 layout needs a compatible [exporter](export.md).
+Keep ONNX runtime checks separate because the new W4 layout needs a compatible [exporter](export.md).
+
+### Release order
+
+Publish Lignax 0.3.0 first. Once PyPI serves it, remove the editable `lignax` entry from `[tool.uv.sources]` in Meristax
+and remove the table if empty. Keep the version range in `project.dependencies`. Regenerate the lock from PyPI without
+local wheels, then check the same setup as a standalone CI runner.
+
+```bash
+unset UV_FIND_LINKS
+uv lock --refresh-package lignax
+uv sync --locked --python 3.12 --group dev
+uv build --no-sources
+uv run --locked python -m pytest -n 0 tests/test_distribution.py
+```
+
+Include both `pyproject.toml` and `uv.lock` in the Meristax 3.0.0 release. Publish Meristax before running the Auxinax
+3.0.0 release pipeline because its development group installs both packages from PyPI.
 
 ## Explicit reference gaps
 

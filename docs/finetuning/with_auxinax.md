@@ -12,7 +12,7 @@ alternative.
 Install it next to Meristax:
 
 ```bash
-pip install "auxinax>=3.0"
+pip install "meristax>=3,<4" "auxinax>=3,<4"
 ```
 
 ## Compatibility

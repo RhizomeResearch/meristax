@@ -60,8 +60,7 @@ Pretrained weights keep their upstream licenses, which vary by family. Check the
 
 ## Installation
 
-For Meristax 3.0 before publication, follow the [source installation instructions](docs/getting-started.md#install) with
-Lignax 0.3. After publication, install the matching major release.
+Install Meristax 3.0.0 from [PyPI](https://pypi.org/project/meristax/).
 
 ```bash
 pip install "meristax>=3,<4"

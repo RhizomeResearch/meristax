@@ -17,7 +17,7 @@ The encoders need only the base package. Both tokenizers share the Rust `tokeniz
 | `extras`     | `matplotlib`, `pillow`, `scikit-learn` | image loading and plots in the TIPS example               |
 
 ```bash
-pip install "meristax[tokenizers,extras]"
+pip install "meristax[tokenizers,extras]>=3,<4"
 ```
 
 Without the extra, constructing the tokenizer raises an `ImportError` that names the extra to install.
