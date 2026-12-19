@@ -228,10 +228,11 @@ only writer of `_hub_manifest.json`.
     checked against the pinned SHA-256 of every file; any other Hub source, or an explicit `revision=`, is checked
     against the digests the Hub states (`[_hub.py:_hub_inventory]`), and a `.safetensors` file without an LFS SHA-256 is
     refused;
-  - each `.safetensors` file is hashed in full when first downloaded, and afterwards trusted through its `.sha256`
-    record while size and mtime match (`[_io.py:verify_cached_file]`); a stale file is downloaded again once, then
-    raises `ValueError` (with `local_files_only=True`, which the hosted test fixture's download passes, it raises
-    `LocalEntryNotFoundError` instead);
+  - each `.safetensors` file is hashed in full on first download. A warm load can trust its `.sha256` record while size
+    and mtime match. A stale file triggers one forced download. Always hash the replacement
+    (`[_io.py:verify_cached_file]` with `force_hash=True`) because its size and mtime can match the old record. A
+    mismatched digest raises `ValueError`. With `local_files_only=True`, the hosted test fixture gets
+    `LocalEntryNotFoundError` for a stale file without retrying.
   - `verify=`/`MERISTAX_VERIFY` (`auto`, `fast`, `strict`; explicit argument first) decide whether a load hashes the
     bytes it reads again: `strict` always, `auto` up to `STRICT_VERIFY_MAX_BYTES` (1 GiB) of weights, `fast` never;
     files the same load just downloaded are not hashed twice (`[serialization.py:_open_source]`);
@@ -372,9 +373,9 @@ only writer of `_hub_manifest.json`.
 - Import-time global state: importing the `models` and `layers` subpackages fills the layer registries and the root
   model registry. Modality package roots (`vision`, `language`, `audio`, `tabular`, `timeseries`, `multimodal`) register
   nothing and keep host preprocessing/tokenizers free of JAX and Equinox.
-- Optional dependencies are imported lazily and raise `ImportError` that names the extra: `tokenizers` (`tokenizers`),
-  `multimodal` (`meristax[tokenizers]`, Pillow), `extras` (Pillow, scikit-learn, matplotlib), `onnx` (`jax2onnx`,
-  `onnx`, `onnx-ir` with CPU `onnxruntime` via jax2onnx), and `torch` (torch, timm).
+- Optional dependencies are imported lazily and raise `ImportError` that names the extra: `tokenizers`
+  (`tokenizers>=1.0.0,<2`), `multimodal` (`meristax[tokenizers]`, Pillow), `extras` (Pillow, scikit-learn, matplotlib),
+  `onnx` (`jax2onnx`, `onnx`, `onnx-ir` with CPU `onnxruntime` via jax2onnx), and `torch` (torch, timm).
 - Cross-device collectives: `vision/query_training` (`psum`, `pmin`) when an `axis_name` is given
   (`[vision/query_training/_loss.py:reduce_query_losses]`), and PMT's `ReferenceBatchNorm` (`psum`) on every
   non-inference call, over its `axis_name`, which defaults to `pmt_batch`

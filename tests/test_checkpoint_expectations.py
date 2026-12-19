@@ -114,6 +114,24 @@ class TestVerifyModes:
             published.hub.downloads[downloads:]
         )
 
+    def test_forced_download_rejects_bad_bytes_matching_old_stat(
+        self, published, monkeypatch
+    ):
+        cached = published.cached
+        stat = cached.stat()
+        cached.write_bytes(b"truncated")
+        _tamper_keeping_stat(published.hub.repos["RhizomeResearch/toy"] / cached.name)
+
+        def download(*args, **kwargs):
+            path = published.hub.hf_hub_download(*args, **kwargs)
+            if kwargs["force_download"]:
+                os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            return path
+
+        monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+        with pytest.raises(ValueError, match="does not match its trusted SHA-256"):
+            load_weights(published.template, "toy", verify="fast")
+
     def test_unreadable_record_of_a_pinned_file_is_rebuilt(self, published):
         record = sha256_record_path(published.cached)
         record.write_text("{")

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import wave
 from pathlib import Path
 
@@ -41,7 +40,14 @@ def _write_pcm16_wav(path: Path, samples: np.ndarray, sample_rate: int = 16000) 
 
 def _make_tiny_tokenizer_json(path: Path) -> Path:
     require_extra("tokenizers", ("tokenizers", "multimodal"))
-    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from tokenizers import (
+        Padding,
+        Tokenizer,
+        Truncation,
+        models,
+        pre_tokenizers,
+        processors,
+    )
 
     special_ids = [
         (255999, "<|image>"),
@@ -77,24 +83,12 @@ def _make_tiny_tokenizer_json(path: Path) -> Path:
     tok = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<unk>"))
     tok.pre_tokenizer = pre_tokenizers.Whitespace()
     tok.post_processor = processors.TemplateProcessing(
-        single="<bos> $A <eos>",
-        special_tokens=[("<bos>", 2), ("<eos>", 1)],
+        single=[{"ids": [2]}, {"seq": "A"}, {"ids": [1]}],
     )
-    # Build an explicit JSON with the exact EmbeddingGemma 2 special token IDs.
-    payload = json.loads(tok.to_str())
-    for token_id, content in special_ids:
-        payload["added_tokens"].append(
-            {
-                "id": token_id,
-                "content": content,
-                "single_word": False,
-                "lstrip": False,
-                "rstrip": False,
-                "normalized": False,
-                "special": True,
-            }
-        )
-    path.write_text(json.dumps(payload), encoding="utf-8")
+    tok.add_special_tokens([content for _, content in special_ids])
+    tok.padding = Padding(length=8)
+    tok.truncation = Truncation(max_length=3)
+    tok.save(str(path))
     return path
 
 
@@ -300,6 +294,15 @@ def test_preprocess_video_sampling_timestamps_and_guards(tmp_path):
         frames[:4], timestamps_s=[0.0, 0.1, 0.2, 0.3], max_soft_tokens=70
     )
     assert v_fast.duration_s == pytest.approx(1.3)
+
+
+def test_tokenizer_preserves_template_and_sparse_ids_without_length_limits(tmp_path):
+    path = _make_tiny_tokenizer_json(tmp_path / "tokenizer.json")
+    tokenizer = EmbeddingGemma2Tokenizer(path=path)
+    assert tokenizer.encode("hello world") == [2, 4, 5, 1]
+    assert tokenizer.encode("hello world", add_special_tokens=False) == [4, 5]
+    assert tokenizer.token_to_id("<|image|>") == 258880
+    assert tokenizer.encode("<|image|><|audio|>") == [2, 258880, 258881, 1]
 
 
 def test_prepare_input_and_collate_inputs_end_to_end(tmp_path):

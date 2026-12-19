@@ -25,7 +25,7 @@ lazily. Using one without its extra raises an `ImportError` that names the extra
 | Extra        | Installs                         | Needed for                                                                                           |
 | ------------ | -------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | `extras`     | Pillow, scikit-learn, matplotlib | `meristax.vision.io.load_image`, `meristax.utils.PCAVisualizer`, `plot_image_and_feature_map`        |
-| `tokenizers` | `tokenizers` (Rust)              | `ClipBpeTokenizer`, `SentencePieceTokenizer`, `EmbeddingGemma2Tokenizer`                             |
+| `tokenizers` | `tokenizers>=1.0.0,<2`           | `ClipBpeTokenizer`, `SentencePieceTokenizer`, `EmbeddingGemma2Tokenizer`                             |
 | `multimodal` | `meristax[tokenizers]`, Pillow   | EmbeddingGemma 2 image and video host preprocessing alongside text and audio                         |
 | `onnx`       | jax2onnx, onnx, onnx-ir          | [ONNX export and CPU verification](how-to/export.md) including quantized models and files over 2 GiB |
 | `torch`      | torch, timm                      | Converting PyTorch checkpoints with `meristax.conversion`                                            |

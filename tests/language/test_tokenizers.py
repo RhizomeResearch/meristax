@@ -1,6 +1,7 @@
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import httpx
@@ -46,6 +47,25 @@ def test_sentencepiece_token_ids_truncation_and_padding():
 
     with pytest.raises(ValueError, match="positive integer"):
         tokenizer.encode(["Hello"], max_length=0)
+
+
+def test_sentencepiece_owns_padding_and_truncation_even_with_json_defaults(tmp_path):
+    _require_tokenizers_extra()
+    from tokenizers import Padding, Truncation
+
+    source = Path(__file__).parents[1] / "data" / "tiny_sentencepiece.json"
+    config = load_tokenizer_json(path=source)
+    config.padding = Padding(length=6, pad_id=7)
+    config.truncation = Truncation(max_length=3)
+    path = tmp_path / "tokenizer.json"
+    config.save(str(path))
+
+    compiled = load_tokenizer_json(path=path).compile()
+    assert compiled.encode("hello").ids == [17, 11, 15, 7, 7, 7]
+    tokenizer = SentencePieceTokenizer(path=path)
+    ids, mask = tokenizer.encode(["hello", ""], max_length=7)
+    assert ids.tolist() == [[17, 11, 15, 14, 14, 16, 0], [0] * 7]
+    assert mask.tolist() == [[0] * 6 + [1], [1] * 7]
 
 
 def test_sentencepiece_unknown_id_is_not_treated_as_padding():
@@ -178,14 +198,11 @@ class _FakeRustTokenizer:
         self.payload = payload
 
     @classmethod
-    def from_buffer(cls, content: bytes):
-        return cls(content)
+    def from_str(cls, content: str):
+        return cls(content.encode("utf-8"))
 
-    def no_padding(self):
-        pass
-
-    def no_truncation(self):
-        pass
+    def compile(self):
+        return self
 
 
 @pytest.fixture
@@ -287,10 +304,23 @@ def test_sentencepiece_stale_pinned_cache_is_downloaded_again(
     SentencePieceTokenizer(identifier="sentencepiece_tips")
 
     hub = _publish_tokenizer(tmp_path, monkeypatch, b"new model", pinned=b"new model")
+    cached = hub.cache / "RhizomeResearch/tips" / REVISION / "text/tokenizer.json"
+    previous = cached.stat()
+
+    def download(*args, **kwargs):
+        path = hub.hf_hub_download(*args, **kwargs)
+        # A same-size replacement can occur in the same filesystem clock tick.
+        if kwargs["force_download"]:
+            os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        return path
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
     tokenizer = SentencePieceTokenizer(identifier="sentencepiece_tips")
 
     assert tokenizer.tokenizer.payload == b"new model"
     assert [force for *_, force in hub.downloads] == [False, True]
+    record = json.loads(cached.with_suffix(".json.sha256").read_text())
+    assert record["sha256"] == hashlib.sha256(b"new model").hexdigest()
 
 
 def test_sentencepiece_unpublished_identifier_fails_before_any_download(

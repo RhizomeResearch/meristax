@@ -3,7 +3,8 @@
 Meristax 3.x follows Equimo 2.8.2. Change the package dependency and import prefix from `equimo` to `meristax`. The
 modality subpackages keep their layout. Meristax supplies no `equimo` alias. The
 [installation guide](../getting-started.md) lists supported extras. AST preprocessing now uses NumPy. Tokenizers require
-the `tokenizers` extra and a Hugging Face `tokenizer.json` instead of a binary SentencePiece model.
+the `tokenizers` extra (1.x). TIPS and EmbeddingGemma 2 load Hugging Face `tokenizer.json` files. CLIP uses the packaged
+vocabulary. Call `.compile()` on the editable result of `load_tokenizer_json` before encoding directly.
 
 ## Training plans and artifact identities
 
@@ -70,9 +71,9 @@ Beyond the rename, 3.0.0 includes the breaking API and behavioral changes accumu
 - Retired the `[audio]` (`torch`/`torchaudio`), `[clip]` (`ftfy`/`regex`), and `[language]`
   (`tensorflow`/`tensorflow-text`) extras in favor of pure-NumPy AST preprocessing, Rust `meristax[tokenizers]`, and
   `meristax[multimodal]`. `SentencePieceTokenizer` loads Rust `tokenizers` JSON files (binary `.model` paths raise
-  `ValueError` directing callers to convert with `models/tips_text.py --convert-tokenizer`), `ClipBpeTokenizer` drops
-  `ftfy` mojibake repair (matching `transformers.CLIPTokenizerFast`), and the six TIPS text encoders now have named
-  factories (`tips_*_text`) in `meristax.language.models`.
+  `ValueError` directing callers to convert with `models/tips_text.py --convert-tokenizer --tokenizer-python PATH`),
+  `ClipBpeTokenizer` drops `ftfy` mojibake repair (matching `transformers.CLIPTokenizerFast`), and the six TIPS text
+  encoders now have named factories (`tips_*_text`) in `meristax.language.models`.
 - Removed `VisionParcae` and its presets/registry entry.
 - Aligned `LowFormer` and its `b0`–`b3` presets with the official architecture (earlier `LowFormer` checkpoints do not
   load).

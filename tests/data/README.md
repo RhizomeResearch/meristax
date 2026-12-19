@@ -13,11 +13,21 @@ The EUPE fixture retains the original generator's deterministic RNG offset: a 25
 
 ## Environment
 
-Create the locked maintainer environment from the repository root:
+Use different environments for the runtime and upstream generators. The optional Meristax text and multimodal extras use
+Tokenizers 1.x. The locked `reference` group pulls in Transformers and Tokenizers 0.23. Combining the group and either
+extra fails dependency resolution.
+
+From the repository root, choose an unsynced working directory for the two environments and generated artifacts.
 
 ```bash
-uv sync --locked --group dev --group reference --extra multimodal
+work=/path/to/artifact-staging/meristax
+mkdir -p "$work"
+UV_PROJECT_ENVIRONMENT="$work/runtime" uv sync --locked --python 3.12 --group dev --extra multimodal
+UV_PROJECT_ENVIRONMENT="$work/reference" uv sync --locked --python 3.12 --group dev --group reference
 ```
+
+Run upstream generators with `"$work/reference/bin/python"` and Meristax parity checks with
+`"$work/runtime/bin/python"`.
 
 The reference group covers the tracked generators' published dependencies (`transformers>=5.18.0`, `torch`, `timm`,
 `tabpfn`, `tfc-t0`), while AST waveform preprocessing runs in pure NumPy (with multi-rate resampling verified against
@@ -53,13 +63,31 @@ before replacing a fixture. Replacement is a deliberate human action; the valida
 When a fixture is accepted, update its generation command, revision, checkpoint checksum (when published), environment
 versions, schema, tolerance, and new fixture SHA-256 in `reference_provenance.json` in the same change.
 
+## TIPS tokenizer
+
+Rebuild the pinned TIPS JSON in the reference environment. The converter needs TensorFlow Text for the original
+SentencePiece IDs and masks. It checks all four combinations of lowercasing and sequence length in the runtime
+interpreter before committing the staged JSON. Keep the environment path intact so the interpreter uses its own
+installed dependencies.
+
+```bash
+UV_PROJECT_ENVIRONMENT="$work/reference" uv run --locked --python 3.12 --group reference \
+  --with tensorflow-text==2.22.0 python models/tips_text.py --convert-tokenizer \
+  --tokenizer /path/to/sentencepiece.model --tokenizer-python "$work/runtime/bin/python" \
+  --output "$work/tokenizer.json"
+```
+
+The converter checks the input digest. Confirm the printed output SHA-256 matches `TOKENIZER_SHA256` in
+`models/tips_text.py` before using the tokenizer for checkpoint conversion.
+
 ## EmbeddingGemma 2
 
 `models/embeddinggemma2.py --references-only --references-out <path>` generates deterministic text, image, audio and
-two-frame video inputs with upstream Transformers embeddings. The archive stores bfloat16 results widened to float32 so
-NumPy can load it without pickle. The published-model test loads all three components, checks the native bfloat16
-outputs against these references, and covers the three truncated query dimensions. Conversion also checks the float32
-outputs.
+two-frame video inputs with upstream Transformers embeddings. It uses the Transformers tokenizer on the pinned, verified
+JSON to generate reference IDs independently of the Meristax runtime. The archive stores bfloat16 results widened to
+float32 so NumPy can load it without pickle. The published-model test loads all three components, checks the native
+bfloat16 outputs against these references, and covers the three truncated query dimensions. Conversion also checks the
+float32 outputs.
 
 ## SAM 3.1
 

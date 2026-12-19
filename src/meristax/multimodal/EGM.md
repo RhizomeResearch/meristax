@@ -23,7 +23,8 @@ initializing JAX, Equinox, or `meristax.multimodal.models`. Pure-JAX multimodal 
 - `EmbeddingGemma2Tokenizer(identifier=None, url=None, path=None, expected_sha256=None)`
   \[preprocessing.py:EmbeddingGemma2Tokenizer\]: Rust `tokenizers` wrapper delegating verified loading to
   [../language/tokenizers.py:load_tokenizer_json], defaulting `identifier="embeddinggemma2"` only when all three source
-  arguments are `None`, with `.encode(text, *, add_special_tokens=True) -> list[int]`.
+  arguments are `None`. Compile the configuration once. `.encode(text, *, add_special_tokens=True) -> list[int]`
+  disables JSON padding and truncation so `prepare_input` controls sequence length.
 - `preprocess_image(image, *, max_soft_tokens=280, dtype=None) -> (pixel_values, pixel_position_ids, num_soft_tokens)`
   \[preprocessing.py:preprocess_image\]: NaFlex aspect-ratio-preserving `BICUBIC` resize (multiples of 48) and patchify
   returning `uint8` `[0, 255]` patches by default (or `[0, 1]` floating patches when a floating `dtype` is given) plus

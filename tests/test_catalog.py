@@ -59,6 +59,7 @@ def validate_descriptor(descriptor: ModelVariant) -> None:
 
 
 ROOT = Path(__file__).parents[1]
+PRETRAINED_DOCS = ROOT / "docs" / "reference" / "pretrained.md"
 EXPECTED_KEYS = (
     "audio/ast_base_patch16_audioset_10_10_0_4593",
     "tabular/tabpfn_v3_classifier_default",
@@ -252,7 +253,7 @@ def test_query_does_not_import_conversion_only_dependencies():
 
 @pytest.mark.usefixtures("published_catalog")
 def test_pretrained_docs_catalog_block_matches_covered_identifiers():
-    page = (ROOT / "docs" / "pretrained.md").read_text()
+    page = PRETRAINED_DOCS.read_text()
     match = re.search(
         r"<!-- model-catalog:begin -->(.*?)<!-- model-catalog:end -->",
         page,
@@ -269,7 +270,7 @@ def test_pretrained_docs_catalog_block_matches_covered_identifiers():
 
 
 def test_pretrained_docs_list_every_published_identifier():
-    page = (ROOT / "docs" / "pretrained.md").read_text()
+    page = PRETRAINED_DOCS.read_text()
     documented = set(re.findall(r"`([a-z0-9_]+)`", page))
     published = set(_hub.load_manifest()["models"])
     assert published <= documented, sorted(published - documented)

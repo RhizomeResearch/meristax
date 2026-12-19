@@ -8,7 +8,7 @@ import re
 import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 import numpy as np
@@ -24,6 +24,9 @@ from meristax._io import (
     verify_cached_file,
     write_sha256_record,
 )
+
+if TYPE_CHECKING:
+    from tokenizers import Tokenizer
 
 # Tokenizer JSON files (including large multimodal vocabularies) stay under 64 MiB.
 _MAX_TOKENIZER_BYTES = 64 * 1024 * 1024
@@ -102,7 +105,6 @@ def _fetch_tokenizer(url: str, expected_sha256: str | None) -> tuple[Path, bytes
 
 
 def _require_tokenizers():
-    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     try:
         import tokenizers
     except ImportError as exc:
@@ -111,6 +113,11 @@ def _require_tokenizers():
             "with the 'tokenizers' extra (for example, "
             'pip install "meristax[tokenizers]").'
         ) from exc
+    if not hasattr(tokenizers, "CompiledTokenizer"):
+        raise ImportError(
+            "Meristax tokenizers require tokenizers 1.x. Install the 'tokenizers' "
+            "extra in a separate environment from the reference generators."
+        )
     return tokenizers
 
 
@@ -120,8 +127,10 @@ def load_tokenizer_json(
     url: str | None = None,
     path: str | os.PathLike[str] | None = None,
     expected_sha256: str | None = None,
-) -> Any:
-    """Load a verified Hugging Face ``tokenizers`` JSON tokenizer.
+) -> "Tokenizer":
+    """Load a verified, editable Hugging Face ``tokenizers`` JSON tokenizer.
+
+    Call ``.compile()`` after configuring the tokenizer to obtain an encoder.
 
     Pass exactly one of *identifier*, *url*, or *path*:
 
@@ -175,7 +184,7 @@ def load_tokenizer_json(
         )
 
     try:
-        return tokenizers_mod.Tokenizer.from_buffer(content)
+        return tokenizers_mod.Tokenizer.from_str(content.decode("utf-8"))
     except Exception as exc:
         raise ValueError(
             f"{label} could not be parsed as a Hugging Face `tokenizer.json` "
@@ -220,9 +229,7 @@ class SentencePieceTokenizer:
             url=url,
             path=path,
             expected_sha256=expected_sha256,
-        )
-        self.tokenizer.no_padding()
-        self.tokenizer.no_truncation()
+        ).compile()
 
     def download(self, url: str, expected_sha256: str | None = None) -> Path:
         """Download and cache the tokenizer file at *url*.
@@ -261,7 +268,9 @@ class SentencePieceTokenizer:
         if lowercase:
             # Match TensorFlow `tf.strings.lower`: ASCII-only lowercasing.
             texts = [text.encode("utf-8").lower().decode("utf-8") for text in texts]
-        encodings = self.tokenizer.encode_batch(texts, add_special_tokens=False)
+        encodings = self.tokenizer.encode_batch(
+            texts, add_special_tokens=False, padding=None, truncation=None
+        )
         token_ids = np.zeros((len(texts), max_length), dtype=np.int32)
         padding_mask = np.ones((len(texts), max_length), dtype=np.int32)
         for row, encoding in enumerate(encodings):
@@ -342,25 +351,16 @@ class ClipBpeTokenizer:
                 vocab=vocab,
                 merges=merges,
                 end_of_word_suffix="</w>",
+                byte_level=True,
             )
         )
-        tokenizer.pre_tokenizer = tokenizers_mod.pre_tokenizers.Sequence(
-            [
-                tokenizers_mod.pre_tokenizers.Split(
-                    tokenizers_mod.Regex(_CLIP_TOKEN_PATTERN),
-                    behavior="removed",
-                    invert=True,
-                ),
-                tokenizers_mod.pre_tokenizers.ByteLevel(
-                    add_prefix_space=False,
-                    use_regex=False,
-                ),
-            ]
+        tokenizer.pre_tokenizer = tokenizers_mod.pre_tokenizers.Split(
+            tokenizers_mod.Regex(_CLIP_TOKEN_PATTERN),
+            behavior="removed",
+            invert=True,
         )
         tokenizer.add_special_tokens([_CLIP_START_TOKEN, _CLIP_END_TOKEN])
-        tokenizer.no_padding()
-        tokenizer.no_truncation()
-        self._tokenizer = tokenizer
+        self._tokenizer = tokenizer.compile()
 
     def encode(self, texts: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(token_ids, padding_mask)`` arrays of shape ``(N, context_length)``.

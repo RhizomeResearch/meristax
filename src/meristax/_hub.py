@@ -742,9 +742,9 @@ def _download(
             raise LocalEntryNotFoundError(
                 f"The cached {filename} does not have its trusted SHA-256 {digest}."
             )
-        # The cached blob is corrupt; only a forced download replaces it.
+        # A replacement can have the same size and mtime as the old blob.
         path = download(force=True)
-        verified = verify_cached_file(path, digest)
+        verified = verify_cached_file(path, digest, force_hash=True)
         if verified is None:
             raise ValueError(
                 f"{filename} downloaded from {repo_id}@{revision} does not match its "

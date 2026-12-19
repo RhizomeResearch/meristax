@@ -8,6 +8,8 @@ JSON tokenizer as ``tokenizer.json``, converted from upstream
 
 import argparse
 import hashlib
+import json
+import subprocess
 import sys
 from functools import partial
 from pathlib import Path
@@ -36,7 +38,6 @@ from models._conversion import (
 
 from meristax._io import atomic_file
 from meristax.conversion.utils import convert_torch_to_equinox
-from meristax.language import SentencePieceTokenizer
 from meristax.language.models import TextTransformerEncoder
 
 CHECKPOINT_FILENAMES = {
@@ -150,8 +151,12 @@ def _encode_tf_reference(
     return tokens.numpy().astype(np.int32), padding_mask.numpy().astype(np.int32)
 
 
-def _convert_sentencepiece_tokenizer(source: Path, output: Path) -> str:
+def _convert_sentencepiece_tokenizer(
+    source: Path, output: Path, tokenizer_python: Path
+) -> str:
     """Convert a SentencePiece ``.model`` to Rust ``tokenizers`` JSON and verify TF parity."""
+    # The locked Transformers environment reproduces the published tokenizer.json
+    # byte for byte. Validate it in the runtime environment before replacing output.
     from tokenizers import (
         AddedToken,
         Regex,
@@ -233,40 +238,39 @@ def _convert_sentencepiece_tokenizer(source: Path, output: Path) -> str:
             if byte_fallback
             else [decoders.Metaspace(replacement="▁", prepend_scheme=prepend_scheme)]
         )
-    converted.no_padding()
-    converted.no_truncation()
 
     with atomic_file(output) as staged:
         converted.save(str(staged))
-        _verify_tokenizer(source.read_bytes(), SentencePieceTokenizer(path=staged))
+        _verify_tokenizer(source.read_bytes(), staged, tokenizer_python)
         digest = hashlib.sha256(staged.read_bytes()).hexdigest()
     print(f"Converted {source} -> {output} (sha256={digest})")
     return digest
 
 
-def _verify_tokenizer(model_bytes: bytes, tokenizer: SentencePieceTokenizer) -> None:
+def _verify_tokenizer(
+    model_bytes: bytes, tokenizer_path: Path, tokenizer_python: Path
+) -> None:
     corpus = list(_TOKENIZER_PARITY_CORPUS)
+    cases = []
     for lowercase in (True, False):
         for max_length in (64, 4):
-            expected_ids, expected_mask = _encode_tf_reference(
+            ids, mask = _encode_tf_reference(
                 model_bytes, corpus, max_length=max_length, lowercase=lowercase
             )
-            actual_ids, actual_mask = tokenizer.encode(
-                corpus, max_length=max_length, lowercase=lowercase
-            )
-            if not np.array_equal(actual_ids, expected_ids):
-                diffs = [
-                    (i, corpus[i], expected_ids[i].tolist(), actual_ids[i].tolist())
-                    for i in range(len(corpus))
-                    if not np.array_equal(actual_ids[i], expected_ids[i])
-                ]
-                raise AssertionError(
-                    f"Token ID mismatch (lowercase={lowercase}, max_length={max_length}): {diffs[:3]}"
-                )
-            if not np.array_equal(actual_mask, expected_mask):
-                raise AssertionError(
-                    f"Padding mask mismatch (lowercase={lowercase}, max_length={max_length})."
-                )
+            cases.append((lowercase, max_length, ids.tolist(), mask.tolist()))
+
+    subprocess.run(
+        [
+            tokenizer_python.absolute(),
+            "-m",
+            "models._verify_tips_tokenizer",
+            tokenizer_path.resolve(),
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        input=json.dumps((corpus, cases)),
+        text=True,
+        check=True,
+    )
 
 
 def parse_args():
@@ -278,6 +282,11 @@ def parse_args():
         "--convert-tokenizer",
         action="store_true",
         help="Convert a SentencePiece .model file to Rust tokenizers JSON with TF parity check.",
+    )
+    parser.add_argument(
+        "--tokenizer-python",
+        type=Path,
+        help="Python from the Meristax tokenizers 1.x environment, for --convert-tokenizer.",
     )
     parser.add_argument(
         "--output",
@@ -314,6 +323,8 @@ def parse_args():
     )
     args = parser.parse_args()
     if args.convert_tokenizer:
+        if args.tokenizer_python is None:
+            parser.error("--convert-tokenizer requires --tokenizer-python.")
         if args.output is None:
             parser.error("--convert-tokenizer requires --output.")
         try:
@@ -344,7 +355,9 @@ def main():
         if args.dry_run:
             print(f"convert_tokenizer: {args.tokenizer} -> {args.output}")
             return
-        _convert_sentencepiece_tokenizer(args.tokenizer, args.output)
+        _convert_sentencepiece_tokenizer(
+            args.tokenizer, args.output, args.tokenizer_python
+        )
         return
     for variant in args.variants:
         print(

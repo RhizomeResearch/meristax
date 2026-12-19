@@ -23,7 +23,7 @@ python -m benchmarks.mobile_recovery "$OUTPUT/float/checkpoint" "$RECOVERY" conf
 ## [Multilingual text retrieval](../../research/quantized-recovery.md)
 
 ```bash
-uv pip install --python .venv-recovery/bin/python 'tokenizers>=0.22.2,<1' 'safetensors>=0.8.0'
+uv pip install --python .venv-recovery/bin/python 'tokenizers>=1.0.0,<2' 'safetensors>=0.8.0'
 for table in bf16 int8 int4
 do
   XLA_FLAGS='--xla_gpu_autotune_level=0 --xla_gpu_exclude_nondeterministic_ops' \

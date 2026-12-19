@@ -38,8 +38,9 @@ variables:
   script:
     - &build_lignax |
       if [ -z "$CI_COMMIT_TAG" ] && grep -Fq 'editable = "../lignax"' uv.lock; then
-        export UV_FIND_LINKS="$CI_PROJECT_DIR/.cache/candidate-wheels"
-        uv build --wheel --no-sources --out-dir "$UV_FIND_LINKS" ../lignax
+        wheels="$CI_PROJECT_DIR/.cache/candidate-wheels"
+        uv build --wheel --no-sources --out-dir "$wheels" ../lignax
+        export UV_FIND_LINKS="$wheels"
       fi
 
 default:
@@ -160,10 +161,10 @@ test:reference-parity:
     PYTHON_VERSION: "3.12"
   before_script:
     - *checkout_lignax
-    - uv sync --locked --python "$PYTHON_VERSION" --group dev --group reference --extra multimodal
+    - uv sync --locked --python "$PYTHON_VERSION" --group dev --extra multimodal
   script:
-    - uv run --python "$PYTHON_VERSION" python models/prefetch_reference_checkpoints.py
-    - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider -m reference_parity tests/test_reference_parity.py tests/vision/test_sam3_reference.py tests/audio/test_preprocessing_parity.py
+    - uv run --no-sync --python "$PYTHON_VERSION" python models/prefetch_reference_checkpoints.py
+    - uv run --no-sync --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider -m reference_parity tests/test_reference_parity.py tests/vision/test_sam3_reference.py tests/audio/test_preprocessing_parity.py
 
 test:extra:extras:
   rules: [{when: on_success}]
@@ -191,7 +192,10 @@ test:extra:tokenizers:
     - *checkout_lignax
     - uv sync --locked --python "$PYTHON_VERSION" --group dev --extra tokenizers
   script:
-    - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider tests/language/test_tokenizers.py
+    - >-
+      uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider
+      tests/language/test_tokenizers.py
+      tests/conversion/test_cli.py::test_tips_converter_validates_staged_json_with_the_runtime
 
 test:extra:multimodal:
   rules: [{when: on_success}]

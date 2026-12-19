@@ -64,20 +64,21 @@ tokenizers never initializes JAX or mutates `_MODEL_REGISTRY`.
   [models.py:global_avg_pooling].
 - Block keys are split with `split_for_mode`, so a missing key is allowed only under `inference=True`
   \[models.py:TransformerEncoderStack.__call__\].
-- Keep the optional `tokenizers` dependency below 1 until the shared loader and CLIP pipeline support the new API. They
-  rely on `Tokenizer.from_buffer`, `pre_tokenizers.ByteLevel` and the 0.x `TemplateProcessing` constructor.
+- `load_tokenizer_json` returns the editable `tokenizers` 1.x configuration. Each wrapper compiles once. CLIP uses
+  `BPE(byte_level=True)` with a separate regex split. SentencePiece overrides JSON padding and truncation at encode time
+  to retain its own length and mask conventions.
 - `load_tokenizer_json` requires exactly one of `identifier`, `url`, or `path`, validates `expected_sha256` before
   checking the `tokenizers` extra, checks `_require_tokenizers()` before any Hub or HTTP download, enforces
   `http://`/`https://`, `_MAX_TOKENIZER_BYTES` (64 MiB), and mandatory SHA-256 verification, and raises an actionable
-  `ValueError` naming `tokenizer.json` if `Tokenizer.from_buffer` rejects binary `.model` inputs
-  [tokenizers.py:load_tokenizer_json]. The `sentencepiece_tips` identifier pins `text/tokenizer.json` in
-  `RhizomeResearch/tips-vitb14-hr`. Conversion with `models/tips_text.py --convert-tokenizer` checks IDs and masks
-  through `SentencePieceTokenizer.encode` against TensorFlow Text before atomically replacing the output.
+  `ValueError` naming `tokenizer.json` for binary `.model` inputs [tokenizers.py:load_tokenizer_json]. The
+  `sentencepiece_tips` identifier pins `text/tokenizer.json` in `RhizomeResearch/tips-vitb14-hr`. Conversion with
+  `models/tips_text.py --convert-tokenizer --tokenizer-python PATH` checks IDs and masks through
+  `SentencePieceTokenizer.encode` against TensorFlow Text before atomically replacing the output.
 
 ## Side Effects
 
-- `_require_tokenizers()` calls `os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")` before importing `tokenizers`
-  and raises `ImportError` naming the `tokenizers` extra when missing [tokenizers.py:\_require_tokenizers].
+- `_require_tokenizers()` imports the backend lazily and raises `ImportError` naming the extra for a missing or
+  incompatible backend. Leave the process-wide thread limit to the caller.
 - `identifier` downloads through `huggingface_hub` into the Hugging Face cache [../\_hub.py:download_single_file]; `url`
   downloads lazily import `httpx` and write atomically to `~/.cache/meristax/tokenizers/<sha256(url)[:16]>/`.
 - `ClipBpeTokenizer` reads the MIT CLIP vocabulary from `data/bpe_simple_vocab_16e6.txt.gz` or `path` without touching

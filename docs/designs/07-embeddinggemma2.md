@@ -92,7 +92,7 @@ Users wanting multimodal embeddings, fine-tuning, weight quantization, multi-GPU
     `clip_tokenizer_reference.json` and `sam31_image_reference.npz`.
   - Migrate `SentencePieceTokenizer` onto a shared JAX-free Rust `tokenizers` JSON loader (with conversion tooling to
     publish `text/tokenizer.json` to `RhizomeResearch/tips-vitb14-hr` without altering weight files), retire
-    `[language]` TensorFlow in favor of `[tokenizers]` (`tokenizers>=0.22.2,<1`) and `[multimodal]`
+    `[language]` TensorFlow in favor of `[tokenizers]` (`tokenizers>=1.0.0,<2`) and `[multimodal]`
     (`meristax[tokenizers]`, `pillow>=11.1.0`), make `src/meristax/language/__init__.py` lazy and JAX-free, and add the
     six `tips_*_text` factories.
 - **Acyclic multimodal package tier (`meristax.multimodal`):** Establish an acyclic package graph with a lazy, JAX-free
@@ -166,7 +166,8 @@ Empirical feasibility probes against live `google/embeddinggemma-2` (`f9972ac22e
 - **Question 3 (Resolved — TIPS `SentencePieceTokenizer` migration):** Live `RhizomeResearch/tips-vitb14-hr`
   `text/sentencepiece.model` is SentencePiece BPE (`model_type = 2`, `byte_fallback = True`, `nmt_nfkc`), whereas
   `tests/data/tiny_sentencepiece.json` originated from Unigram (`model_type = 1`). Standardizing on Rust `tokenizers`
-  JSON (`models/tips_text.py --convert-tokenizer`) eliminates custom protobuf parsing and unifies Meristax and `xylax`.
+  JSON (`models/tips_text.py --convert-tokenizer --tokenizer-python PATH`) eliminates custom protobuf parsing and
+  unifies Meristax and `xylax`.
 - **Question 4 (Resolved — Extras, host defaults, and WAV resampling):** Consolidating extras to `[tokenizers]` and
   `[multimodal]` (self-referencing `meristax[tokenizers]` plus Pillow) eliminates duplicate pins. Host helpers emit
   `int32` text, unconverted `uint8` `[0, 255]` vision/video patches (rescaled on-device), and `float32` audio STFT (cast
@@ -360,9 +361,10 @@ Unbatched EmbeddingGemma2 Execution & Modular ONNX Seams
   roots so importing host tokenizers or preprocessing helpers never imports JAX, Equinox, or `models/`.
   `meristax.multimodal.preprocessing` sits as a sibling of `models/` so importing it never triggers eager model imports.
 - **Consolidated extras (`pyproject.toml`):** `ml-dtypes>=0.5.0` moves to `[project.dependencies]`; `[tokenizers]`
-  (`tokenizers>=0.22.2,<1`) and `[multimodal]` (`meristax[tokenizers]`, `pillow>=11.1.0`) replace the retired `[audio]`,
+  (`tokenizers>=1.0.0,<2`) and `[multimodal]` (`meristax[tokenizers]`, `pillow>=11.1.0`) replace the retired `[audio]`,
   `[clip]`, and `[language]` extras across Python 3.12–3.14. `[dependency-groups].reference` requires
-  `transformers>=5.18.0`.
+  `transformers>=5.18.0`. Generate upstream references in a separate environment because Transformers pins the older
+  tokenizer API. Check the resulting fixtures with the runtime `multimodal` extra.
 - **Unified helpers:** `meristax.audio.io` implements pure-NumPy polyphase Hann-sinc resampling and Kaldi log-power
   fbank (per-frame DC removal only) with no Torch/TorchAudio dependency; `meristax.language.tokenizers` unifies
   `ClipBpeTokenizer` and `SentencePieceTokenizer` onto Rust `tokenizers` JSON; and `meristax.language.models` provides
@@ -571,9 +573,9 @@ ______________________________________________________________________
   `jax.jit` + `jax.vmap` (`uint8` vision patches halve transfer bytes vs. `bfloat16` and quarter them vs. `float32`).
   Static vision buckets `(70, 140, 280, 560, 1120)` cap XLA vision compilations to `<= 5` per signature across aspect
   ratios. Offline CI uses tiny synthetic configs (`< 1 GiB` per xdist worker).
-- **Worker-process concurrency:** Shared `load_tokenizer_json` and `ClipBpeTokenizer` call
-  `os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")` before importing `tokenizers` so forked Grain and
-  `pytest-xdist` workers avoid Rayon thread-pool deadlocks.
+- **Host tokenization:** Load the verified JSON into an editable configuration and compile once per wrapper.
+  `EmbeddingGemma2Tokenizer` passes `padding=None` and `truncation=None` on each encode so prompt assembly owns the
+  sequence length. Meristax leaves the process-wide thread limit to the application or its worker initializer.
 
 ### Hub Publication Status and Rollback
 

@@ -248,16 +248,14 @@ class EmbeddingGemma2Tokenizer:
             url=url,
             path=path,
             expected_sha256=expected_sha256,
-        )
-        self._tokenizer.no_padding()
-        self._tokenizer.no_truncation()
+        ).compile()
 
     def encode(self, text: str, *, add_special_tokens: bool = True) -> list[int]:
         if not isinstance(text, str):
             raise TypeError(f"text must be a str, got {type(text).__name__}.")
-        return list(
-            self._tokenizer.encode(text, add_special_tokens=add_special_tokens).ids
-        )
+        return self._tokenizer.encode(
+            text, add_special_tokens=add_special_tokens, padding=None, truncation=None
+        ).ids
 
     def token_to_id(self, token: str) -> int | None:
         return self._tokenizer.token_to_id(token)

@@ -182,7 +182,11 @@ def write_sha256_record(
 
 
 def verify_cached_file(
-    path: Path, expected_sha256: str | None, *, content: bytes | None = None
+    path: Path,
+    expected_sha256: str | None,
+    *,
+    content: bytes | None = None,
+    force_hash: bool = False,
 ) -> Literal["recorded", "hashed"] | None:
     """Check a cached download against a trusted SHA-256.
 
@@ -193,9 +197,10 @@ def verify_cached_file(
     recorded when it was downloaded; a missing or unreadable record or a
     mismatch raises, since nothing else says what the file should be.
 
-    A file whose size and mtime match its record is not hashed again, unless
-    *content*, the bytes the caller read from it and will use, is given: those
-    bytes are then hashed. A verified file without a current record gets one.
+    A file whose size and mtime match its record is hashed again only when
+    *force_hash* is set or *content* is given. If the caller supplies the
+    bytes it will use as *content*, those bytes are hashed directly. A
+    verified file without a current record gets one.
 
     Returns:
         ``"recorded"`` if the file's record vouched for it, ``"hashed"`` if
@@ -223,7 +228,7 @@ def verify_cached_file(
         )
 
     current_stat = _size_and_mtime(path)
-    if content is None and recorded_stat == current_stat:
+    if not force_hash and content is None and recorded_stat == current_stat:
         return "recorded" if recorded == trusted else None
 
     actual = (

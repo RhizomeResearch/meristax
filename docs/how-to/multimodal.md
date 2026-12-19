@@ -19,7 +19,7 @@ modalities you run:
 
 | Extra        | Installs                         | Needed for                                                |
 | ------------ | -------------------------------- | --------------------------------------------------------- |
-| `tokenizers` | `tokenizers>=0.22.2,<1`          | Text-only EmbeddingGemma 2 (`EmbeddingGemma2Tokenizer`)   |
+| `tokenizers` | `tokenizers>=1.0.0,<2`           | Text-only EmbeddingGemma 2 (`EmbeddingGemma2Tokenizer`)   |
 | `multimodal` | `meristax[tokenizers]`, `pillow` | Images, video frames, and full multimodal `prepare_input` |
 
 ```bash
@@ -200,7 +200,6 @@ This self-contained example writes local RGB images, a 44.1 kHz PCM16 WAV clip, 
 temporary directory, preprocesses them on the host, and collates a mixed-modality batch:
 
 ```python docs-test:requires=tokenizers,PIL
-import json
 import tempfile
 import wave
 from pathlib import Path
@@ -233,14 +232,10 @@ def make_demo_tokenizer(path: Path) -> EmbeddingGemma2Tokenizer:
     tok = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<unk>"))
     tok.pre_tokenizer = pre_tokenizers.Whitespace()
     tok.post_processor = processors.TemplateProcessing(
-        single="<bos> $A <eos>", special_tokens=[("<bos>", 2), ("<eos>", 1)]
+        single=[{"ids": [2]}, {"seq": "A"}, {"ids": [1]}],
     )
-    payload = json.loads(tok.to_str())
-    for tid, text in specials:
-        payload["added_tokens"].append(
-            {"id": tid, "content": text, "single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True}
-        )
-    path.write_text(json.dumps(payload), encoding="utf-8")
+    tok.add_special_tokens([text for _, text in specials])
+    tok.save(str(path))
     return EmbeddingGemma2Tokenizer(path=path)
 
 

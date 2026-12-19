@@ -320,6 +320,29 @@ def test_tips_dry_run_defaults_to_all_variants(run_main, tmp_path):
     assert result.stdout.count("checkpoint=") == 6
 
 
+def test_tips_converter_validates_staged_json_with_the_runtime(monkeypatch):
+    from support.optional import require_extra
+
+    require_extra("tokenizers", ("tokenizers", "multimodal"))
+    script = load_script("tips_text.py")
+    path = ROOT / "tests" / "data" / "tiny_sentencepiece.json"
+    monkeypatch.setattr(script, "_TOKENIZER_PARITY_CORPUS", ("hello",))
+    expected = [17, 11, 15, 14, 14, 16]
+
+    def reference(model_bytes, corpus, *, max_length, lowercase):
+        length = min(len(expected), max_length)
+        padding = max_length - length
+        ids = np.asarray([expected[:length] + [0] * padding])
+        mask = np.asarray([[0] * length + [1] * padding])
+        return ids, mask
+
+    monkeypatch.setattr(script, "_encode_tf_reference", reference)
+    script._verify_tokenizer(b"model", path, Path(sys.executable))
+    expected[0] = 0
+    with pytest.raises(subprocess.CalledProcessError):
+        script._verify_tokenizer(b"model", path, Path(sys.executable))
+
+
 @pytest.mark.parametrize("pinned", [True, False])
 def test_tips_text_dry_run_checks_the_tokenizer_digest(
     run_main, monkeypatch, tmp_path, pinned

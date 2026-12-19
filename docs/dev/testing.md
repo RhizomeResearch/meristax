@@ -100,12 +100,14 @@ CI splits the suite into four shards, each run with the same xdist options throu
 `vision` (the rest of `tests/vision`), and `other` (every remaining test). The shards are directories and file patterns,
 so a new test file joins one without an edit, and `validate` checks that together they collect each test exactly once.
 
-Run strict upstream parity after prefetching its verified checkpoints:
+Run strict parity against the saved upstream outputs with the runtime extras. The separate
+[reference environment](../../tests/data/README.md#environment) is for generating fixtures. Its Transformers dependency
+requires Tokenizers 0.23, while Meristax text preprocessing uses Tokenizers 1.x.
 
 ```bash
-uv sync --locked --group dev --group reference --extra multimodal
-uv run python models/prefetch_reference_checkpoints.py
-MERISTAX_REQUIRE_REFERENCE_CACHE=1 uv run pytest -m reference_parity \
+uv sync --locked --group dev --extra multimodal
+uv run --no-sync python models/prefetch_reference_checkpoints.py
+MERISTAX_REQUIRE_REFERENCE_CACHE=1 uv run --no-sync pytest -m reference_parity \
   tests/test_reference_parity.py tests/vision/test_sam3_reference.py tests/audio/test_preprocessing_parity.py
 ```
 

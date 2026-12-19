@@ -53,7 +53,7 @@ classifiers = [
 [project.optional-dependencies]
 # Required for meristax.language and meristax.multimodal tokenizers
 tokenizers = [
-  "tokenizers>=0.22.2,<1",
+  "tokenizers>=1.0.0,<2",
 ]
 # Required for standalone multimodal host preprocessing (tokenizers + Pillow)
 multimodal = [
@@ -159,6 +159,13 @@ allowed-unresolved-imports = [
   "timm.**",
   "tokenizers.**",
   "torch.**",
+]
+
+[tool.uv]
+# The upstream reference models still require Transformers' tokenizers 0.23.
+conflicts = [
+  [{ group = "reference" }, { extra = "tokenizers" }],
+  [{ group = "reference" }, { extra = "multimodal" }],
 ]
 
 [tool.uv.sources]

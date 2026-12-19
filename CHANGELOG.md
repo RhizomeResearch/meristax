@@ -158,6 +158,11 @@ version 2.0.0 onward.
 
 ### Changed
 
+- The `tokenizers` and `multimodal` extras use Hugging Face Tokenizers 1.x. Direct users of `load_tokenizer_json` must
+  call `.compile()` before encoding. The model-specific wrappers compile once internally.
+
+- Forced Hub downloads recheck the SHA-256 of the replacement even when the file size and timestamp are unchanged.
+
 - **Breaking:** Renamed the package and library from `Equimo` (`equimo`) to `meristax` (Meristax, from *meristem*—a
   plant's reservoir of undifferentiated stem cells). `Equimo 2.8.2` is the final release under the old PyPI package and
   emits a `FutureWarning` on import. All top-level imports move from `equimo.*` to `meristax.*`, environment variables

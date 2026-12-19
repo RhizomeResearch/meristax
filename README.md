@@ -72,7 +72,7 @@ Meristax supports Python 3.12 to 3.14. Optional extras add features that need he
 | Extra        | Installs                         | Enables                                                                                                   |
 | ------------ | -------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | `extras`     | Pillow, scikit-learn, matplotlib | Image loading, NaFlex ViT preprocessing, and feature-map visualization                                    |
-| `tokenizers` | `tokenizers` (Rust)              | `ClipBpeTokenizer`, `SentencePieceTokenizer`, and `EmbeddingGemma2Tokenizer`                              |
+| `tokenizers` | `tokenizers>=1.0.0,<2`           | `ClipBpeTokenizer`, `SentencePieceTokenizer`, and `EmbeddingGemma2Tokenizer`                              |
 | `multimodal` | `meristax[tokenizers]`, Pillow   | EmbeddingGemma 2 image/video preprocessing alongside text and audio                                       |
 | `onnx`       | jax2onnx, onnx, onnx-ir          | [ONNX export and CPU verification](docs/how-to/export.md) including quantized models and files over 2 GiB |
 | `torch`      | torch, timm                      | Converting PyTorch checkpoints                                                                            |

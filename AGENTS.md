@@ -93,10 +93,13 @@ devenv shell -- uv run pytest -q                                                
   `.devenv/state/venv/bin/python` with `LD_LIBRARY_PATH` from the current generated `.devenv/shell-*.sh` file. The
   `.venv` used in CI is separate. After editing `pyproject.toml`, relock with `.devenv/profile/bin/uv lock` so lockfile
   revision and platform markers match CI (`.gitlab-ci.yml`).
+- **Tokenizer environments:** Use `--extra multimodal` for runtime parity checks. Keep `--group reference` in a separate
+  environment for upstream fixture generation. Transformers requires `tokenizers` 0.23, while the Meristax wrappers
+  compile with 1.x.
 - **Unpublished sibling wheels:** The isolated distribution test starts outside the source checkout. Set `UV_FIND_LINKS`
-  to an absolute directory of candidate wheels for local qualification
-  ([docs/dev/testing.md](docs/dev/testing.md#isolated-sibling-builds)). The editable dependency in `uv.lock` is
-  unavailable there.
+  to an absolute directory of candidate wheels **after** building them. Even `uv build` reads this directory before
+  creating its output directory. See the [isolated build instructions](docs/dev/testing.md#isolated-sibling-builds). The
+  editable dependency in `uv.lock` is unavailable there.
 - [Tooling and hardware qualification](docs/dev/environment.md) includes CUDA, xdist, ONNX compatibility, Hub
   publishing, large fixtures and checkpoint pitfalls. Read the relevant section before working on those surfaces.
 - **Executable docs:** Run `pytest -n 2 tests/test_docs_snippets.py tests/test_docs_links.py tests/test_examples.py`

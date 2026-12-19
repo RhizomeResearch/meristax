@@ -13,7 +13,7 @@ The encoders need only the base package. Both tokenizers share the Rust `tokeniz
 
 | Extra        | Installs                               | Needed for                                                |
 | ------------ | -------------------------------------- | --------------------------------------------------------- |
-| `tokenizers` | `tokenizers>=0.22.2,<1`                | `SentencePieceTokenizer` (TIPS), `ClipBpeTokenizer` (SAM) |
+| `tokenizers` | `tokenizers>=1.0.0,<2`                 | `SentencePieceTokenizer` (TIPS), `ClipBpeTokenizer` (SAM) |
 | `extras`     | `matplotlib`, `pillow`, `scikit-learn` | image loading and plots in the TIPS example               |
 
 ```bash
@@ -196,6 +196,10 @@ from exactly one source:
 - `path`, a local file (`str` or `os.PathLike`), checked against `expected_sha256` when given.
 
 Tokenizer files are limited to 64 MiB, and the bytes loaded are the bytes checked.
+
+For direct access to the Rust backend, `meristax.language.load_tokenizer_json(...)` returns an editable `Tokenizer`.
+Configure it first, then call `.compile()` once and reuse the result for encoding. The Meristax wrappers handle this for
+you.
 
 All TIPS text towers share the
 [published tokenizer JSON](https://huggingface.co/RhizomeResearch/tips-vitb14-hr/tree/main/text). Use

@@ -36,7 +36,6 @@ from meristax.multimodal.models.embeddinggemma2.vision import EmbeddingGemma2Vis
 from meristax.multimodal.preprocessing import (
     EmbeddingGemma2Input,
     EmbeddingGemma2PreprocessingSpec,
-    EmbeddingGemma2Tokenizer,
     prepare_input,
     preprocess_video,
 )
@@ -300,7 +299,10 @@ def _assemble_full(
 def _build_synthetic_inputs(
     tokenizer_path: Path,
 ) -> dict[str, EmbeddingGemma2Input]:
-    tok = EmbeddingGemma2Tokenizer(path=tokenizer_path)
+    # Generate reference token IDs independently of the Meristax runtime.
+    from transformers import PreTrainedTokenizerFast
+
+    tok = PreTrainedTokenizerFast(tokenizer_file=str(tokenizer_path))
 
     # Deterministic synthetic RGB image (non-square to exercise NaFlex).
     y = np.linspace(0, 255, 96, dtype=np.uint8)[:, None]
