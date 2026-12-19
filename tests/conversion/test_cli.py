@@ -973,10 +973,16 @@ def test_embeddinggemma2_verify_parity_and_onnx_export_helpers(tmp_path, monkeyp
 
     captured_samples: dict[str, tuple[np.ndarray, ...]] = {}
     orig_export_graph = onnx_script._export_graph
+    has_exporter = importlib.util.find_spec("jax2onnx") is not None
 
     def recording_export_graph(*args, **kwargs):
         captured_samples[kwargs["model_name"]] = kwargs["sample_inputs"]
-        return orig_export_graph(*args, **kwargs)
+        if has_exporter:
+            return orig_export_graph(*args, **kwargs)
+        # The minimum install still exercises sample generation and the CLI guards.
+        with pytest.raises(ImportError, match=r"requires jax2onnx.*meristax\[onnx\]"):
+            orig_export_graph(*args, **kwargs)
+        assert not kwargs["output_path"].exists()
 
     monkeypatch.setattr(onnx_script, "_export_graph", recording_export_graph)
     written = onnx_script.export_embeddinggemma2_onnx(

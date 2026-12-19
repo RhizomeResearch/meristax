@@ -96,6 +96,8 @@ devenv shell -- uv run pytest -q                                                
 - **Tokenizer environments:** Use `--extra multimodal` for runtime parity checks. Keep `--group reference` in a separate
   environment for upstream fixture generation. Transformers requires `tokenizers` 0.23, while the Meristax wrappers
   compile with 1.x.
+- **Minimum dependencies:** Keep the `TEST_SHARD` matrix aligned with `tests/ci_shards.py`. Run each shard with
+  `.venv-minimum/bin/python` directly. A project-level `uv run` can select the locked development dependencies instead.
 - **Unpublished sibling wheels:** The isolated distribution test starts outside the source checkout. Set `UV_FIND_LINKS`
   to an absolute directory of candidate wheels **after** building them. Even `uv build` reads this directory before
   creating its output directory. See the [isolated build instructions](docs/dev/testing.md#isolated-sibling-builds). The

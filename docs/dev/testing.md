@@ -100,6 +100,10 @@ CI splits the suite into four shards, each run with the same xdist options throu
 `vision` (the rest of `tests/vision`), and `other` (every remaining test). The shards are directories and file patterns,
 so a new test file joins one without an edit, and `validate` checks that together they collect each test exactly once.
 
+The Python 3.12 minimum-dependency job runs the same four shards in separate GitLab jobs. Each checks the lowest direct
+versions before running its tests with `.venv-minimum/bin/python`. The two ONNX interop modules run in the regular
+matrix with the export dependencies installed.
+
 Run strict parity against the saved upstream outputs with the runtime extras. The separate
 [reference environment](../../tests/data/README.md#environment) is for generating fixtures. Its Transformers dependency
 requires Tokenizers 0.23, while Meristax text preprocessing uses Tokenizers 1.x.
