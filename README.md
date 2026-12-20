@@ -60,8 +60,8 @@ Pretrained weights keep their upstream licenses, which vary by family. Check the
 
 ## Installation
 
-The [PyPI](https://pypi.org/project/meristax/) command below assumes the Meristax 3 and Lignax 0.3 releases. For a
-prerelease, use the [local wheel instructions](docs/dev/testing.md#isolated-sibling-builds).
+Install [Meristax from PyPI](https://pypi.org/project/meristax/). The core package includes Lignax. For a prerelease,
+use the [local wheel instructions](docs/dev/testing.md#isolated-sibling-builds).
 
 ```bash
 pip install "meristax>=3,<4"
@@ -136,12 +136,12 @@ local model. Compare a reloaded candidate on independent data before deployment.
 
 ## Documentation
 
-Use the [task index](docs/index.md) to choose between training, inference and research. See the
-[offline examples](examples/README.md) for complete scripts.
+Use the [published guides](https://docs.rhizome-labs.com/libraries/meristax/) or the [task index](docs/index.md) to
+choose between training, inference and research. See the [offline examples](examples/README.md) for complete scripts.
 
-For coding assistants, the wheel includes a Meristax skill. From a project with Meristax installed, use
-`uvx library-skills` and select `meristax`. See [Library Skills](https://library-skills.io/use/) for installation
-targets.
+Run `npx skills add RhizomeResearch/skills --skill meristax` in your project, or use
+`uvx library-skills --skill meristax --no-tool-skill` for the skill bundled with your installed wheel. See
+[agent onboarding](https://docs.rhizome-labs.com/agent-skills) for the cross-library workflow.
 
 | Topic          | Guides                                                                                                                                                                                                                                                                                                       |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

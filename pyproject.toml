@@ -50,6 +50,13 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
 ]
 
+[project.urls]
+Homepage = "https://github.com/RhizomeResearch/meristax"
+Repository = "https://github.com/RhizomeResearch/meristax"
+Documentation = "https://docs.rhizome-labs.com/libraries/meristax/"
+Changelog = "https://github.com/RhizomeResearch/meristax/blob/main/CHANGELOG.md"
+Issues = "https://github.com/RhizomeResearch/meristax/issues"
+
 [project.optional-dependencies]
 # Required for meristax.language and meristax.multimodal tokenizers
 tokenizers = [

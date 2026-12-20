@@ -10,10 +10,8 @@ examples, [compare checkpoint sizes and quality](how-to/quantization.md#compare-
 
 ## Install
 
-Meristax 3.0.0 supports Python 3.12 to 3.14. The install commands assume your index has Meristax 3 and Lignax 0.3. To
-test a release candidate, set `PIP_FIND_LINKS` to the directory containing the
-[matching wheels](dev/testing.md#isolated-sibling-builds). Set `JAX_PLATFORMS=cpu` before starting Python to reproduce
-these examples on a machine with accelerators.
+Install [Meristax from PyPI](https://pypi.org/project/meristax/) with Python 3.12 to 3.14. Set `JAX_PLATFORMS=cpu`
+before starting Python to reproduce these examples on a machine with accelerators.
 
 ```bash
 pip install "meristax>=3,<4"
