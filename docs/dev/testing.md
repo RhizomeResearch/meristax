@@ -22,16 +22,10 @@ initializer and each new shape of `jax.random.normal` compiles a program of its 
 
 ## Testing the guides
 
-The `docs:training` job uses the locked dev environment plus `multimodal` and `extras`. While sibling releases are
-pending, CI resolves `LIGNAX_REF` and `AUXINAX_REF` against the authoritative GitLab projects and prints each exact
-commit. Both default to `main`. Set the refs to reviewed commits to reproduce a candidate run. On non-tag pipelines a
-full 40-character Git commit SHA in `AUXINAX_REF` also pins the Auxinax peer for starter qualification. Clear
-`AUXINAX_REF` to validate the released distribution. The Lignax checkout ends when the lock no longer includes its
-editable source. The minimum-version and isolated wheel jobs on tags resolve Lignax from the package index. Branch
-pipelines can use a locally built candidate while the lock still references the sibling checkout.
-
-With both dependencies available, use the same commands locally. Add `UV_FIND_LINKS` pointing at the built sibling
-wheels to resolve unpublished versions.
+The `docs:training` job uses the locked dev environment plus `multimodal` and `extras`. The lock resolves Lignax from
+PyPI. By default the job installs the released Auxinax package. On branch pipelines, set `AUXINAX_REF` to a reviewed
+GitLab commit to test a candidate. A full 40-character commit SHA also pins Auxinax for starter qualification. Tags
+always use the published package.
 
 ```bash
 uv sync --locked --group dev --extra multimodal --extra extras
@@ -116,16 +110,40 @@ MERISTAX_REQUIRE_REFERENCE_CACHE=1 uv run --no-sync pytest -m reference_parity \
   tests/test_reference_parity.py tests/vision/test_sam3_reference.py tests/audio/test_preprocessing_parity.py
 ```
 
-To qualify both libraries, install the candidate `xylax[vision,acoustic]` wheel in the test environment. After
-prefetching, run
-`MERISTAX_REQUIRE_REFERENCE_CACHE=1 uv run --no-sync pytest -o addopts="" tests/test_xylax_preprocessing.py`. This
-includes the AST encoder tokens and logits, all six LibreYOLO26 input recipes and packed multimodal records.
+### Xylax preprocessing
 
-For cross-library comparisons, run each repository's tests with its own XLA settings. The preprocessing checks passed on
-an H100 with JAX 0.11.2 and on CPU with Xylax's locked JAX 0.12.1. On the same host's CPU with JAX 0.11.2, six
-classification pixels differed from the NumPy reference by up to 7.16e-7 (limit 5e-7). Applying Xylax's test-only CPU
-compiler flags to the Meristax suite also moved one Speech Commands token element outside tolerance. Keep these checks
-separate from the model-only parity run, which feeds both networks identical inputs.
+The required `test:preprocessing` job runs on Python 3.12 with JAX 0.11.2 and 0.12.1. On a branch, set `XYLAX_REF` to a
+reviewed GitLab commit to exercise an unpublished Xylax candidate. A release tag always tests the published package. The
+test fetches only the two AST checkpoints and then runs offline with missing checkpoints treated as errors.
+
+```bash
+uv venv .venv-preprocessing --python 3.12
+python=.venv-preprocessing/bin/python
+uv pip install --python "$python" --no-sources -e . "xylax[vision,acoustic]>=2.1,<3" \
+  "jax==0.11.2" "jaxlib==0.11.2" pytest safetensors
+"$python" models/prefetch_reference_checkpoints.py --skip-video \
+  ast_base_patch16_audioset_10_10_0_4593 ast_base_patch16_speechcommands_v2_10_10_0_9812
+HF_HUB_OFFLINE=1 MERISTAX_REQUIRE_REFERENCE_CACHE=1 "$python" -m pytest -o addopts="" -q \
+  tests/test_xylax_preprocessing.py tests/audio/test_preprocessing_parity.py
+HF_HUB_OFFLINE=1 MERISTAX_REQUIRE_REFERENCE_CACHE=1 \
+  XLA_FLAGS="--xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true" \
+  "$python" -m pytest -o addopts="" -q -m reference_parity tests/test_xylax_preprocessing.py
+```
+
+The tests cover all six LibreYOLO26 input recipes, AST filterbanks, encoder tokens and logits, and packed records. The
+second invocation repeats encoder parity with Xylax's CPU test flags. The wheel pair also passed the 19 preprocessing
+checks and three image scaling tests on an H100 with both JAX versions. Use
+`JAX_PLATFORMS=cuda,cpu JAX_DEFAULT_MATMUL_PRECISION=highest` for the GPU run and start one environment at a time.
+
+Choose the boundary by what the loader must reproduce.
+
+| Input                                      | Ownership                                                                                                                                               |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Fixed RGB images and dense labels          | Serialize `rgb-v1`. Xylax transforms the image and annotations together and returns the inverse geometry.                                               |
+| AST waveforms                              | Serialize `ast-v1` for the pinned checkpoint. Use Xylax's named presets for training recipes that also center the entire waveform.                      |
+| NaFlex patches and EmbeddingGemma2 records | Use `xylax.sources.wrap(..., adapter=...)` for records. Keep patch budgets, positions, placeholder expansion and collation with the Meristax processor. |
+
+### SAM 3.1
 
 SAM 3.1 full-weight parity, video included, runs in the scheduled job on CPU: the component case in
 `tests/test_reference_parity.py` and all of `tests/vision/test_sam3_reference.py`. On a GPU, set
@@ -245,20 +263,16 @@ Keep ONNX runtime checks separate because the new W4 layout needs a compatible [
 
 ### Release order
 
-Publish Lignax 0.3.0 first. Once PyPI serves it, remove the editable `lignax` entry from `[tool.uv.sources]` in Meristax
-and remove the table if empty. Keep the version range in `project.dependencies`. Regenerate the lock from PyPI without
-local wheels, then check the same setup as a standalone CI runner.
+Release Xylax 2.1 before tagging Meristax 3.1 so the required preprocessing job can install the public wheel. The core
+Meristax package remains usable without Xylax. Verify a standalone build with the locked Lignax package.
 
 ```bash
 unset UV_FIND_LINKS
-uv lock --refresh-package lignax
+uv lock --check
 uv sync --locked --python 3.12 --group dev
 uv build --no-sources
 uv run --locked python -m pytest -n 0 tests/test_distribution.py
 ```
-
-Include both `pyproject.toml` and `uv.lock` in the Meristax 3.0.0 release. Publish Meristax before running the Auxinax
-3.0.0 release pipeline because its development group installs both packages from PyPI.
 
 ## Explicit reference gaps
 

@@ -147,13 +147,17 @@ def errors(actual, expected):
     }
 
 
+def promote_float64(model):
+    return jax.tree.map(
+        lambda a: a.astype("float64") if eqx.is_inexact_array(a) else a, model
+    )
+
+
 @torch.no_grad()
 def compare_float64(model, net, probe):
     """Compare every raw head, promoting both networks before execution."""
     with jax.enable_x64():
-        dp = jax.tree.map(
-            lambda a: a.astype("float64") if eqx.is_inexact_array(a) else a, model
-        )
+        dp = promote_float64(model)
         expected = upstream_raw(net.double(), probe)
         actual = raw_arrays(forward(dp, probe))
         replay = []

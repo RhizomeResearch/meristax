@@ -1,6 +1,6 @@
 [project]
 name = "meristax"
-version = "3.0.0"
+version = "3.1.0"
 description = "Modern multimodal models in JAX/Equinox"
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
@@ -176,10 +176,8 @@ conflicts = [
   [{ group = "reference" }, { extra = "multimodal" }],
 ]
 
-[tool.uv.sources]
-lignax = { path = "../lignax", editable = true }
-
 [tool.pytest.ini_options]
+testpaths = ["tests"]
 # One xdist worker per physical core with work stealing measured fastest: every worker is a
 # multithreaded JAX process using up to ~4 GB, so logical-core counts oversubscribe CPU and
 # memory. Use `-n 0` to run in-process (e.g. for debugging).

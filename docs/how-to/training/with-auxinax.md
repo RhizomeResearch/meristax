@@ -17,7 +17,7 @@ pip install "meristax>=3,<4" "auxinax>=3,<4"
 
 ## Compatibility
 
-The examples on this page run with Meristax 3.0 and Auxinax 3.0. `auxinax.training` reads a plan through its
+The examples on this page run with Meristax 3.1 and Auxinax 3.0. `auxinax.training` reads a plan through its
 `trainable`, `frozen`, `labels`, `group_specs`, and `identities` fields. The update-step helpers use
 `combine(trainable)` to rebuild the model. Auxinax also provides `auxinax.integrations.meristax` for operations that use
 Meristax directly. The two packages were tested together for mixed-precision updates, replicated optimizer state,

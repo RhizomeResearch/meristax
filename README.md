@@ -65,7 +65,8 @@ Pretrained weights keep their upstream licenses, which vary by family. Check the
 ## Installation
 
 Install [Meristax from PyPI](https://pypi.org/project/meristax/). The core package includes Lignax. For a prerelease,
-use the [local wheel instructions](docs/dev/testing.md#isolated-sibling-builds).
+use the [local wheel instructions](docs/dev/testing.md#isolated-sibling-builds). For batched image and audio
+preprocessing on Python 3.12 or 3.13, install `xylax[vision,acoustic]>=2.1,<3` alongside Meristax 3.1.
 
 ```bash
 pip install "meristax>=3,<4"

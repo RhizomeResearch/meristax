@@ -293,8 +293,9 @@ only writer of `_hub_manifest.json`.
 ## Subdirectories & System Boundaries
 
 The JAX-free image and AST resolvers expose `rgb-v1` and `ast-v1` dictionaries for Xylax workers. Host contracts use
-`_preprocessing.py:fingerprint` for canonical JSON digests. Both packages remain independently installable. Run
-`pytest -n 0 tests/test_xylax_preprocessing.py` with Xylax's vision and acoustic extras to exercise the boundary.
+`_preprocessing.py:fingerprint` for canonical JSON digests. Both packages remain independently installable. The required
+[`test:preprocessing` job](../../docs/dev/testing.md#xylax-preprocessing) checks both contracts with Xylax 2.1+ and
+cached AST weights on JAX 0.11.2 and 0.12.1. Packed token layouts stay in Meristax.
 
 - core: [./core/EGM.md](./core/EGM.md) - shared layers with string-keyed registries (attention with XLA and opt-in cuDNN
   paths, rotary, FFNs, norms, drop-path, Mamba2), float32-safe softmax/cross-entropy, `inverse_sigmoid` and SSM kernels,
@@ -391,8 +392,8 @@ The JAX-free image and AST resolvers expose `rgb-v1` and `ast-v1` dictionaries f
 
 - The wheel carries inline types (`py.typed`) and the [Meristax skill](.agents/skills/meristax/SKILL.md). Keep EGM files
   in the source tree only. After `uv build --clear --no-sources`, use `uv run pytest -n 0 -q tests/test_distribution.py`
-  to check the installed [API map](../../docs/reference/api/index.md) and consumer types outside this tree. While Lignax
-  is a local dependency, set `UV_FIND_LINKS` to a directory containing its built wheel for that check.
+  to check the installed [API map](../../docs/reference/api/index.md) and consumer types outside this tree. The
+  standalone build and lock resolve Lignax from PyPI.
 - Run: `devenv shell -- uv run pytest -q`
 - Focused root-module tests:
   `devenv shell -- uv run pytest tests/test_serialization.py tests/test_stateful_serialization.py tests/test_hub_manifest.py tests/test_registry.py tests/test_checkpoint_expectations.py tests/test_checkpoint_signature_stability.py tests/test_catalog.py tests/test_pretrained_coverage.py -q`

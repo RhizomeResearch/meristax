@@ -76,6 +76,17 @@ An extra stress check on the non-aerial `gug_base.jpg` with the nano OBB checkpo
 0.00256 pixels. PyTorch's fused channels-last and unfused runs differed by 0.00351 pixels there. The maximum FP64
 raw-head error across all 30 models on that image was 6.51e-11. The table covers the fixed COCO and DOTA images.
 
+The two controls below isolate that stress case. With identical PyTorch FP32 heads, Meristax decoding and suppression
+matched all six classes and scores with maximum box error 1.53e-5 pixels. With both networks promoted to FP64 before
+decoding, the maximum box error was 3.06e-5. PyTorch alone moved by 0.00232 pixels between FP32 and FP64. These controls
+use the same tolerances as the operational check. Running without `--obb-diagnostics` still reports the FP32 failure on
+this input.
+
+```bash
+python models/qualify_libreyolo26.py --source "$work/source" --weights "$work/weights" \
+  --hub --only libreyolo26_n_obb --aerial "$work/source/assets/source/img/gug_base.jpg" --obb-diagnostics
+```
+
 ### GPU replay
 
 Run the comparison commands with `--hub`, `JAX_PLATFORMS=cuda,cpu` and `JAX_DEFAULT_MATMUL_PRECISION=highest`. The GPU

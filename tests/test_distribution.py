@@ -25,6 +25,7 @@ EXPECTED_LICENSE_FILES = [
     "LICENSES/pretrained/dinov3-License.md",
     "LICENSES/pretrained/embeddinggemma2-Apache-2.0.txt",
     "LICENSES/pretrained/eupe-FAIR-Noncommercial-Research-License.md",
+    "LICENSES/pretrained/libreyolo26-Apache-2.0.txt",
     "LICENSES/pretrained/lingbot-vision-Apache-2.0.txt",
     "LICENSES/pretrained/sam-License.md",
     "LICENSES/pretrained/siglip2-Apache-2.0.txt",

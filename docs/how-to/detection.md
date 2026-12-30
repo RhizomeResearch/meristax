@@ -79,7 +79,7 @@ and masks.
 
 ## Prepare batches with Xylax
 
-On Python 3.12 or 3.13, install the matching Xylax checkout with its `vision` extra for a batched pipeline. The
+On Python 3.12 or 3.13, install `xylax[vision]>=2.1,<3` for a batched pipeline. The
 [inference example](../../examples/libreyolo26.py) and [training example](../../examples/training/libreyolo26.py) both
 accept `--xylax` for all six configurations.
 

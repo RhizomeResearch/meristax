@@ -98,12 +98,14 @@ devenv shell -- uv run pytest -q                                                
   compile with 1.x.
 - **Minimum dependencies:** Keep the `TEST_SHARD` matrix aligned with `tests/ci_shards.py`. Run each shard with
   `.venv-minimum/bin/python` directly. A project-level `uv run` can select the locked development dependencies instead.
-- **Unpublished sibling wheels:** The isolated distribution test starts outside the source checkout. Set `UV_FIND_LINKS`
-  to an absolute directory of candidate wheels **after** building them. Even `uv build` reads this directory before
-  creating its output directory. See the [isolated build instructions](docs/dev/testing.md#isolated-sibling-builds). The
-  editable dependency in `uv.lock` is unavailable there.
+- **Cross-library checks:** The lock resolves Lignax from PyPI. The required preprocessing job installs Xylax
+  separately. Use `XYLAX_REF` for branch candidates and run the
+  [offline comparisons](docs/dev/testing.md#xylax-preprocessing) with `-o addopts=""` after prefetching both AST
+  checkpoints. The default marker selection excludes encoder parity.
 - [Tooling and hardware qualification](docs/dev/environment.md) includes CUDA, xdist, ONNX compatibility, Hub
   publishing, large fixtures and checkpoint pitfalls. Read the relevant section before working on those surfaces.
+- **Release verification:** Run `env -u UV_PROJECT_ENVIRONMENT python tests/doctor/verify_release.py` in the development
+  shell. Otherwise the skill scanner can inspect devenv's packages instead of the isolated wheel.
 - **LibreYOLO26 parity:** Construct the upstream network from the checkpoint's nested `arch`. Use the top-level
   checkpoint values for evaluation thresholds and quality exponents. In particular, the deployed OBB quality exponent
   differs from the architecture default. Check preprocessing independently before comparing raw outputs. Resolve inputs

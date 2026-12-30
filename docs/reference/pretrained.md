@@ -31,7 +31,7 @@ checkpoint is matched against the model, unless the changed leaves are a head an
 built or anything is downloaded:
 
 ```text
-ValueError: Pretrained weights for 'convnext_tiny' are not published in this release of Meristax 3.0.0. ...
+ValueError: Pretrained weights for 'convnext_tiny' are not published in this release of Meristax 3.1.0. ...
 ```
 
 Every pretrained factory also takes the loading options of `load_weights` ([checkpoints](../how-to/checkpoints.md)):

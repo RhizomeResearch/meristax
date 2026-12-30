@@ -17,13 +17,13 @@ variables:
   UV_CACHE_DIR: .cache/uv
   UV_PYTHON_DOWNLOADS: automatic
   PYTHON_VERSION: "3.12"
-  LIGNAX_REF: main
-  AUXINAX_REF: main
+  AUXINAX_REF: ""
+  XYLAX_REF: ""
 
-# Until the lock can resolve Lignax 0.3 from PyPI, it needs a sibling checkout.
+# Branch pipelines can exercise sibling candidates before they reach PyPI.
 .sibling:
-  before_script:
-    - &checkout_lignax |
+  script:
+    - &checkout_library |
       checkout_library() {
         command -v git >/dev/null || (apt-get update && apt-get install -y --no-install-recommends git ca-certificates)
         git init "$2"
@@ -31,17 +31,6 @@ variables:
         git -C "$2" checkout --detach FETCH_HEAD
         git -C "$2" rev-parse HEAD
       }
-      if grep -Fq 'editable = "../lignax"' uv.lock; then
-        checkout_library lignax ../lignax "$LIGNAX_REF"
-      fi
-
-  script:
-    - &build_lignax |
-      if [ -z "$CI_COMMIT_TAG" ] && grep -Fq 'editable = "../lignax"' uv.lock; then
-        wheels="$CI_PROJECT_DIR/.cache/candidate-wheels"
-        uv build --wheel --no-sources --out-dir "$wheels" ../lignax
-        export UV_FIND_LINKS="$wheels"
-      fi
 
 default:
   image: ghcr.io/astral-sh/uv:0.13.10-python3.12-trixie-slim@sha256:a3fdff607889036fef414975e3701d14a2b6734ffec10cbdd5ce60d2b6c8853a
@@ -54,7 +43,6 @@ default:
     paths:
       - .cache/uv
   before_script:
-    - *checkout_lignax
     - uv sync --locked --python "$PYTHON_VERSION" --group dev
 
 lint:
@@ -72,11 +60,12 @@ docs:training:
   stage: test
   needs: ["lint"]
   script:
+    - *checkout_library
     - uv run python docs/reference/generate_api_reference.py --check
     - uv sync --locked --group dev --extra multimodal --extra extras
     - |
       set -- "auxinax>=3,<4" "optax>=0.2.8,<0.3"
-      if [ -n "$AUXINAX_REF" ]; then
+      if [ -z "$CI_COMMIT_TAG" ] && [ -n "$AUXINAX_REF" ]; then
         checkout_library auxinax .cache/auxinax "$AUXINAX_REF"
         set -- .cache/auxinax "$@"
       fi
@@ -143,8 +132,6 @@ test:minimum-dependencies:
     matrix:
       - TEST_SHARD: ["training", "vision", "sam3", "other"]
   before_script:
-    - *checkout_lignax
-    - *build_lignax
     - uv venv .venv-minimum --python "$PYTHON_VERSION"
     - uv pip install --python .venv-minimum/bin/python --no-sources --resolution lowest-direct -e .
     - uv pip install --python .venv-minimum/bin/python "pytest>=9.0.2" "pytest-xdist>=3.8.0" "safetensors>=0.8.0"
@@ -159,6 +146,38 @@ test:minimum-dependencies:
     reports:
       junit: report-minimum-*.xml
 
+test:preprocessing:
+  rules: [{when: on_success}]
+  stage: test
+  parallel:
+    matrix:
+      - JAX_VERSION: ["0.11.2", "0.12.1"]
+  variables:
+    MERISTAX_REQUIRE_REFERENCE_CACHE: "1"
+  before_script:
+    - *checkout_library
+    - uv venv .venv --python "$PYTHON_VERSION"
+    - |
+      set -- "xylax[vision,acoustic]>=2.1,<3"
+      if [ -z "$CI_COMMIT_TAG" ] && [ -n "$XYLAX_REF" ]; then
+        checkout_library xylax .cache/xylax "$XYLAX_REF"
+        set -- ".cache/xylax[vision,acoustic]" "$@"
+      fi
+      uv pip install --no-sources --python .venv/bin/python -e . "$@" \
+        "jax==$JAX_VERSION" "jaxlib==$JAX_VERSION" pytest safetensors
+    - uv pip check --python .venv/bin/python
+  script:
+    - .venv/bin/python -c 'import xylax'
+    - >-
+      .venv/bin/python models/prefetch_reference_checkpoints.py --skip-video
+      ast_base_patch16_audioset_10_10_0_4593 ast_base_patch16_speechcommands_v2_10_10_0_9812
+    - >-
+      HF_HUB_OFFLINE=1 .venv/bin/python -m pytest -o addopts="" -q
+      tests/test_xylax_preprocessing.py tests/audio/test_preprocessing_parity.py
+    - >-
+      HF_HUB_OFFLINE=1 XLA_FLAGS="--xla_backend_optimization_level=0 --xla_llvm_disable_expensive_passes=true"
+      .venv/bin/python -m pytest -o addopts="" -q -m reference_parity tests/test_xylax_preprocessing.py
+
 test:reference-parity:
   stage: test
   rules:
@@ -170,7 +189,6 @@ test:reference-parity:
     MERISTAX_REQUIRE_REFERENCE_CACHE: "1"
     PYTHON_VERSION: "3.12"
   before_script:
-    - *checkout_lignax
     - uv sync --locked --python "$PYTHON_VERSION" --group dev --extra multimodal
   script:
     - uv run --no-sync --python "$PYTHON_VERSION" python models/prefetch_reference_checkpoints.py
@@ -185,7 +203,6 @@ test:extra:extras:
   variables:
     MERISTAX_TEST_OPTIONAL_EXTRA: extras
   before_script:
-    - *checkout_lignax
     - uv sync --locked --python "$PYTHON_VERSION" --group dev --extra extras
   script:
     - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider tests/vision/test_io.py tests/vision/test_naflex.py::TestHostNaFlex tests/test_utils.py
@@ -199,7 +216,6 @@ test:extra:tokenizers:
   variables:
     MERISTAX_TEST_OPTIONAL_EXTRA: tokenizers
   before_script:
-    - *checkout_lignax
     - uv sync --locked --python "$PYTHON_VERSION" --group dev --extra tokenizers
   script:
     - >-
@@ -216,7 +232,6 @@ test:extra:multimodal:
   variables:
     MERISTAX_TEST_OPTIONAL_EXTRA: multimodal
   before_script:
-    - *checkout_lignax
     - uv sync --locked --python "$PYTHON_VERSION" --group dev --extra multimodal
   script:
     - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider tests/language/test_tokenizers.py tests/vision/test_io.py tests/vision/test_naflex.py::TestHostNaFlex tests/multimodal/test_preprocessing.py
@@ -230,7 +245,6 @@ test:extra:torch:
   variables:
     MERISTAX_TEST_OPTIONAL_EXTRA: torch
   before_script:
-    - *checkout_lignax
     - uv sync --locked --python "$PYTHON_VERSION" --group dev --extra torch
   script:
     - uv run --python "$PYTHON_VERSION" pytest -q -p no:cacheprovider tests/conversion/test_optional.py
@@ -240,7 +254,6 @@ build:distribution:
   stage: build
   script:
     - uv build --clear --no-sources
-    - *build_lignax
     - uv run python -m pytest -n 0 -q -p no:cacheprovider tests/test_distribution.py
   artifacts:
     paths:
@@ -316,6 +329,7 @@ publish:
     - "test:sam3"
     - "test:other"
     - "test:minimum-dependencies"
+    - "test:preprocessing"
     - "test:extra:extras"
     - "test:extra:tokenizers"
     - "test:extra:multimodal"

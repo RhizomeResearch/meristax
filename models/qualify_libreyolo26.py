@@ -16,7 +16,9 @@ import torch
 from models.libreyolo26 import (
     VARIANTS,
     compare_float64,
+    forward,
     load_checkpoint,
+    promote_float64,
     reference,
     upstream_raw,
 )
@@ -134,6 +136,35 @@ def compare(model, pred, expected, ck, transform):
     return result
 
 
+@eqx.filter_jit
+def decode(model, raw):
+    return model.postprocess(model.decode(raw))
+
+
+def diagnose_obb(model, net, ck, image):
+    """Isolate FP32 head decoding from convolution rounding on both backends."""
+    x = image.pixels
+    expected = torch_predict(net, ck, x)
+    upstream = upstream_raw(net, x)
+    with jax.enable_x64():
+        pixels = x.astype(np.float64)
+        raw = forward(promote_float64(model), pixels)
+        promoted = torch_predict(net.double(), ck, pixels)
+        net.float()
+
+    # OBB returns distances, classes, angles and quality in level order.
+    shared = jax.tree.unflatten(jax.tree.structure(raw), upstream)
+    rounded = jax.tree.map(lambda a: a.astype("float32"), raw)
+    return {
+        "shared_fp32_heads": compare(
+            model, jax.device_get(decode(model, shared)), expected, ck, image.transform
+        ),
+        "fp64_networks": compare(
+            model, jax.device_get(decode(model, rounded)), promoted, ck, image.transform
+        ),
+    }
+
+
 @torch.no_grad()
 def qualify(args, variant):
     from PIL import Image
@@ -152,6 +183,9 @@ def qualify(args, variant):
         image = get_image_preprocessing_spec(variant).preprocess(rgb)
         x = image.pixels
         np.testing.assert_array_equal(x, reference_pixels(rgb, ck))
+        if args.obb_diagnostics:
+            metrics[path.name] = diagnose_obb(model, net, ck, image)
+            continue
         if args.raw_float64:
             replay = compare_float64(model, net, x.astype(np.float64))
             metrics[path.name] = max(item["max_absolute_error"] for item in replay)
@@ -191,7 +225,13 @@ def generate_reference(args, variant):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--raw-float64", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--raw-float64", action="store_true")
+    mode.add_argument(
+        "--obb-diagnostics",
+        action="store_true",
+        help="Compare OBB decoding on shared heads and on independent FP64 networks.",
+    )
     parser.add_argument("--weights", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -203,9 +243,17 @@ def main():
     parser.add_argument("--aerial", nargs="+", type=Path)
     args = parser.parse_args()
     sys.path[:0] = [str(args.source / "src"), str(args.source / "benchmarks")]
-    if not args.reference_dir and not (args.images and args.aerial):
-        parser.error("Qualification requires --images and --aerial.")
-    for variant in args.only or VARIANTS:
+    variants = args.only or VARIANTS
+    if args.obb_diagnostics:
+        variants = args.only or [v for v in VARIANTS if v.endswith("_obb")]
+        if args.reference_dir or any(not v.endswith("_obb") for v in variants):
+            parser.error("--obb-diagnostics requires staged or published OBB models.")
+    if not args.reference_dir:
+        if not args.aerial and any(v.endswith("_obb") for v in variants):
+            parser.error("OBB qualification requires --aerial.")
+        if not args.images and any(not v.endswith("_obb") for v in variants):
+            parser.error("Non-OBB qualification requires --images.")
+    for variant in variants:
         if args.reference_dir:
             generate_reference(args, variant)
         else:
