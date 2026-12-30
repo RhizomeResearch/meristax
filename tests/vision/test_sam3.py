@@ -42,6 +42,8 @@ from meristax.training import (
     apply_lora,
     is_linear,
 )
+from meristax.vision.layers.segmentation import MaskUpsampler
+from meristax.vision.layers.transformer import ViTDetBlock
 from meristax.vision.models.sam3 import (
     ConceptPrompt,
     InteractivePrompt,
@@ -54,10 +56,8 @@ from meristax.vision.models.sam3.detector import (
     ConceptDecoder,
     FusionEncoder,
     GeometryEncoder,
-    joint_logit,
 )
-from meristax.vision.models.sam3.encoder import ViTDetBlock
-from meristax.vision.models.sam3.interactive import MaskUpsampler, _select_mask
+from meristax.vision.models.sam3.interactive import _select_mask
 from meristax.vision.models.sam3.tracker import MemoryAttention, MemoryEncoder
 from support.init_stats import assert_normal
 
@@ -421,17 +421,6 @@ def test_mask_selection_follows_the_label_count_and_stability():
     unstable = unstable.at[0, 0].set(1.0)
     logits = jnp.stack([unstable] * 4)
     assert _select_mask(logits, iou, jnp.asarray(2), no_mask) == 2
-
-
-def test_joint_logit_equals_the_product_of_probabilities():
-    class_logit = jnp.asarray([-2.0, 0.0, 3.0])
-    presence = jnp.asarray([1.5, -1.0, 2.0])
-    probability = jax.nn.sigmoid(class_logit) * jax.nn.sigmoid(presence)
-    expected = jnp.log(probability) - jnp.log1p(-probability)
-    assert jnp.allclose(joint_logit(class_logit, presence), expected, rtol=1e-5)
-
-    extreme = joint_logit(jnp.asarray([12.0, -12.0]), jnp.asarray([200.0, -200.0]))
-    assert jnp.all(jnp.isfinite(extreme))
 
 
 def test_decode_concepts_ranks_thresholds_and_removes_overlaps():

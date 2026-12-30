@@ -2,13 +2,14 @@
 
 ## Overview
 
-Vision model architectures built from [`../layers`](../layers/EGM.md) and `meristax.core.layers`: plain and hierarchical
-Vision Transformers, convolutional and hybrid backbones, a deep-equilibrium model, two query-based segmentation heads
-(EoMT and PMT), and SAM 3.1 promptable segmentation and tracking. Every architecture class registers itself with
-`meristax.registry.register_model(name, modality="vision")`. Named presets (for example `vit_small_patch16_224`,
-`dinov3_vitb16_pretrain_lvd1689m`, `convnext_tiny`) are thin factories over per-file config registries and delegate
-construction and optional pretrained loading to `meristax.core.factory.build_model_variant`. The package `__init__.py`
-auto-imports every module and merges each module's `__all__` into the package namespace.
+Vision model architectures built from [`../layers`](../layers/EGM.md) and `meristax.core.layers` include plain and
+hierarchical Vision Transformers, convolutional and hybrid backbones, a deep-equilibrium model, LibreYOLO26, two
+query-based segmentation heads (EoMT and PMT), and SAM 3.1 promptable segmentation and tracking. Each checkpoint
+architecture registers itself with `meristax.registry.register_model(name, modality="vision")`. Named presets (for
+example `vit_small_patch16_224`, `dinov3_vitb16_pretrain_lvd1689m`, `convnext_tiny`) are thin factories over per-file
+config registries and delegate construction and optional pretrained loading to
+`meristax.core.factory.build_model_variant`. The package `__init__.py` auto-imports every module and merges each
+module's `__all__` into the package namespace.
 
 ## Interface
 
@@ -22,7 +23,16 @@ auto-imports every module and merges each module's `__all__` into the package na
   `[iformer.py:IFormer]`, `lowformer` `[lowformer.py:LowFormer]`, `mlla` `[mlla.py:Mlla]`, `vssd` `[vssd.py:Vssd]`,
   `attnet` `[attnet.py:AttNet]`, `mobilenetv3` `[mobilenet.py:MobileNetv3]`, `partialformer`
   `[partialformer.py:PartialFormer]`, `reduceformer` `[reduceformer.py:ReduceFormer]`, `shvit` `[shvit.py:SHViT]`,
-  `sam3` `[sam3/model.py:Sam3]`.
+  `sam3` `[sam3/model.py:Sam3]`, `libreyolo26` `[libreyolo26/model.py:LibreYOLO26]`.
+
+### Dense vision
+
+- `HGNetV2` is a standalone backbone with optional fast stem, stochastic depth and activation checkpointing.
+  `intermediate_features` selects from four CHW maps at strides 4, 8, 16 and 32. `features` and `__call__` return the
+  last map. `[hgnetv2.py:HGNetV2]`
+- [LibreYOLO26](libreyolo26/EGM.md) combines the backbone with a classifier or a path aggregation network and task heads
+  for box detection, oriented detection, pose and instance segmentation. Its feature endpoints delegate to the backbone.
+  `[libreyolo26/model.py:LibreYOLO26]`
 
 ### Vision Transformer (`vit.py`)
 
@@ -310,8 +320,9 @@ auto-imports every module and merges each module's `__all__` into the package na
   (`mask_free_eomt` / `mask_free_pmt` turn it off once all mask probabilities are zero). `[eomt.py:EoMT]`,
   `[pmd.py:PlainMaskDecoder]`
 
-- Heads are `eqx.nn.Linear` only when `num_classes` is positive, otherwise `eqx.nn.Identity`.
-  `[vit.py:VisionTransformer]`, `[convnext.py:ConvNeXt]`, `[deq.py:DEQ]`
+- ViT, ConvNeXt and DEQ use `eqx.nn.Linear` for positive `num_classes` and `eqx.nn.Identity` otherwise. LibreYOLO26
+  requires positive `num_classes` and uses `features` for head-free extraction. `[vit.py:VisionTransformer]`,
+  `[convnext.py:ConvNeXt]`, `[deq.py:DEQ]`, `[libreyolo26/model.py:LibreYOLO26]`
 
 - ViT token order is cls, registers, patches, except `vit5_*` (cls, patches, registers).
   `VisionTransformer(class_token=False)` rejects `global_pool` 'token' and 'cls_patch_mean'.
@@ -404,8 +415,9 @@ auto-imports every module and merges each module's `__all__` into the package na
   Hugging Face cache through `meristax.serialization` (network and file IO). The ViT, MobileNetV3, LowFormer,
   ReduceFormer, AttNet, DEQ and IFormer builders pass `pretrained_label` so the error names the family.
   `[vit.py:_build_vit]`, `[convnext.py:_build_convnext]`
-- `ReferenceBatchNorm` updates running statistics in `eqx.nn.State` during training and performs `lax.psum` over its
-  `axis_name`. `[pmd.py:ReferenceBatchNorm]`
+- PMT's `ReferenceBatchNorm` and stateful HGNetV2 and LibreYOLO26 layers update running statistics through
+  [`ChannelBatchNorm`](../layers/EGM.md#channel-normalization-batch_normpy) during training.
+  `[pmd.py:ReferenceBatchNorm]`
 - EoMT and PMT spend PRNG keys sampling stochastic query attention masks whenever masked attention is enabled.
   `[eomt.py:EoMT]`, `[pmd.py:PlainMaskDecoder]`
 - `PMT.__init__` hashes every backbone array on the host (`encoder_array_digest`); `mask_free_eomt` and `mask_free_pmt`
@@ -419,7 +431,8 @@ auto-imports every module and merges each module's `__all__` into the package na
 - `tests/vision/test_pmt_reference.py` compares `ReferenceBatchNorm` and the decoder with the author's implementation
   through the checked-in `tests/data/pmt_tiny_reference.npz` and `.json`, and needs no marker.
   `tests/test_checkpoint_signature_stability.py` checks the structure signatures of tiny ViT, EoMT, ConvNeXt, DEQ,
-  hybrid-backbone and `Sam3` builds, which guard the checkpoint-path invariants above.
+  hybrid-backbone and `Sam3` builds and all six nano LibreYOLO26 configurations.
+- [LibreYOLO26 verification](libreyolo26/EGM.md#verification) covers all 30 presets and the upstream reference fixtures.
 - `tests/vision/test_weight_init.py` checks every convolutional and hybrid family's random init statistically against
   its reference, and `tests/vision/test_models.py::test_deq_readout_reproduces_the_forward_in_the_callers_mode` and
   `::test_dense_stage_dropout_drops_the_pooled_normed_features_before_the_head` pin the DEQ readout and the ConvNeXt and

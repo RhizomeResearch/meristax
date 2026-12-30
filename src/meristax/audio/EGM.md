@@ -11,7 +11,8 @@ shared WAV/resampling primitives live in `meristax.audio.io`, and models and lay
 
 - `AudioPreprocessingSpec` \[io.py:AudioPreprocessingSpec\]: frozen, slotted dataclass recording the full upstream
   preprocessing contract (checkpoint and revision, sample rate, resampler, Kaldi fbank options, normalization, crop/pad
-  policy).
+  policy). `to_dict()` and `from_dict()` exchange the versioned `ast-v1` checkpoint contract with Xylax. `fingerprint()`
+  includes the extractor settings, revision and resampling policy.
 - `get_ast_preprocessing_spec(variant) -> AudioPreprocessingSpec` \[io.py:get_ast_preprocessing_spec\]: returns the
   pinned spec for `ast_base_patch16_audioset_10_10_0_4593` or `ast_base_patch16_speechcommands_v2_10_10_0_9812`
   [io.py:\_AST_PREPROCESSING_SPECS]; any other name raises `ValueError`.

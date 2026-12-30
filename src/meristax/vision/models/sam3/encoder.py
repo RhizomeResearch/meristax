@@ -9,15 +9,11 @@ import jax.random as jr
 from einops import rearrange
 from jaxtyping import Array, Float, PRNGKeyArray
 
-from meristax.core._prng import fold_in_for_mode, split_optional_key
-from meristax.core.layers.attention import CrossAttention
-from meristax.core.layers.ffn import Mlp
+from meristax.core._prng import split_optional_key
 from meristax.core.layers.norm import layer_norm
-from meristax.core.layers.rotary import RotaryFactors
-from meristax.core.layers.weight_init import init_weights
-from meristax.vision.layers.convolution import upsample_twofold
-from meristax.vision.layers.posemb import VisionRoPE
-from meristax.vision.models.sam3._reference_init import conv_transpose, trunc_normal
+from meristax.vision.layers.pyramid import FeaturePyramid
+from meristax.vision.layers.transformer import ViTDetBlock
+from meristax.vision.models.sam3._reference_init import trunc_normal
 
 
 class ImageFeatures(eqx.Module):
@@ -26,117 +22,6 @@ class ImageFeatures(eqx.Module):
     detector: tuple[jax.Array, jax.Array, jax.Array]
     interactive: tuple[jax.Array, jax.Array, jax.Array]
     propagation: tuple[jax.Array, jax.Array, jax.Array]
-
-
-class ViTDetBlock(eqx.Module):
-    """Pre-norm transformer block that attends globally or within square windows.
-
-    The block partitions its own windows and computes its own RoPE grid, so that
-    every block sits in one flat list and global and windowed blocks can use
-    different grids.
-    """
-
-    norm1: eqx.nn.LayerNorm
-    attn: CrossAttention
-    norm2: eqx.nn.LayerNorm
-    mlp: Mlp
-    rope: VisionRoPE
-    window_size: int = eqx.field(static=True)
-
-    def __init__(
-        self,
-        dim: int,
-        num_heads: int,
-        mlp_features: int,
-        *,
-        key: PRNGKeyArray,
-        window_size: int,
-        rope_grid: int,
-    ):
-        key_attn, key_mlp = jr.split(key)
-        self.norm1 = eqx.nn.LayerNorm(dim)
-        # ViT._init_weights (vitdet.py lines 950 and 959-963).
-        self.attn = init_weights(
-            CrossAttention(dim, num_heads, key=key_attn), "timm", key=key_attn
-        )
-        self.norm2 = eqx.nn.LayerNorm(dim)
-        self.mlp = Mlp(
-            dim,
-            hidden_dim=mlp_features,
-            act_layer="exactgelu",
-            weight_init="timm",
-            key=key_mlp,
-        )
-        self.rope = VisionRoPE(
-            "mode",
-            dim=dim,
-            num_heads=num_heads,
-            freqs_for="lang",
-            theta=10000,
-            pt_seq_len=rope_grid,
-        )
-        self.window_size = window_size
-
-    def _forward(
-        self,
-        x: Float[Array, "tokens dim"],
-        rotary: RotaryFactors,
-        *,
-        key: PRNGKeyArray | None,
-        inference: bool,
-    ) -> Float[Array, "tokens dim"]:
-        key_attn, key_mlp = split_optional_key(key, 2, inference=inference)
-        normed = layer_norm(self.norm1, x)
-        x = x + self.attn(
-            normed,
-            normed,
-            rotary=rotary,
-            key_rotary=rotary,
-            key=key_attn,
-            inference=inference,
-        )
-        return x + self.mlp(layer_norm(self.norm2, x), key_mlp, inference=inference)
-
-    def __call__(
-        self,
-        x: Float[Array, "dim grid grid"],
-        *,
-        key: PRNGKeyArray | None = None,
-        inference: bool = True,
-    ) -> Float[Array, "dim grid grid"]:
-        dim, grid, _ = x.shape
-        if self.window_size == 0:
-            rotary = self.rope.width_first_factors(grid)
-            out = self._forward(
-                rearrange(x, "c h w -> (h w) c"),
-                rotary,
-                key=key,
-                inference=inference,
-            )
-            return jnp.moveaxis(out.reshape(grid, grid, dim), -1, 0)
-
-        rotary = self.rope.width_first_factors(self.window_size)
-        tokens = rearrange(
-            x,
-            "c (m h) (n w) -> (m n) (h w) c",
-            h=self.window_size,
-            w=self.window_size,
-        )
-
-        def one_window(window: jax.Array, index: jax.Array) -> jax.Array:
-            # Each window draws its own dropout masks.
-            window_key = fold_in_for_mode(key, index, inference=inference)
-            return self._forward(window, rotary, key=window_key, inference=inference)
-
-        out = jax.vmap(one_window)(tokens, jnp.arange(tokens.shape[0]))
-        return rearrange(
-            out,
-            "(m n) (h w) c -> c (m h) (n w)",
-            m=grid // self.window_size,
-            n=grid // self.window_size,
-            h=self.window_size,
-            w=self.window_size,
-        )
 
 
 class ViTDetTrunk(eqx.Module):
@@ -224,64 +109,6 @@ class ViTDetTrunk(eqx.Module):
             run = eqx.filter_checkpoint(block) if checkpoint else block
             out = run(out, key=block_key, inference=inference)
         return out
-
-
-class PyramidLevel(eqx.Module):
-    """One output level of a simple feature pyramid."""
-
-    upsample: tuple[eqx.nn.ConvTranspose2d, ...]
-    proj: eqx.nn.Conv2d
-    conv: eqx.nn.Conv2d
-
-    def __init__(
-        self,
-        in_channels: int,
-        out_channels: int,
-        scale: int,
-        *,
-        key: PRNGKeyArray,
-    ):
-        num_upsample = {4: 2, 2: 1, 1: 0}[scale]
-        key_proj, key_conv, *key_up = jr.split(key, 2 + num_upsample)
-        widths = [in_channels // 2**i for i in range(num_upsample + 1)]
-        self.upsample = tuple(
-            conv_transpose(
-                eqx.nn.ConvTranspose2d(width_in, width_out, 2, stride=2, key=subkey),
-                key=subkey,
-            )
-            for width_in, width_out, subkey in zip(widths[:-1], widths[1:], key_up)
-        )
-        self.proj = eqx.nn.Conv2d(widths[-1], out_channels, 1, key=key_proj)
-        self.conv = eqx.nn.Conv2d(
-            out_channels, out_channels, 3, padding=1, key=key_conv
-        )
-
-    def __call__(self, x: Float[Array, "channels grid grid"]) -> jax.Array:
-        for index, conv in enumerate(self.upsample):
-            if index > 0:
-                x = jax.nn.gelu(x, approximate=False)
-            x = upsample_twofold(conv, x)
-        return self.conv(self.proj(x))
-
-
-class FeaturePyramid(eqx.Module):
-    """Simple feature pyramid at scale factors 4, 2 and 1 of the trunk's map."""
-
-    levels: tuple[PyramidLevel, PyramidLevel, PyramidLevel]
-
-    def __init__(self, in_channels: int, out_channels: int, *, key: PRNGKeyArray):
-        key4, key2, key1 = jr.split(key, 3)
-        self.levels = (
-            PyramidLevel(in_channels, out_channels, 4, key=key4),
-            PyramidLevel(in_channels, out_channels, 2, key=key2),
-            PyramidLevel(in_channels, out_channels, 1, key=key1),
-        )
-
-    def __call__(
-        self, x: Float[Array, "channels grid grid"]
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        high, middle, low = self.levels
-        return high(x), middle(x), low(x)
 
 
 class TriNeck(eqx.Module):

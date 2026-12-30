@@ -28,6 +28,7 @@ from meristax.vision.models import (
     EoMT,
     FasterViT,
     IFormer,
+    LibreYOLO26,
     LowFormer,
     Mlla,
     MobileNetv3,
@@ -874,6 +875,12 @@ def _build_embeddinggemma2_audio_tower(key: jax.Array) -> ModelInvocation:
     )
 
 
+def _build_libreyolo26(key: jax.Array) -> ModelInvocation:
+    init, data = _keys(key)
+    model = eqx.filter_jit(LibreYOLO26)(task="cls", num_classes=3, key=init)
+    return _spatial_invocation(model, jr.normal(data, (3, 32, 32)), key=key)
+
+
 MODEL_CASES = (
     ModelCase("audio", "ast", _build_ast),
     ModelCase("language", "text_transformer_encoder", _build_text_transformer),
@@ -907,6 +914,7 @@ MODEL_CASES = (
         "embeddinggemma2_audio_tower",
         _build_embeddinggemma2_audio_tower,
     ),
+    ModelCase("vision", "libreyolo26", _build_libreyolo26),
 )
 
 

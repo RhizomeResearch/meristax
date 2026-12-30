@@ -4,6 +4,24 @@ These supplemental checks use the setup in the [guide](../../how-to/sam3.md). Ru
 documented in [testing](../testing.md). Hardware, publication and external exporter procedures require separate
 qualification.
 
+## GPU checks
+
+With the [reference cache](../testing.md) populated, run the full-weight image and video suite, the small reference
+model and the attention checks separately. The attention tests exercise both cuDNN and XLA.
+
+```bash
+export JAX_PLATFORMS=cuda,cpu JAX_DEFAULT_MATMUL_PRECISION=highest
+export MERISTAX_REQUIRE_REFERENCE_CACHE=1
+python -m pytest -o addopts="" -q tests/vision/test_sam3_reference.py
+python -m pytest -o addopts="" -q tests/vision/test_sam3_tiny_reference.py
+python -m pytest -o addopts="" -q tests/core/test_attention.py tests/vision/test_sam3.py \
+  tests/vision/test_sam3_tracker.py -k 'cudnn or packed_cross_attention'
+```
+
+On an H100 80 GB with JAX 0.11.2 and CUDA 13, all seven full-weight checks, 25 small reference checks and 11 attention
+checks passed. The full-weight checks include FP32 and bfloat16 detections plus checks on video tracking decisions and
+masks.
+
 ## Finding every instance of a concept
 
 ```python docs-test:network docs-test:requires=PIL,tokenizers

@@ -32,6 +32,7 @@ from meristax.vision.layers.attention import (
     RFAttention,
     RFAttentionBlock,
     SHMABlock,
+    SkeletonAttention,
     WindowedAttention,
     get_attn,
     get_attn_block,
@@ -692,3 +693,13 @@ def test_attention_takes_bfloat16_logits_in_float32(readout):
 
     assert out.dtype == jnp.bfloat16
     assert jnp.allclose(out.astype(jnp.float32), expected, rtol=0, atol=1e-2)
+
+
+def test_skeleton_attention_keeps_people_independent_for_custom_skeletons():
+    layer = SkeletonAttention(dim=8, num_keypoints=5, key=KEY)
+    people = jr.normal(KEY, (3, 5, 8))
+    out = layer(people)
+    assert out.shape == people.shape
+    np.testing.assert_allclose(out, jax.vmap(layer)(people), atol=1e-6)
+    zeros = jnp.zeros_like(people)
+    assert jnp.isfinite(jax.grad(lambda x: layer(x).sum())(zeros)).all()

@@ -406,20 +406,22 @@ The test suite (`tests/interop/test_onnx_export.py` and `tests/interop/test_onnx
 of every registered model family through `mxt.extract_features`, batched with `jax.vmap`, and checks ONNX Runtime
 outputs against JAX:
 
-| Modality    | Families                                                                                                                                                                |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Vision      | `vit`, `convnext`, `deq`, `attnet`, `fastervit`, `iformer`, `lowformer`, `mlla`, `mobilenetv3`, `partialformer`, `reduceformer`, `shvit`, `vssd`, `eomt`, `pmt`, `sam3` |
-| Language    | `text_transformer_encoder`, `causal_text_transformer`                                                                                                                   |
-| Audio       | `ast`                                                                                                                                                                   |
-| Multimodal  | `embeddinggemma2`, `embeddinggemma2_vision_tower`, `embeddinggemma2_audio_tower`                                                                                        |
-| Tabular     | `tabpfn`                                                                                                                                                                |
-| Time series | `t0`                                                                                                                                                                    |
+| Modality    | Families                                                                                                                                                                               |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Vision      | `vit`, `convnext`, `deq`, `attnet`, `fastervit`, `iformer`, `lowformer`, `mlla`, `mobilenetv3`, `partialformer`, `reduceformer`, `shvit`, `vssd`, `eomt`, `pmt`, `sam3`, `libreyolo26` |
+| Language    | `text_transformer_encoder`, `causal_text_transformer`                                                                                                                                  |
+| Audio       | `ast`                                                                                                                                                                                  |
+| Multimodal  | `embeddinggemma2`, `embeddinggemma2_vision_tower`, `embeddinggemma2_audio_tower`                                                                                                       |
+| Tabular     | `tabpfn`                                                                                                                                                                               |
+| Time series | `t0`                                                                                                                                                                                   |
 
 MLLA, batched PartialFormer, SAM 3.1, and the `RoPE` and Swin position-embedding tables need jax2onnx 0.19.0 or newer;
 earlier releases fail inside jax2onnx ([enpasos/jax2onnx#291](https://github.com/enpasos/jax2onnx/issues/291)).
 
 Limits to keep in mind:
 
+- The [LibreYOLO26](detection.md) case exports the pooled HGNetV2 features of a nano classifier. Its parity check does
+  not cover task heads, non-maximum suppression or mask reconstruction.
 - The tests cover feature endpoints, not segmentation predictions: EoMT's joint tokens with masked attention off and
   PMT's frozen encoder features. Masked attention draws random masks and needs a key, so to export class and mask logits
   use a mask-free model (`masked_attention=False`, or `mask_free_eomt` / `mask_free_pmt` after training; see

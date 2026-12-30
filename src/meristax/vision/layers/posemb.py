@@ -9,14 +9,17 @@ import numpy as np
 from einops import rearrange
 from jaxtyping import Array, Float, Integer, PRNGKeyArray
 
-from meristax.core._prng import default_key_for_mode, split_for_mode
+from meristax.core._prng import default_key_for_mode, site_key, split_for_mode
+from meristax.core._quantize import is_quantized_weight, logical_weight_dtype
 from meristax.core.layers._apply import _apply_layers
 from meristax.core.layers._registry import make_get, make_register
+from meristax.core.layers.ffn import LinearStack
 from meristax.core.layers.rotary import (
     RotaryFactors,
     apply_rotary,
     insert_rotary_identity,
 )
+from meristax.core.parameters import buffer
 from meristax.core.paths import static_table as _static_table
 from meristax.vision.layers.convolution import SingleConvBlock
 
@@ -1790,3 +1793,94 @@ class PosCNN2D(eqx.Module):
             return x + x1
         else:
             return x1
+
+
+class ImagePositionEncoding(eqx.Module):
+    """Fourier position encoding of a square image feature grid."""
+
+    fourier_matrix: Float[Array, "2 fourier"] = buffer()
+    grid: int = eqx.field(static=True)
+    image_size: int = eqx.field(static=True)
+
+    def __init__(self, dim: int, grid: int, image_size: int, *, key: PRNGKeyArray):
+        self.fourier_matrix = jr.normal(key, (2, dim // 2))
+        self.grid = grid
+        self.image_size = image_size
+
+    def __call__(self, dtype: jnp.dtype) -> Float[Array, "dim grid grid"]:
+        return dense_fourier_encoding(self.fourier_matrix, self.grid, dtype)
+
+
+_BOX_BIAS_SCALE = 8.0
+
+
+def _parameter_dtype(module: eqx.Module) -> jnp.dtype:
+    """Return the dtype of *module*'s first floating-point parameter.
+
+    For a linear layer that is its weight, also once a fine-tuning wrapper,
+    which has no ``weight`` of its own, holds the layer as its first field.
+    """
+    leaves = jax.tree_util.tree_leaves(module, is_leaf=is_quantized_weight)
+    matching = [
+        leaf
+        for leaf in leaves
+        if is_quantized_weight(leaf) or eqx.is_inexact_array(leaf)
+    ]
+    return logical_weight_dtype(matching[0])
+
+
+class BoxRelativeBias(eqx.Module):
+    """Per-head attention bias from each cell's offset to the box edges.
+
+    Offsets to the two edges along an axis go through a signed log scale and a
+    small network per axis; the bias of a cell is the sum of both axes.
+    """
+
+    embed_x: LinearStack
+    embed_y: LinearStack
+
+    def __init__(self, dim: int, num_heads: int, *, key: PRNGKeyArray):
+        key_x, key_y = jr.split(key)
+        self.embed_x = LinearStack(2, dim, num_heads, 2, key=key_x)
+        self.embed_y = LinearStack(2, dim, num_heads, 2, key=key_y)
+
+    def __call__(
+        self,
+        boxes: Float[Array, "queries 4"],
+        grid: int,
+        *,
+        key: PRNGKeyArray | None = None,
+        inference: bool = True,
+    ) -> Float[Array, "heads queries keys"]:
+        with jax.ensure_compile_time_eval():
+            cells = jnp.arange(grid, dtype=jnp.float32) / grid
+
+        def log_scaled(delta: jax.Array) -> jax.Array:
+            scaled = delta * _BOX_BIAS_SCALE
+            return jnp.sign(scaled) * jnp.log2(jnp.abs(scaled) + 1.0) / 3.0
+
+        boxes = boxes.astype(jnp.float32)
+        half = boxes[:, 2:] / 2.0
+        x_edges = jnp.stack(
+            (boxes[:, 0] - half[:, 0], boxes[:, 0] + half[:, 0]), axis=-1
+        )
+        y_edges = jnp.stack(
+            (boxes[:, 1] - half[:, 1], boxes[:, 1] + half[:, 1]), axis=-1
+        )
+        offsets_x = log_scaled(cells[None, :, None] - x_edges[:, None, :])
+        offsets_y = log_scaled(cells[None, :, None] - y_edges[:, None, :])
+        bias_x = self.embed_x(
+            offsets_x.astype(_parameter_dtype(self.embed_x.layers[0])),
+            key=site_key(key, 0, inference=inference),
+            inference=inference,
+        )
+        bias_y = self.embed_y(
+            offsets_y.astype(_parameter_dtype(self.embed_y.layers[0])),
+            key=site_key(key, 1, inference=inference),
+            inference=inference,
+        )
+        bias = bias_y[:, :, None, :] + bias_x[:, None, :, :]
+        queries, _, _, heads = bias.shape
+        return jnp.moveaxis(bias.reshape(queries, grid * grid, heads), -1, 0).astype(
+            jnp.float32
+        )

@@ -150,6 +150,16 @@ their preprocessing contract is not pinned; feed them spectrograms you compute y
 dependency choice, and measured parity are documented in
 [AST waveform preprocessing](../concepts/audio-preprocessing.md).
 
+## Prepare AST batches
+
+The standalone spec round-trips through `to_dict()` and `AudioPreprocessingSpec.from_dict()`. Use `fingerprint()` to
+verify the contract when a worker starts.
+
+With Xylax and its `acoustic` extra, pass `spec.to_dict()` to `xylax.acoustic.from_ast_preprocessing_spec`. Pass the
+returned preset to `xylax.load`. Decoded records use time-first `waveform`, `sample_rate` and `label`. The device batch
+contains `features` shaped `(batch, frames, 128)`, ready for `jax.vmap`. Each checkpoint uses its own frame count and
+normalization. For the original AST training recipes, use Xylax's named presets instead.
+
 ## Classify a clip end to end
 
 Preprocess the waveform with the spec that matches the checkpoint, then call the model:

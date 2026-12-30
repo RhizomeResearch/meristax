@@ -22,6 +22,23 @@ class PretrainedPathCase:
 
 
 PRETRAINED_PATH_CASES = (
+    *(
+        PretrainedPathCase(
+            "libreyolo26",
+            task,
+            key,
+            getattr(vision_models, key),
+            f"{key}_reference.npz",
+        )
+        for task, key in (
+            ("det", "libreyolo26_n"),
+            ("seg", "libreyolo26_n_seg"),
+            ("pose", "libreyolo26_n_pose"),
+            ("obb", "libreyolo26_n_obb"),
+            ("cls", "libreyolo26_n_cls"),
+            ("obj365", "libreyolo26_n_obj365"),
+        )
+    ),
     PretrainedPathCase(
         "ast",
         "huggingface-spectrogram",
@@ -173,6 +190,7 @@ PRETRAINED_FAMILY_PREFIXES = {
     "dinov3": "dinov3_",
     "embeddinggemma2": "embeddinggemma2_",
     "eupe": "eupe_",
+    "libreyolo26": "libreyolo26_",
     "lingbot": "lingbot_",
     "sam31": "sam31_",
     "siglip2": "siglip2_",

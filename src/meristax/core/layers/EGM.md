@@ -118,6 +118,10 @@ names that are not re-exported there.
     queries and `key_rotary` the projected keys, each unscaled. `key_mask` uses `True` for keys to attend to and `bias`
     is an additive logit bias; both broadcast to `(heads, query, key)`. It has no dropout; `key` and `inference` go to
     the four projections and reach only those replaced by layers that need them.
+  - `attend_packed(queries, keys, values, key_length, *, chunk_size, ...)` takes already projected queries and keys of
+    width `internal_dim` and unprojected values of width `kv_dim`. Only the first `key_length` keys are valid. XLA uses
+    `chunked_attention` with a broadcast prefix mask and cuDNN consumes the scalar count. The method shares RoPE, value
+    and output projection sites with `__call__`.
 - `[attention.py:_unfused_dot_product_attention]` serves `Attention`, `CrossAttention` and `PrefixAttention` on XLA.
   With `act_quant` enabled, it quantizes q/k/v before the products and probabilities after softmax and before dropout.
   When present, query validity selects q observations and key validity selects k/v observations. Probability observers
@@ -204,6 +208,8 @@ Not re-exported from `meristax.core.layers.__all__`; import from `meristax.core.
   It draws the Equinox `Linear` only for `default`, and for `torch_mha` outside the `qkv` role, the only cases where
   `init_linear` keeps any of its leaves; otherwise it builds an `eqx.filter_eval_shape` `Linear` and skips that draw.
   `Attention` (qkv, proj) and `Mlp`/`SwiGlu`/`SwiGluFused` build their linears with it.
+- `[weight_init.py:init_conv_transpose]` redraws a transposed convolution's weights and optional bias with PyTorch's
+  uniform bound based on output channels per group times the kernel volume.
 - `[weight_init.py:init_conv]`: takes `Conv` or `ConvTranspose`; `trunc_normal` redraws either, `jax` (`lecun_normal`)
   and `torchvision_mobilenet` redraw `Conv` only, each with a zero bias; the other schemes keep the default draw.
   Equinox's `ConvTranspose` draw bounds by `in_channels / groups` where PyTorch uses `out_channels / groups`, so a port

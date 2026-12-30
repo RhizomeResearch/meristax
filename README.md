@@ -21,6 +21,9 @@ belongs to its rights holders and is not covered by Meristax's licenses.*
   `jax.vmap`, compile with `jax.jit`, and run most models' inference without PRNG keys.
 - **Pretrained weights across modalities.** DINOv2, DINOv3, SigLIP2, TIPS, EUPE, LingBot, ConvNeXt, SAM 3.1, AST,
   TabPFN-3, and T0, downloaded on demand with pinned digests ([pretrained models](docs/reference/pretrained.md)).
+- **Object detection.** [LibreYOLO26](docs/how-to/detection.md) includes all five sizes, pretrained detectors for COCO
+  and Objects365, instance masks, human pose, rotated boxes and ImageNet classification. Resolve standalone image inputs
+  by variant or use the [Xylax batch workflow](docs/how-to/detection.md#prepare-batches-with-xylax).
 - **Segmentation.** EoMT and PMT mask transformers, query-segmentation losses, and SAM 3.1 concept segmentation,
   interactive prompts, and video tracking ([segmentation](docs/how-to/segmentation.md), [SAM 3.1](docs/how-to/sam3.md)).
 - **Quantization and low-precision hardware compute (FP8, MXFP8, NVFP4, PTQ, QAT, QLoRA/QDoRA).** Native FP8, MXFP8, and
@@ -48,6 +51,7 @@ belongs to its rights holders and is not covered by Meristax's licenses.*
 | Modality     | Architectures                                                                                                                                                                              | Pretrained weights                                     | Guide                                                                       |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------ | --------------------------------------------------------------------------- |
 | Vision       | ViT (DINOv2, DINOv3, SigLIP2, TIPS, EUPE, LingBot, ViT-5), ConvNeXt / ConvNeXt V2, FasterViT, IFormer, LowFormer, MLLA, VSSD, SHViT, ReduceFormer, PartialFormer, AttNet, MobileNetV3, DEQ | DINOv2, DINOv3, SigLIP2, TIPS, EUPE, LingBot, ConvNeXt | [Vision](docs/how-to/vision.md)                                             |
+| Detection    | LibreYOLO26                                                                                                                                                                                | All 30 task and size combinations                      | [Object detection](docs/how-to/detection.md)                                |
 | Segmentation | EoMT, PMT, SAM 3.1                                                                                                                                                                         | SAM 3.1                                                | [Segmentation](docs/how-to/segmentation.md), [SAM 3.1](docs/how-to/sam3.md) |
 | Language     | Text transformer encoders, causal text transformer, SentencePiece and CLIP BPE tokenizers                                                                                                  | TIPS text towers, SAM 3.1 text encoder                 | [Language](docs/how-to/language.md)                                         |
 | Audio        | Audio Spectrogram Transformer (AST)                                                                                                                                                        | AudioSet, Speech Commands V2                           | [Audio](docs/how-to/audio.md)                                               |

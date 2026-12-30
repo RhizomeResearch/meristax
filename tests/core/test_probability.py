@@ -9,6 +9,7 @@ import pytest
 
 from meristax.core.ops import (
     inverse_sigmoid,
+    joint_logit,
     log_softmax,
     softmax,
     softmax_cross_entropy_with_integer_labels,
@@ -278,3 +279,14 @@ def test_inverse_sigmoid_clamps_the_logit_and_stays_finite():
     np.testing.assert_allclose(logits[1], logits[0], atol=1e-3)
     np.testing.assert_allclose(logits[3], 0.0, atol=1e-6)
     np.testing.assert_allclose(jax.nn.sigmoid(logits[2]), 0.25, rtol=1e-3)
+
+
+def test_joint_logit_equals_the_product_of_probabilities():
+    class_logit = jnp.asarray([-2.0, 0.0, 3.0])
+    presence = jnp.asarray([1.5, -1.0, 2.0])
+    probability = jax.nn.sigmoid(class_logit) * jax.nn.sigmoid(presence)
+    expected = jnp.log(probability) - jnp.log1p(-probability)
+    assert jnp.allclose(joint_logit(class_logit, presence), expected, rtol=1e-5)
+
+    extreme = joint_logit(jnp.asarray([12.0, -12.0]), jnp.asarray([200.0, -200.0]))
+    assert jnp.all(jnp.isfinite(extreme))

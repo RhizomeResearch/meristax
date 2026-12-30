@@ -10,7 +10,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-from jax import lax
 
 from meristax.core._prng import site_key, split_for_mode
 from meristax.core.layers._apply import _apply_linear
@@ -18,6 +17,7 @@ from meristax.core.layers.attention import Attention, AttentionBlock
 from meristax.core.layers.rotary import RotaryFactors, insert_rotary_identity
 from meristax.core.parameters import tagged
 from meristax.utils import nearest_power_of_2_divisor
+from meristax.vision.layers.batch_norm import ChannelBatchNorm
 from meristax.vision.layers.posemb import VisionRoPE
 from meristax.vision.models.eomt import (
     MaskEmbedding,
@@ -185,7 +185,7 @@ def anneal_pmt_mask_state(
     )
 
 
-class ReferenceBatchNorm(eqx.nn.StatefulLayer):
+class ReferenceBatchNorm(ChannelBatchNorm):
     """Padding-aware counterpart of the author's lateral SyncBatchNorm.
 
     Call over one image inside ``jax.vmap(..., axis_name="pmt_batch")`` in
@@ -196,15 +196,6 @@ class ReferenceBatchNorm(eqx.nn.StatefulLayer):
     batch with no valid observations returns zeros and leaves state unchanged.
     """
 
-    weight: jax.Array
-    bias: jax.Array
-    mean_index: eqx.nn.StateIndex
-    variance_index: eqx.nn.StateIndex
-    count_index: eqx.nn.StateIndex
-    eps: float = eqx.field(static=True)
-    momentum: float = eqx.field(static=True)
-    axis_name: str | tuple[str, ...] = eqx.field(static=True)
-
     def __init__(
         self,
         dim: int,
@@ -213,89 +204,7 @@ class ReferenceBatchNorm(eqx.nn.StatefulLayer):
         momentum: float = 0.1,
         axis_name: str | tuple[str, ...] = "pmt_batch",
     ):
-        if dim <= 0 or eps <= 0 or not 0 < momentum <= 1:
-            raise ValueError("Invalid reference BatchNorm dimensions or options.")
-        self.weight = jnp.ones((dim,), dtype=jnp.float32)
-        self.bias = jnp.zeros((dim,), dtype=jnp.float32)
-        self.mean_index = eqx.nn.StateIndex(jnp.zeros((dim,), dtype=jnp.float32))
-        self.variance_index = eqx.nn.StateIndex(jnp.ones((dim,), dtype=jnp.float32))
-        self.count_index = eqx.nn.StateIndex(jnp.asarray(0, dtype=jnp.int32))
-        self.eps = eps
-        self.momentum = momentum
-        names = (axis_name,) if isinstance(axis_name, str) else axis_name
-        if (
-            not isinstance(names, tuple)
-            or not names
-            or any(not isinstance(name, str) or not name for name in names)
-            or len(set(names)) != len(names)
-        ):
-            raise ValueError(
-                "BatchNorm axis_name requires nonempty distinct axis names."
-            )
-        self.axis_name = axis_name
-
-    def __call__(
-        self,
-        x: jax.Array,
-        state: eqx.nn.State,
-        *,
-        inference: bool,
-        example_valid: bool | jax.Array = True,
-    ) -> tuple[jax.Array, eqx.nn.State]:
-        if x.ndim != 2 or x.shape[0] != self.weight.shape[0]:
-            raise ValueError("Reference BatchNorm expects (channels, tokens).")
-        valid = jnp.asarray(example_valid)
-        if valid.shape != () or valid.dtype != jnp.bool_:
-            raise ValueError("BatchNorm example_valid must be a boolean scalar.")
-        value = jnp.where(valid, x, 0).astype(jnp.float32)
-        if inference:
-            mean = state.get(self.mean_index)
-            variance = state.get(self.variance_index)
-        else:
-            local_sum = jnp.sum(value, axis=1)
-            if example_valid is True:
-                observations = x.shape[1] * lax.axis_size(self.axis_name)
-                if observations < 2:
-                    raise ValueError("BatchNorm requires at least two observations.")
-                count = jnp.asarray(observations, dtype=jnp.float32)
-                total = lax.psum(local_sum, self.axis_name)
-            else:
-                count, total = lax.psum(
-                    (valid.astype(jnp.float32) * x.shape[1], local_sum), self.axis_name
-                )
-                count = eqx.error_if(
-                    count,
-                    count == 1,
-                    "BatchNorm requires at least two valid observations.",
-                )
-            denominator = jnp.maximum(count, 1)
-            mean = total / denominator
-            centered = jnp.where(valid, value - mean[:, None], 0)
-            variance = (
-                lax.psum(jnp.sum(jnp.square(centered), axis=1), self.axis_name)
-                / denominator
-            )
-            unbiased = variance * count / jnp.maximum(count - 1, 1)
-            old_mean = state.get(self.mean_index)
-            old_variance = state.get(self.variance_index)
-            mean_update = (1 - self.momentum) * old_mean + self.momentum * mean
-            variance_update = (
-                1 - self.momentum
-            ) * old_variance + self.momentum * unbiased
-            state = state.set(
-                self.mean_index, jnp.where(count > 0, mean_update, old_mean)
-            )
-            state = state.set(
-                self.variance_index, jnp.where(count > 0, variance_update, old_variance)
-            )
-            state = state.set(
-                self.count_index,
-                state.get(self.count_index) + (count > 0).astype(jnp.int32),
-            )
-        normalized = (value - mean[:, None]) * lax.rsqrt(variance[:, None] + self.eps)
-        return jnp.where(
-            valid, normalized * self.weight[:, None] + self.bias[:, None], 0
-        ).astype(x.dtype), state
+        super().__init__(dim, eps=eps, momentum=momentum, axis_name=axis_name)
 
 
 class PMDAttention(Attention):

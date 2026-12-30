@@ -4,12 +4,46 @@
 
 Vision-specific Equinox layers: attention variants and attention blocks, convolution blocks, patch embeddings, stems and
 downsamplers, positional embeddings (learned, Swin MLP, RoPE, depthwise-conv), squeeze-and-excitation, and Haar wavelet
-downsampling. Each family owns a name-keyed registry so models can name layers by string. `get_layer` resolves a name
+downsampling. Models construct channel BatchNorm layers directly. For registered families, `get_layer` resolves a name
 across the vision registries and the shared `meristax.core.layers` registries. The package `__init__.py` also re-exports
 shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so models can import everything from
 `meristax.vision.layers`.
 
 ## Interface
+
+### Channel normalization (`batch_norm.py`)
+
+- `FrozenBatchNorm` stores running statistics as buffers and keeps affine parameters trainable. `ConvBatchNorm` pairs it
+  with a convolution and activation. `with_batch_norm_state(model, axis_name="batch")` replaces frozen norms with
+  `ChannelBatchNorm` and returns `(model, state)`. `freeze_batch_norm(model, state)` binds the latest statistics back
+  into the stateless layout. `fuse_batch_norm(model)` folds frozen convolution blocks for inference.
+- `ChannelBatchNorm` takes `(channels, tokens)` and explicit Equinox state. Training normalizes using population
+  variance and updates the running variance using Bessel's correction. The optional `token_valid` mask excludes padded
+  pose slots. With fewer than two valid tokens, that path uses running moments and leaves state unchanged. PMT uses
+  `example_valid` and the default axis `"pmt_batch"` through its `ReferenceBatchNorm` subclass.
+- `SeparableConv` applies a depthwise 3×3 convolution followed by a pointwise convolution, each with BatchNorm and SiLU.
+  `make_conv3x3` selects this block or a dense `ConvBatchNorm`. These layers accept an optional `BatchNormCall`.
+  Construct it inside one forward pass and return its final `state` when training. Omit it for inference with frozen
+  statistics.
+
+### Feature pyramids and dense prediction
+
+These classes are direct imports from `meristax.vision.layers`. Their signatures include feature tuples, positions or
+normalization state specific to each operation.
+
+- `[pyramid.py:CSPStage]` concatenates the two branches and all intermediate bottlenecks. `SPPF` adds a residual around
+  three successive 5×5 max pools and their projections. `CSPPAFPN` combines them with `PartialAttention` in a
+  bidirectional pyramid. Pass three CHW maps ordered from high to low resolution with consecutive 2× scales.
+- `[pyramid.py:FeaturePyramid]` takes one CHW trunk map and returns three independent `PyramidLevel` maps at 4×, 2× and
+  1× resolution.
+- `[attention.py:PartialAttention]` uses four heads on half the channels. `SkeletonAttention` uses gated squared-ReLU
+  attention over the penultimate axis of `(..., num_keypoints, dim)`.
+- `[segmentation.py:PrototypeHead]` combines a high-resolution map with three pyramid levels and runs its
+  `AuxiliaryHead` only during training. `PixelStage` refines a feature map with convolution, GroupNorm and ReLU.
+  `MaskUpsampler.project` projects two high-resolution skip maps for reuse across decoder calls.
+- `[transformer.py:ViTDetBlock]` partitions a square grid for windowed attention or uses global attention at window size
+  zero. `TwoWayTransformer` stacks `TwoWayBlock` updates between masked prompt tokens and image tokens.
+  `[posemb.py:ImagePositionEncoding]` supplies Fourier features and `BoxRelativeBias` builds per-head edge biases.
 
 ### Registries and resolution
 
@@ -31,10 +65,10 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
   `get_ffn`, `register_ffn`, `get_mixer`, `register_mixer`, `get_norm`, `register_norm`, `DropPath`, `DropPathAdd`,
   `Mlp`, `SwiGlu`, `SwiGluFused`, `DINOHead`, `WeightNormLinear`, `BlockChunk`, `Residual`, `WindowedSequence`,
   `Mamba2Mixer`, `DyT`, `LayerNorm2d`, `LayerScale`, `RMSNorm2d`, and `RMSNormGated`. It holds no `_*_REGISTRY` dict.
-  Convolution classes, `get_conv`, `register_conv`, `update_ghostnet`, `finalize_ghostnet`, `upsample_twofold`,
-  `MaskedKeyAttention`, `ConvNeXtOverlapStem`, the Haar functions, and the position-encoding functions
-  `sine_coordinates`, `sine_position_encoding`, `fourier_encoding`, and `dense_fourier_encoding` are not re-exported;
-  import them from their module or resolve registered classes by name. `[__init__.py:__all__]`
+  Classes from `convolution.py`, `get_conv`, `register_conv`, `update_ghostnet`, `finalize_ghostnet`,
+  `upsample_twofold`, `MaskedKeyAttention`, `ConvNeXtOverlapStem`, the Haar functions, and the position-encoding
+  functions `sine_coordinates`, `sine_position_encoding`, `fourier_encoding`, and `dense_fourier_encoding` are not
+  re-exported; import them from their module or resolve registered classes by name. `[__init__.py:__all__]`
 
 ### Attention (`attention.py`)
 
@@ -350,19 +384,23 @@ shared core layers (activation, dropout, FFN, generic, Mamba mixer, norm) so mod
 
 ## Side Effects
 
-- Importing each module mutates its module-global registry through the `@register_*` decorators; registering an existing
-  name again without `force=True` raises. `[attention.py:_ATTN_REGISTRY]`, `[convolution.py:_CONV_REGISTRY]`,
+- Importing a registry module mutates its module-global registry through the `@register_*` decorators. Registering an
+  existing name again without `force=True` raises. `[attention.py:_ATTN_REGISTRY]`, `[convolution.py:_CONV_REGISTRY]`,
   `[posemb.py:_POSEMB_REGISTRY]`, `[patch.py:_PATCH_REGISTRY]`, `[downsample.py:_DOWNSAMPLER_REGISTRY]`,
   `[squeeze_excite.py:_SE_REGISTRY]`, `[wavelet.py:_WAVELET_REGISTRY]`
 - Training-mode forwards consume PRNG keys for dropout, drop-path, and RoPE coordinate augmentation.
   `[attention.py:MMSA]`, `[convolution.py:ATConvBlock]`, `[posemb.py:DinoRoPE]`
 - `PosEmbMLPSwinv2D` builds gather indices with host-side Python loops at trace time when `ct_correct` is set and global
   tokens are present. `[posemb.py:PosEmbMLPSwinv2D]`
-- `update_ghostnet` and `finalize_ghostnet` return new pytrees; nothing mutates in place. No module performs file or
-  network IO or uses `eqx.nn.State`. `[convolution.py:update_ghostnet]`, `[convolution.py:finalize_ghostnet]`
+- `update_ghostnet` and `finalize_ghostnet` return new PyTrees. No layer performs file or network IO.
+  `[convolution.py:update_ghostnet]`, `[convolution.py:finalize_ghostnet]`
+- `ChannelBatchNorm` synchronizes statistics with `lax.psum` across named axes during training. `BatchNormCall` threads
+  the updated `eqx.nn.State` locally within a forward pass. Only the state crosses JAX transforms.
+  `[batch_norm.py:ChannelBatchNorm]`, `[batch_norm.py:BatchNormCall]`
 
 ## Verification
 
+- `devenv shell -- uv run pytest tests/vision/test_detection.py tests/vision/test_pmt.py tests/vision/test_pmt_reference.py -k 'batch_norm or batchnorm or sparse_normalization' -n 0 -q`
 - Run:
   `devenv shell -- uv run pytest tests/vision/test_attention.py tests/vision/test_fastervit.py tests/vision/test_shvit.py tests/vision/test_convolution.py tests/vision/test_downsample.py tests/vision/test_patch.py tests/vision/test_posemb.py tests/vision/test_naflex.py tests/vision/test_squeeze_excite.py tests/vision/test_wavelet.py tests/test_registry.py tests/core/test_generic.py tests/vision/test_eomt.py::test_scale_block_matches_its_transposed_convolution -q`
 - On CUDA, `tests/vision/test_naflex.py::TestVisionTransformerNaFlex::test_cudnn_mixed_precision_batch_with_empty_image`

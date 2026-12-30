@@ -88,6 +88,48 @@
     ],
     "model_signature": "sha256:380be4fa924b457ff3c694ba2892d80811b4e64df50f0c783305c8ca74fa4e4a"
   },
+  "libreyolo26_cls": {
+    "architecture": [
+      "libreyolo26",
+      "vision"
+    ],
+    "model_signature": "sha256:7a70ba6e8712a9d4ac969ce19a28cbf4224294a619128742c0828663ed45bfa5"
+  },
+  "libreyolo26_det": {
+    "architecture": [
+      "libreyolo26",
+      "vision"
+    ],
+    "model_signature": "sha256:6c3df46b9ad1a23d8c63d5e5eb37b07cf73b9e78e978f85ba848c1d5ed244d6c"
+  },
+  "libreyolo26_obb": {
+    "architecture": [
+      "libreyolo26",
+      "vision"
+    ],
+    "model_signature": "sha256:5a8b5fc031516802aa28bf640764dd8bccf6e378608ac685cf0b2ae8210ee74d"
+  },
+  "libreyolo26_obj365": {
+    "architecture": [
+      "libreyolo26",
+      "vision"
+    ],
+    "model_signature": "sha256:f88b2540a7ac641499766872149b391959c20654e158dbe2aaf90ee987920105"
+  },
+  "libreyolo26_pose": {
+    "architecture": [
+      "libreyolo26",
+      "vision"
+    ],
+    "model_signature": "sha256:e9c4d63dbbfea1f141208b433971e2ddfcc7e25d9d3beaef70af4e94c76f992e"
+  },
+  "libreyolo26_seg": {
+    "architecture": [
+      "libreyolo26",
+      "vision"
+    ],
+    "model_signature": "sha256:7cd0d3da0ddbb4b3565cf8433bc5664a60431c7a3e8bf63b8288914fb04b700a"
+  },
   "lowformer_b0": {
     "architecture": [
       "lowformer",

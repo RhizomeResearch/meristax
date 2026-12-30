@@ -63,6 +63,10 @@ def _vit(**overrides):
 
 
 BUILDERS = {
+    **{
+        f"libreyolo26_{task}": lambda task=task: mxvm.LibreYOLO26(task=task, key=KEY)
+        for task in ("det", "obj365", "seg", "pose", "cls", "obb")
+    },
     "vit_tiny": _vit,
     "eomt_tiny": lambda: mxvm.EoMT(
         _vit(num_classes=0, dynamic_img_size=True),

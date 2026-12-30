@@ -26,6 +26,14 @@ deterministic polyphase `sinc_interp_hann` in pure NumPy (low-pass width 6, roll
 PCM WAV channels are averaged to mono. Array amplitudes outside `[-1, 1]`, empty arrays, non-finite samples, and
 ambiguous dimensions are rejected.
 
+## Reference boundaries
+
+The [authors’ loader](https://github.com/YuanGongND/ast/blob/31088be8a3f6ef96416145c4b8d43c81f99eba7a/src/dataloader.py)
+centers the full waveform before Kaldi extraction. Xylax preserves that step in its research presets. The two pinned
+Transformers extractors remove DC per frame. The `ast-v1` contract selects that behavior and Hann-sinc resampling for
+both the standalone and batched checkpoint paths. Resampling is an explicit input policy because the feature extractors
+require 16 kHz audio. The [audio guide](../how-to/audio.md#prepare-ast-batches) covers layouts.
+
 ## Dependency decision
 
 Pure-NumPy Hann-sinc resampling and Kaldi log-power fbank (per-frame DC removal, left-replicated pre-emphasis,

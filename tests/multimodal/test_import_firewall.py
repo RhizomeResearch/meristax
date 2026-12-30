@@ -35,6 +35,7 @@ def _run_fresh_python(snippet: str) -> None:
         "import meristax.vision",
         "from meristax.vision import NaFlexImage, NaFlexPreprocessingSpec, collate_naflex, naflex_grid_size, patchify_array, preprocess_naflex",
         "import meristax.vision.naflex",
+        "from meristax.vision import ImagePreprocessingSpec, ImageTransform, PreparedImage, get_image_preprocessing_spec; get_image_preprocessing_spec('libreyolo26_n')",
     ],
 )
 def test_host_helpers_never_import_jax_or_hub_or_lignax(import_stmt: str):

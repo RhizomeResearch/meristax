@@ -9,15 +9,16 @@ snapshot as ``LICENSE`` and a ``NOTICE`` rendered from
 ``models/huggingface/NOTICE``. A dataset repository is staged as
 ``<staging>/<name>/``, laid out as the repository is.
 
-Each repository is committed through the Hub HTTP API, never ``git``, and the
-commit replaces everything the repository held before. The commit SHA and the
+The default Hub API transport replaces everything the repository held before.
+With ``--cli``, ``hf upload`` publishes the assembled directory after checking
+for stale files, then the publisher verifies its remote inventory and hashes. The commit SHA and the
 SHA-256 of every checkpoint file are then written to
 ``src/meristax/_hub_manifest.json``, which pins what ``pretrained=True`` loads.
 A repository whose staged files the manifest already pins is skipped, so an
 interrupted run resumes where it stopped.
 
-The token is read only from the environment variable ``--token-env`` names;
-a saved Hugging Face login and ``HF_TOKEN`` are never used. Before anything is
+The publisher reads credentials only from the variable named by ``--token-env``.
+The CLI process receives that checked credential through its private environment. Before anything is
 written, the token must belong to ``--expected-user`` and have write access to
 ``--org``. ``--dry-run`` hashes and renders everything without a token or any
 network access.
@@ -51,7 +52,10 @@ import importlib
 import json
 import math
 import os
+import shutil
 import string
+import subprocess
+import tempfile
 import time
 import tomllib
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -70,7 +74,7 @@ from huggingface_hub.utils import parse_ratelimit_headers
 
 from meristax import __version__
 from meristax._hub import CHECKPOINT_FILE, render_card
-from meristax._io import atomic_file
+from meristax._io import atomic_file, sha256_file
 from meristax.catalog import ModelInput
 from meristax.serialization import CheckpointInfo, inspect_checkpoint
 
@@ -627,6 +631,73 @@ def authenticated_api(
     return api
 
 
+def _cli_commit(api: HfApi, upload: Upload, digests: Mapping[str, str]) -> str:
+    """Upload a complete directory via hf and attest its immutable revision."""
+    if not isinstance(api.token, str) or not api.token:
+        raise PublishError("The CLI transport needs an explicitly verified token.")
+    with tempfile.TemporaryDirectory() as temp:
+        for name, source in upload.files.items():
+            dest = Path(temp) / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(source, bytes):
+                dest.write_bytes(source)
+            else:
+                shutil.copyfile(source, dest)
+        subprocess.run(
+            [
+                "hf",
+                "upload",
+                upload.repo_id,
+                temp,
+                ".",
+                "--repo-type",
+                upload.repo_type,
+                "--commit-message",
+                f"Publish with Meristax {__version__}",
+            ],
+            env={**os.environ, "HF_TOKEN": api.token},
+            check=True,
+        )
+    return _verify_commit(api, upload, digests)
+
+
+def _verify_commit(
+    api: HfApi,
+    upload: Upload,
+    digests: Mapping[str, str],
+    *,
+    revision: str | None = None,
+) -> str:
+    info = _retrying(
+        api.repo_info,
+        upload.repo_id,
+        repo_type=upload.repo_type,
+        files_metadata=True,
+        revision=revision,
+    )
+    if not info.sha or not info.siblings or (revision and info.sha != revision):
+        raise PublishError(f"Missing commit metadata for {upload.repo_id}")
+    files = {entry.rfilename: entry for entry in info.siblings}
+    if set(files) - HUB_FILES != set(digests):
+        raise PublishError(f"Unexpected remote file set for {upload.repo_id}")
+    for name, digest in digests.items():
+        lfs = files[name].lfs
+        if lfs:
+            actual = lfs.sha256
+        else:
+            local = _retrying(
+                api.hf_hub_download,
+                upload.repo_id,
+                name,
+                repo_type=upload.repo_type,
+                revision=info.sha,
+            )
+            actual = sha256_file(Path(local))
+        if actual != digest:
+            raise PublishError(f"Digest mismatch for {upload.repo_id}/{name}")
+    return info.sha
+
+
 def publish(
     upload: Upload,
     manifest: dict[str, Any],
@@ -634,10 +705,14 @@ def publish(
     api: HfApi | None,
     private: bool,
     force: bool,
+    cli: bool = False,
+    cards_only: bool = False,
 ) -> None:
     """Hash *upload* and commit it unless *manifest* already pins its files.
 
-    The commit replaces every file the repository held. Its SHA and the file
+    By default the commit replaces the repository contents. With cards_only,
+    update README.md against the pinned parent and verify all files before
+    recording the new revision. The commit SHA and file
     digests are recorded in *manifest*, which is written to :data:`MANIFEST`.
     With ``api=None`` (a dry run) nothing is committed or written.
     """
@@ -651,14 +726,37 @@ def publish(
         for path, operation in operations.items()
     }
     pins = {key: pin.pinned(digests) for key, pin in upload.pins.items()}
-    if (
-        pins
-        and not force
-        and all(
-            _unpinned(manifest[table].get(name)) == entry
-            for (table, name), entry in pins.items()
+    unchanged = bool(pins) and all(
+        _unpinned(manifest[table].get(name)) == entry
+        for (table, name), entry in pins.items()
+    )
+    if cards_only:
+        if not unchanged or upload.repo_type != "model":
+            raise PublishError(
+                f"{upload.repo_id}: card updates require identical pinned checkpoints."
+            )
+        parents = {manifest[table][name]["revision"] for table, name in pins}
+        if len(parents) != 1:
+            raise PublishError(f"{upload.repo_id}: conflicting pinned revisions.")
+        parent = parents.pop()
+        if api is None:
+            print(f"{upload.repo_id}@{parent}: update README.md only.")
+            return
+        commit = _retrying(
+            lambda: api.create_commit(
+                upload.repo_id,
+                operations=[operations["README.md"]],
+                commit_message="Update Meristax usage example",
+                parent_commit=parent,
+            )
         )
-    ):
+        revision = _verify_commit(api, upload, digests, revision=commit.oid)
+        for table, name in pins:
+            manifest[table][name]["revision"] = revision
+        write_manifest(manifest)
+        print(f"{upload.repo_id}: verified card at {revision}.", flush=True)
+        return
+    if unchanged and not force:
         print(f"{upload.repo_id}: unchanged, already pinned by the manifest.")
         return
     if api is None:
@@ -675,37 +773,59 @@ def publish(
     )
     existing = _retrying(api.list_repo_files, repo_id, repo_type=repo_type)
     stale = set(existing) - operations.keys() - HUB_FILES
-    changes = [
-        *operations.values(),
-        *(CommitOperationDelete(path) for path in sorted(stale)),
-    ]
-    # Called directly, so its overload returns a CommitInfo, not a Future.
-    commit = _retrying(
-        lambda: api.create_commit(
-            repo_id,
-            operations=changes,
-            commit_message=f"Publish with Meristax {__version__}",
-            repo_type=repo_type,
+    if cli:
+        if stale:
+            raise PublishError(
+                f"CLI upload would leave unstaged files in {repo_id}: {sorted(stale)}"
+            )
+        revision = _cli_commit(api, upload, digests)
+    else:
+        changes = [
+            *operations.values(),
+            *(CommitOperationDelete(path) for path in sorted(stale)),
+        ]
+        # Called directly, so its overload returns a CommitInfo, not a Future.
+        commit = _retrying(
+            lambda: api.create_commit(
+                repo_id,
+                operations=changes,
+                commit_message=f"Publish with Meristax {__version__}",
+                repo_type=repo_type,
+            )
         )
-    )
-    print(f"{upload.repo_id}: published commit {commit.oid}.")
+        revision = commit.oid
+    print(f"{upload.repo_id}: published commit {revision}.")
     if not pins:
         for path, digest in sorted(digests.items()):
             print(f"  {path}  sha256={digest}")
         return
     for (table, name), entry in pins.items():
-        manifest[table][name] = entry | {"revision": commit.oid}
+        manifest[table][name] = entry | {"revision": revision}
     write_manifest(manifest)
 
 
 def publish_uploads(
-    uploads: Sequence[Upload], *, api: HfApi | None, private: bool, force: bool
+    uploads: Sequence[Upload],
+    *,
+    api: HfApi | None,
+    private: bool,
+    force: bool,
+    cli: bool = False,
+    cards_only: bool = False,
 ) -> None:
     """Publish *uploads* with :func:`publish`, sharing one manifest."""
 
     manifest = read_manifest()
     for upload in uploads:
-        publish(upload, manifest, api=api, private=private, force=force)
+        publish(
+            upload,
+            manifest,
+            api=api,
+            private=private,
+            force=force,
+            cli=cli,
+            cards_only=cards_only,
+        )
 
 
 def sync_collections(
@@ -789,6 +909,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "and one directory per dataset repository; without it, nothing is "
         "published.",
     )
+    parser.add_argument(
+        "--cli",
+        action="store_true",
+        help="Upload with hf and verify the remote files before pinning. Refuse stale files.",
+    )
     parser.add_argument("--org", default=DEFAULT_ORG, help="Hub organization.")
     parser.add_argument(
         "--expected-user",
@@ -829,7 +954,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Hash, check and render everything, print what would be committed, "
         "and write nothing; needs no token or network.",
     )
+    parser.add_argument(
+        "--cards-only",
+        action="store_true",
+        help="Update only README.md for explicitly selected, unchanged pinned models.",
+    )
     args = parser.parse_args(argv)
+    if args.cards_only and (
+        not args.only
+        or not args.staging
+        or args.private
+        or args.cli
+        or args.force
+        or args.collections
+    ):
+        parser.error(
+            "--cards-only requires --staging and --only and excludes --private, --cli, --force and --collections."
+        )
     if args.staging is None and not args.collections:
         parser.error("pass --staging, --collections, or both.")
     if not args.dry_run and not args.expected_user:
@@ -859,7 +1000,14 @@ def run(args: argparse.Namespace) -> None:
             collections=args.collections,
         )
     )
-    publish_uploads(uploads, api=api, private=args.private, force=args.force)
+    publish_uploads(
+        uploads,
+        api=api,
+        private=args.private,
+        force=args.force,
+        cli=args.cli,
+        cards_only=args.cards_only,
+    )
     if args.collections:
         # A dry run writes no manifest, so what it would publish is counted
         # through the uploads.
@@ -995,7 +1143,7 @@ def _usage(
                 loads.append(f"{name} = {component.variant}(pretrained=True)")
     lines = ["```python", *imports, "", *loads]
     if extra:
-        lines += ["", extra.strip()]
+        lines += ["", extra.strip().replace("%variant", components[0].variant)]
     lines.append("```")
     if loads != direct:
         lines += [

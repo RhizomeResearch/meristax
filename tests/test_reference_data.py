@@ -70,6 +70,11 @@ def test_model_output_manifest_covers_every_registered_family_case():
 # Weights of each case's early blocks, one per operator the blocks apply (such
 # as the token mixer and the channel mixer), that its output must depend on.
 _OPERATOR_WEIGHTS = {
+    "libreyolo26": (
+        ".backbone.stem.c1.conv.weight",
+        ".backbone.stages[0].blocks[0].layers[0].conv.weight",
+        ".backbone.stages[0].blocks[0].aggregation[0].conv.weight",
+    ),
     "ast": (
         ".blocks[0].blocks[0].attn.qkv.weight",
         ".blocks[0].blocks[0].mlp.fc1.weight",

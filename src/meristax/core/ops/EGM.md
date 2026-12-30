@@ -6,8 +6,8 @@ Pure-JAX numerical kernels.
 
 - `scan.py` holds the state-space kernels: a selective scan, segment-sum, chunked SSD for Mamba2, and VSSD non-causal
   linear attention. These kernels take a single example without a batch axis, so callers batch them with `jax.vmap`.
-- `probability.py` holds softmax, log-softmax, two cross-entropy losses and a clamped inverse sigmoid. The softmaxes and
-  losses compute in at least float32 and use custom JVPs that stay accurate at high confidence.
+- `probability.py` holds softmax, log-softmax, two cross-entropy losses, a clamped inverse sigmoid and joint logits. The
+  softmaxes and losses compute in at least float32 and use custom JVPs that stay accurate at high confidence.
 
 ## Interface
 
@@ -30,6 +30,7 @@ All of the following are re-exported by `meristax.core.ops` ([`__init__.py`](./_
   all tokens, `C @ (B^T @ (x * dt * A))`, plus `D * x`. `Mamba2Mixer` passes A = exp(A_log) (VSSD's positive token
   weights) and B/C of width `n_groups * d_state`, which, as in VSSD c10de2f `mamba2.py` lines 417-473, form one wider
   shared state.
+- `[probability.py:joint_logit]` applies `inverse_sigmoid` to the product of two sigmoid probabilities in float32.
 - `[probability.py:inverse_sigmoid]`: `inverse_sigmoid(x)` in float32, with `x` and `1 - x` at least 1e-3, so the result
   stays within about +/-6.9 and is finite at 0 and 1.
 - `[probability.py:softmax]`: `softmax(x, axis=-1, where=None)`. Same signature as `jax.nn.softmax`, computed in at

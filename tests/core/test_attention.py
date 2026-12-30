@@ -10,7 +10,11 @@ from meristax.core.layers import (
     CrossAttention,
     with_attention_implementation,
 )
-from meristax.core.layers.attention import AttentionBlock, _fused_attention
+from meristax.core.layers.attention import (
+    AttentionBlock,
+    _fused_attention,
+    chunked_attention,
+)
 from meristax.core.layers.norm import LayerScale
 from meristax.core.layers.rotary import RotaryFactors
 from meristax.core.paths import named_arrays
@@ -854,3 +858,31 @@ def test_fused_attention_scale_and_head_dim_guard_order():
     odd_bf16 = jnp.zeros((2, 8, 12), dtype=jnp.bfloat16)
     with pytest.raises(ValueError, match="divisible by 8"):
         _fused_attention(odd_bf16, odd_bf16, odd_bf16, implementation="cudnn")
+
+
+def test_chunked_attention_takes_bfloat16_logits_in_float32():
+    q = bf16_logits.TOKENS[None]
+    v = jax.vmap(bf16_logits.value)(bf16_logits.TOKENS)[None]
+    out = chunked_attention(q, q, v, allowed=None, chunk_size=2)
+
+    assert out.dtype == jnp.bfloat16
+    assert jnp.allclose(
+        out[0, 0, 0].astype(jnp.float32), bf16_logits.FIRST_KEY_WEIGHT, atol=1e-2
+    )
+
+
+@pytest.mark.parametrize("length", [0, 5, 7])
+def test_packed_cross_attention_matches_dense_mask(length):
+    attention = CrossAttention(16, 2, kv_dim=12, internal_dim=8, key=KEY)
+    q_key, kv_key = jr.split(KEY)
+    x = jr.normal(q_key, (5, 16))
+    context = jr.normal(kv_key, (7, 12))
+    expected = attention(x, context, key_mask=jnp.arange(7) < length)
+    actual = attention.attend_packed(
+        jax.vmap(attention.q)(x),
+        jax.vmap(attention.k)(context),
+        context,
+        jnp.asarray(length),
+        chunk_size=3,
+    )
+    np.testing.assert_allclose(actual, expected, atol=1e-6)

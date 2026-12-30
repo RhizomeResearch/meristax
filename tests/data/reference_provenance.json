@@ -13,6 +13,276 @@
     "transformers": "5.24.1"
   },
   "fixtures": {
+    "libreyolo26_n_cls_reference.npz": {
+      "generator": "python models/qualify_libreyolo26.py --weights /path/to/weights --source /path/to/libreyolo26 --reference-dir /path/to/references --only libreyolo26_n_cls",
+      "identifier": "libreyolo26_n_cls",
+      "upstream": {
+        "repository": "LibreYOLO/LibreYOLO26n-cls",
+        "revision": "be9a46ce9147f6852c5e9ccb1d745babcc631205",
+        "checkpoint": "LibreYOLO26n-cls.pt",
+        "checkpoint_sha256": "b8f0e817321e6a21cc9d246ce4efc71a5a13778daf3720e132a5bc6bc4c23958",
+        "source_commit": "47873d71d1b95d3c06532a5bb1ac725984bb1e7c"
+      },
+      "environment": {
+        "numpy": "2.4.4",
+        "torch": "2.16.0+cpu",
+        "timm": "1.0.32"
+      },
+      "seed": 42,
+      "input_shape": [
+        3,
+        64,
+        64
+      ],
+      "tolerance": 1e-07,
+      "comparison": {
+        "metric": "allclose",
+        "atol": 1e-07,
+        "rtol": 0.0
+      },
+      "sha256": "d571c039f5fa9d4c4640c047a1ef7886b6983295fd08250768d44185cc578776",
+      "arrays": {
+        "pixels": {
+          "dtype": "float64",
+          "shape": [
+            3,
+            64,
+            64
+          ]
+        },
+        "raw": {
+          "dtype": "float64",
+          "shape": [
+            1000
+          ]
+        }
+      }
+    },
+    "libreyolo26_n_obb_reference.npz": {
+      "generator": "python models/qualify_libreyolo26.py --weights /path/to/weights --source /path/to/libreyolo26 --reference-dir /path/to/references --only libreyolo26_n_obb",
+      "identifier": "libreyolo26_n_obb",
+      "upstream": {
+        "repository": "LibreYOLO/LibreYOLO26n-obb",
+        "revision": "894b89cb810a70ed39d82a6c2259d9a1d4427779",
+        "checkpoint": "LibreYOLO26n-obb.pt",
+        "checkpoint_sha256": "3a56cbd9cd182da0df85a2aee85a7c678be324c5dce846c67abae04c90c96ab5",
+        "source_commit": "47873d71d1b95d3c06532a5bb1ac725984bb1e7c"
+      },
+      "environment": {
+        "numpy": "2.4.4",
+        "torch": "2.16.0+cpu",
+        "timm": "1.0.32"
+      },
+      "seed": 42,
+      "input_shape": [
+        3,
+        64,
+        64
+      ],
+      "tolerance": 1e-07,
+      "comparison": {
+        "metric": "allclose",
+        "atol": 1e-07,
+        "rtol": 0.0
+      },
+      "sha256": "3b458ebfdfb825b7358b8d5d41917b3867024d8efcd43a6d1e802c84a60fb0ee",
+      "arrays": {
+        "pixels": {
+          "dtype": "float64",
+          "shape": [
+            3,
+            64,
+            64
+          ]
+        },
+        "raw": {
+          "dtype": "float64",
+          "shape": [
+            1848
+          ]
+        }
+      }
+    },
+    "libreyolo26_n_obj365_reference.npz": {
+      "generator": "python models/qualify_libreyolo26.py --weights /path/to/weights --source /path/to/libreyolo26 --reference-dir /path/to/references --only libreyolo26_n_obj365",
+      "identifier": "libreyolo26_n_obj365",
+      "upstream": {
+        "repository": "LibreYOLO/LibreYOLO26n-obj365",
+        "revision": "2cb935536a69aeb82bac5e78c31c687149c48d64",
+        "checkpoint": "LibreYOLO26n-obj365.pt",
+        "checkpoint_sha256": "9e2472c173a4b86d3347eba54c9c87bd34baef4bc3a93555094018383a67c5f5",
+        "source_commit": "47873d71d1b95d3c06532a5bb1ac725984bb1e7c"
+      },
+      "environment": {
+        "numpy": "2.4.4",
+        "torch": "2.16.0+cpu",
+        "timm": "1.0.32"
+      },
+      "seed": 42,
+      "input_shape": [
+        3,
+        64,
+        64
+      ],
+      "tolerance": 1e-07,
+      "comparison": {
+        "metric": "allclose",
+        "atol": 1e-07,
+        "rtol": 0.0
+      },
+      "sha256": "680c825eb482d3e754703f49d354d47b5f2840e2181f332180f9a8cb93c0762c",
+      "arrays": {
+        "pixels": {
+          "dtype": "float64",
+          "shape": [
+            3,
+            64,
+            64
+          ]
+        },
+        "raw": {
+          "dtype": "float64",
+          "shape": [
+            30996
+          ]
+        }
+      }
+    },
+    "libreyolo26_n_pose_reference.npz": {
+      "generator": "python models/qualify_libreyolo26.py --weights /path/to/weights --source /path/to/libreyolo26 --reference-dir /path/to/references --only libreyolo26_n_pose",
+      "identifier": "libreyolo26_n_pose",
+      "upstream": {
+        "repository": "LibreYOLO/LibreYOLO26n-pose",
+        "revision": "913c9d7e545e7b859de3f4bacc06fd738b93cf17",
+        "checkpoint": "LibreYOLO26n-pose.pt",
+        "checkpoint_sha256": "dcce90baa3e52ad3f253fae0ea3eaf40251a78cb30ef9fd803fd1e29592fbba9",
+        "source_commit": "47873d71d1b95d3c06532a5bb1ac725984bb1e7c"
+      },
+      "environment": {
+        "numpy": "2.4.4",
+        "torch": "2.16.0+cpu",
+        "timm": "1.0.32"
+      },
+      "seed": 42,
+      "input_shape": [
+        3,
+        64,
+        64
+      ],
+      "tolerance": 1e-07,
+      "comparison": {
+        "metric": "allclose",
+        "atol": 1e-07,
+        "rtol": 0.0
+      },
+      "sha256": "23b277e6ed54e822cbe9e91ff150dc242e7a9c36f61c18ca34eab1a562081d83",
+      "arrays": {
+        "pixels": {
+          "dtype": "float64",
+          "shape": [
+            3,
+            64,
+            64
+          ]
+        },
+        "raw": {
+          "dtype": "float64",
+          "shape": [
+            2700
+          ]
+        }
+      }
+    },
+    "libreyolo26_n_reference.npz": {
+      "generator": "python models/qualify_libreyolo26.py --weights /path/to/weights --source /path/to/libreyolo26 --reference-dir /path/to/references --only libreyolo26_n",
+      "identifier": "libreyolo26_n",
+      "upstream": {
+        "repository": "LibreYOLO/LibreYOLO26n",
+        "revision": "f6ad57553687c5cbfcdc41a43f2ff45774816916",
+        "checkpoint": "LibreYOLO26n.pt",
+        "checkpoint_sha256": "a522e29901d2fa6c80ef530dec8d301d37ffdcedd8f2262ef865f6e378ffe74c",
+        "source_commit": "47873d71d1b95d3c06532a5bb1ac725984bb1e7c"
+      },
+      "environment": {
+        "numpy": "2.4.4",
+        "torch": "2.16.0+cpu",
+        "timm": "1.0.32"
+      },
+      "seed": 42,
+      "input_shape": [
+        3,
+        64,
+        64
+      ],
+      "tolerance": 1e-07,
+      "comparison": {
+        "metric": "allclose",
+        "atol": 1e-07,
+        "rtol": 0.0
+      },
+      "sha256": "f7be0ee103cd4248d3747a99ac05d91e24cd98d2b65118d1ddd58b12dc5fb798",
+      "arrays": {
+        "pixels": {
+          "dtype": "float64",
+          "shape": [
+            3,
+            64,
+            64
+          ]
+        },
+        "raw": {
+          "dtype": "float64",
+          "shape": [
+            7056
+          ]
+        }
+      }
+    },
+    "libreyolo26_n_seg_reference.npz": {
+      "generator": "python models/qualify_libreyolo26.py --weights /path/to/weights --source /path/to/libreyolo26 --reference-dir /path/to/references --only libreyolo26_n_seg",
+      "identifier": "libreyolo26_n_seg",
+      "upstream": {
+        "repository": "LibreYOLO/LibreYOLO26n-seg",
+        "revision": "c504eff4305be9b75d1416d32e26fbab34e6f3e3",
+        "checkpoint": "LibreYOLO26n-seg.pt",
+        "checkpoint_sha256": "24fa819b61448c5f662b395bbe45c8e187d3429caba8e4f25b7b2fede06fc9dd",
+        "source_commit": "47873d71d1b95d3c06532a5bb1ac725984bb1e7c"
+      },
+      "environment": {
+        "numpy": "2.4.4",
+        "torch": "2.16.0+cpu",
+        "timm": "1.0.32"
+      },
+      "seed": 42,
+      "input_shape": [
+        3,
+        64,
+        64
+      ],
+      "tolerance": 1e-07,
+      "comparison": {
+        "metric": "allclose",
+        "atol": 1e-07,
+        "rtol": 0.0
+      },
+      "sha256": "bf0e9917bd7abdd2997662b7e967019d8acff13eae7837b9ab0d3b24fa3e4241",
+      "arrays": {
+        "pixels": {
+          "dtype": "float64",
+          "shape": [
+            3,
+            64,
+            64
+          ]
+        },
+        "raw": {
+          "dtype": "float64",
+          "shape": [
+            18020
+          ]
+        }
+      }
+    },
     "ast_resampling_reference.npz": {
       "generator": "models/audio_preprocessing.py --resampling-reference",
       "upstream": {

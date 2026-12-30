@@ -15,6 +15,7 @@ MetadataStatus = Literal["complete", "experimental", "unavailable"]
 ShapeDimension = int | str
 
 _CATALOG_PROVIDERS = (
+    "meristax.vision.models.libreyolo26",
     "meristax.vision.models.vit",
     "meristax.audio.models.ast",
     "meristax.tabular.models.tabpfn",
@@ -146,7 +147,7 @@ def list_models(
     """List covered variants in deterministic key order.
 
     This experimental catalog is intentionally incomplete. It currently
-    covers one representative ViT, AST, TabPFN, and T0 variant.
+    covers LibreYOLO26 and representative ViT, AST, TabPFN, and T0 variants.
     """
     variants = _load_catalog()
     if modality is not None:

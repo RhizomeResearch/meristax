@@ -3,7 +3,7 @@
 Equinox draws ``Linear`` and ``Conv`` layers and embeddings as PyTorch does
 (see :mod:`meristax.core.layers.weight_init`), so every such layer the
 reference leaves at its default keeps the Equinox draw; transposed
-convolutions differ (see :func:`conv_transpose`). The helpers below redraw the
+convolutions differ (see :func:`meristax.core.layers.weight_init.init_conv_transpose`). The helpers below redraw the
 rest once at construction, from the key that built the layer, keeping leaf
 shapes and dtypes.
 
@@ -17,7 +17,6 @@ References are to ``facebookresearch/sam3`` at
 v2.5.1 (``torch/nn/``).
 """
 
-import math
 from collections.abc import Sequence
 
 import equinox as eqx
@@ -119,33 +118,4 @@ def multihead_attention(
         lambda a: (a.q.bias, a.k.bias, a.v.bias, a.proj.bias),
         attention,
         replace_fn=jnp.zeros_like,
-    )
-
-
-def conv_transpose[C: eqx.nn.ConvTranspose](conv: C, *, key: PRNGKeyArray) -> C:
-    """Redraw a transposed convolution with PyTorch's default bound.
-
-    PyTorch stores the weight as ``(in, out / groups, *kernel)``
-    (``modules/conv.py`` lines 157-162) and reads ``fan_in`` from its second
-    axis (``init.py`` lines 352-360), so its default draws weight and bias from
-    ``uniform(-1/sqrt(out / groups * prod(kernel)), ...)`` (``modules/conv.py``
-    lines 178-187), where Equinox uses ``in / groups``.
-    """
-
-    fan_in = conv.out_channels // conv.groups * math.prod(conv.kernel_size)
-    bound = 1 / math.sqrt(fan_in)
-    key_weight, key_bias = jr.split(key)
-    weight = conv.weight
-    conv = eqx.tree_at(
-        lambda c: c.weight,
-        conv,
-        jr.uniform(key_weight, weight.shape, weight.dtype, -bound, bound),
-    )
-    if conv.bias is None:
-        return conv
-    bias = conv.bias
-    return eqx.tree_at(
-        lambda c: c.bias,
-        conv,
-        jr.uniform(key_bias, bias.shape, bias.dtype, -bound, bound),
     )

@@ -75,6 +75,8 @@ updates, activation training and QAT with a common teacher and a fresh evaluatio
 ## Models and Features
 
 - [Executable feature specifications](../../concepts/feature-specs.md): declaring which features a probe or head reads.
+- [LibreYOLO26 fine-tuning](../detection.md#libreyolo26-training) covers detection, instance masks, pose, oriented boxes
+  and classification with fixed or updated BatchNorm statistics.
 - [EoMT segmentation](eomt.md), [plain mask transformer segmentation](pmt.md), and
   [query-segmentation training](query-training.md).
 - [Classification losses and numerical stability](../../concepts/classification-losses.md).

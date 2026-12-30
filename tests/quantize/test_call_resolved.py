@@ -40,10 +40,10 @@ from meristax.training.peft.dora import DoRAConfig, apply_dora
 from meristax.training.peft.lora import LoRAConfig, apply_lora
 from meristax.utils import cost_analysis
 from meristax.vision.layers.attention import MaskedKeyAttention
-from meristax.vision.models import VisionTransformer
-from meristax.vision.models.sam3.detector import (
-    _parameter_dtype as sam3_parameter_dtype,
+from meristax.vision.layers.posemb import (
+    _parameter_dtype,
 )
+from meristax.vision.models import VisionTransformer
 
 
 class _LinearStack(eqx.Module):
@@ -462,12 +462,12 @@ def test_call_resolved_peft_wrappers_masked_attention_and_sam3_dtype():
     out_ot = mxq.call_resolved(orth_stack, lambda m: m(x_batch), checkpoint=True)
     assert jnp.allclose(out_of, out_ot, atol=1e-5)
 
-    # 3. Sam3 _parameter_dtype & static attribute forwarding inside _ResolvedLayer
+    # 3. BoxRelativeBias _parameter_dtype & static attribute forwarding inside _ResolvedLayer
     q_bf16 = lignax.with_compute_dtype(q_stack, jnp.bfloat16)
 
     def check_sam3_dtype(wrapped):
         assert is_resolution_wrapper(wrapped.blocks[0])
-        assert sam3_parameter_dtype(wrapped) == jnp.bfloat16
+        assert _parameter_dtype(wrapped) == jnp.bfloat16
         return wrapped.blocks[0].in_features
 
     assert mxq.call_resolved(q_bf16, check_sam3_dtype, checkpoint=True) == 32

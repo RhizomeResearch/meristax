@@ -11,18 +11,18 @@ from jaxtyping import Array, Bool, Float, Int, Int8, PRNGKeyArray
 
 from meristax.core._prng import fold_in_for_mode, site_key, split_optional_key
 from meristax.core.layers._apply import _apply_linear
-from meristax.core.layers._quantize import AttentionActQuant
 from meristax.core.layers.attention import (
     CrossAttention,
-    _check_cudnn_act_quant,
-    _fused_attention,
-    chunked_attention,
 )
 from meristax.core.layers.ffn import LinearStack, Mlp
 from meristax.core.layers.norm import LayerNorm2d, layer_norm
-from meristax.core.layers.rotary import RotaryFactors, apply_rotary
+from meristax.core.layers.rotary import RotaryFactors
 from meristax.vision.layers.convolution import ConvNeXtBlock
-from meristax.vision.layers.posemb import VisionRoPE, sine_position_encoding
+from meristax.vision.layers.posemb import (
+    ImagePositionEncoding,
+    VisionRoPE,
+    sine_position_encoding,
+)
 from meristax.vision.models.sam3._reference_init import (
     share_vectors,
     trunc_normal,
@@ -32,7 +32,6 @@ from meristax.vision.models.sam3.detector import DetectorOutput
 from meristax.vision.models.sam3.encoder import ImageFeatures
 from meristax.vision.models.sam3.interactive import (
     _NO_OBJECT_LOGIT,
-    ImagePositionEncoding,
     InteractiveHead,
     InteractivePrompt,
     MultiplexMaskDecoder,
@@ -80,68 +79,6 @@ _MIN_KEPT_AREA_FRACTION = 0.3
 # ``video_tracking_multiplex_demo.py:add_new_masks``.
 _MASK_INPUT_SCORE_LOGIT = 10.0
 _VIDEO_MASK_LOGIT = 1024.0
-
-
-def _chunked_attention(
-    q: Float[Array, "heads query head_dim"],
-    k: Float[Array, "heads key head_dim"],
-    v: Float[Array, "heads key head_dim"],
-    key_lengths: Int[Array, ""],
-    *,
-    inference: bool | None = True,
-    act_quant: AttentionActQuant | None = None,
-) -> Float[Array, "heads query head_dim"]:
-    """XLA attention over packed keys, one block of queries at a time."""
-    return chunked_attention(
-        q,
-        k,
-        v,
-        allowed=(jnp.arange(k.shape[1]) < key_lengths)[None, None, :],
-        chunk_size=_ATTENTION_CHUNK_QUERIES,
-        inference=inference,
-        act_quant=act_quant,
-    )
-
-
-def _attend_packed_memory(
-    attention: CrossAttention,
-    queries: Float[Array, "query dim"],
-    keys: Float[Array, "key dim"],
-    values: Float[Array, "key dim"],
-    rotary: RotaryFactors,
-    key_rotary: RotaryFactors,
-    key_lengths: Int[Array, ""],
-    *,
-    key: PRNGKeyArray | None,
-    inference: bool,
-) -> Float[Array, "query dim"]:
-    """Attend to memory whose valid keys are packed first.
-
-    ``queries`` and ``keys`` are already projected. cuDNN takes the key count
-    directly. Without it, queries run in blocks, because float32 logits against
-    every key do not fit in memory. *key* is the attention's own key, used at
-    the sites :class:`CrossAttention` gives its value and output projections.
-    """
-
-    def split_heads(tokens: jax.Array) -> jax.Array:
-        separated = tokens.reshape(
-            tokens.shape[0], attention.num_heads, attention.head_dim
-        )
-        return jnp.swapaxes(separated, 0, 1)
-
-    q = apply_rotary(split_heads(queries), rotary)
-    k = apply_rotary(split_heads(keys), key_rotary)
-    mode = {"key": key, "inference": inference}
-    v = split_heads(_apply_linear(attention.v, values, site=2, **mode))
-    if attention.implementation == "cudnn":
-        _check_cudnn_act_quant(attention.act_quant)
-        out = _fused_attention(q, k, v, key_value_seq_lengths=key_lengths)
-    else:
-        out = _chunked_attention(
-            q, k, v, key_lengths, inference=inference, act_quant=attention.act_quant
-        )
-    out = jnp.swapaxes(out, 0, 1).reshape(queries.shape[0], attention.internal_dim)
-    return _apply_linear(attention.proj, out, site=3, **mode)
 
 
 def _memory_key_rotary(
@@ -294,14 +231,14 @@ class MemoryAttentionBlock(eqx.Module):
             + _apply_linear(self.cross_attn.k, memory, site=1, **cross)
             + memory_image_pos
         )
-        x = x + _attend_packed_memory(
-            self.cross_attn,
+        x = x + self.cross_attn.attend_packed(
             queries,
             keys,
             memory,
-            rotary,
-            key_rotary,
             key_lengths,
+            rotary=rotary,
+            key_rotary=key_rotary,
+            chunk_size=_ATTENTION_CHUNK_QUERIES,
             **cross,
         )
         return x + self.mlp(layer_norm(self.norm3, x), key_mlp, inference=inference)

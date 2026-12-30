@@ -61,7 +61,8 @@ JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 .venv/bin/p
   `tests/data/reference_provenance.json`. The tests never download: `models/prefetch_reference_checkpoints.py` fills the
   Hugging Face cache with the published checkpoints at the commits and SHA-256 digests the release pins, and a test
   whose checkpoint is not cached skips (or fails with `MERISTAX_REQUIRE_REFERENCE_CACHE=1`) through
-  `tests/support/reference_cache.py:require_cached_variant`.
+  `tests/support/reference_cache.py:require_cached_variant`. The six LibreYOLO26 fixtures compare raw nano outputs.
+  Follow [LibreYOLO26 qualification](qualification/libreyolo26.md) for all sizes and end-to-end predictions.
 - Hub tests without network: `tests/support/hub.py` provides `install_fake_hub`, an in-memory Hub whose
   `hf_hub_download`, `model_info`, `create_repo`, `list_repo_files` and `create_commit` serve and update a fake
   repository, and `use_manifest`, which patches the release manifest. `tests/test_hub_manifest.py` checks the shipped
@@ -114,6 +115,17 @@ uv run --no-sync python models/prefetch_reference_checkpoints.py
 MERISTAX_REQUIRE_REFERENCE_CACHE=1 uv run --no-sync pytest -m reference_parity \
   tests/test_reference_parity.py tests/vision/test_sam3_reference.py tests/audio/test_preprocessing_parity.py
 ```
+
+To qualify both libraries, install the candidate `xylax[vision,acoustic]` wheel in the test environment. After
+prefetching, run
+`MERISTAX_REQUIRE_REFERENCE_CACHE=1 uv run --no-sync pytest -o addopts="" tests/test_xylax_preprocessing.py`. This
+includes the AST encoder tokens and logits, all six LibreYOLO26 input recipes and packed multimodal records.
+
+For cross-library comparisons, run each repository's tests with its own XLA settings. The preprocessing checks passed on
+an H100 with JAX 0.11.2 and on CPU with Xylax's locked JAX 0.12.1. On the same host's CPU with JAX 0.11.2, six
+classification pixels differed from the NumPy reference by up to 7.16e-7 (limit 5e-7). Applying Xylax's test-only CPU
+compiler flags to the Meristax suite also moved one Speech Commands token element outside tolerance. Keep these checks
+separate from the model-only parity run, which feeds both networks identical inputs.
 
 SAM 3.1 full-weight parity, video included, runs in the scheduled job on CPU: the component case in
 `tests/test_reference_parity.py` and all of `tests/vision/test_sam3_reference.py`. On a GPU, set

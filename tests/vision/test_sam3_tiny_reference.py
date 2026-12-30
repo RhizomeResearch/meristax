@@ -21,6 +21,7 @@ from einops import rearrange
 
 from cases.sam3_cases import DIM, GRID, confirmed_transitions
 from meristax.conversion.utils import stringify_name
+from meristax.core.ops import joint_logit
 from meristax.vision.layers.posemb import sine_position_encoding
 from meristax.vision.models.sam3 import (
     CommitPlan,
@@ -30,7 +31,6 @@ from meristax.vision.models.sam3 import (
     InteractivePrompt,
     Sam3,
 )
-from meristax.vision.models.sam3.detector import joint_logit
 from meristax.vision.models.sam3.interactive import _select_mask
 from meristax.vision.models.sam3.tracker import (
     SLOT_ACTIVE,

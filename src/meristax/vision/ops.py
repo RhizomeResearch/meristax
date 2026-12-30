@@ -1,6 +1,6 @@
-"""Bilinear sampling operations on channel-first feature maps.
+"""Sampling operations on channel-first feature maps.
 
-Both operations follow the torchvision and PyTorch definitions, so that boxes
+The bilinear kernels follow the torchvision and PyTorch definitions, so that boxes
 and points prepared for those functions give the same values here.
 """
 
@@ -10,6 +10,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, Float
+
+
+def upsample_nearest(x: Float[Array, "... height width"]) -> jax.Array:
+    """Double the last two axes by nearest-neighbor replication."""
+    return x.repeat(2, axis=-2).repeat(2, axis=-1)
 
 
 def _bilinear_weights(

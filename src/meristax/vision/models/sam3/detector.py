@@ -12,26 +12,29 @@ from einops import rearrange
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
 from meristax.core._prng import fold_in_for_mode, site_key, split_optional_key
-from meristax.core._quantize import is_quantized_weight, logical_weight_dtype
 from meristax.core.layers._apply import _apply_linear
 from meristax.core.layers.attention import CrossAttention
 from meristax.core.layers.ffn import LinearStack, Mlp
 from meristax.core.layers.norm import layer_norm
 from meristax.core.layers.weight_init import xavier_uniform
-from meristax.core.ops import inverse_sigmoid
-from meristax.vision.layers.posemb import sine_coordinates, sine_position_encoding
+from meristax.core.ops import inverse_sigmoid, joint_logit
+from meristax.vision.layers.posemb import (
+    BoxRelativeBias,
+    sine_coordinates,
+    sine_position_encoding,
+)
+from meristax.vision.layers.segmentation import PixelStage
 from meristax.vision.models.sam3._reference_init import (
     multihead_attention,
     share_vectors,
     xavier_weights,
 )
 from meristax.vision.models.sam3.encoder import ImageFeatures
-from meristax.vision.ops import grid_sample, roi_align
+from meristax.vision.ops import grid_sample, roi_align, upsample_nearest
 
 _EXEMPLAR_TEXT = "<text placeholder>"
 _EXEMPLAR_POOL_SIZE = 7
 _SCORE_CLAMP = 12.0
-_BOX_BIAS_SCALE = 8.0
 
 
 def _pad_to(x: jax.Array, length: int, fill: float | bool) -> jax.Array:
@@ -204,17 +207,6 @@ class DetectorOutput(eqx.Module):
     mask_logits: Float[Array, "queries height width"]
     layer_boxes: Float[Array, "layers queries 4"]
     layer_logits: Float[Array, "layers queries"]
-
-
-def joint_logit(class_logit: jax.Array, presence_logit: jax.Array) -> jax.Array:
-    """Return the logit of ``sigmoid(class) * sigmoid(presence)`` in float32.
-
-    The product passes through :func:`inverse_sigmoid`, so the joint logit stays
-    within about +/- 6.9.
-    """
-    class_probability = jax.nn.sigmoid(class_logit.astype(jnp.float32))
-    presence_probability = jax.nn.sigmoid(presence_logit.astype(jnp.float32))
-    return inverse_sigmoid(class_probability * presence_probability)
 
 
 class GeometryBlock(eqx.Module):
@@ -523,78 +515,6 @@ class FusionEncoder(eqx.Module):
         return x
 
 
-def _parameter_dtype(module: eqx.Module) -> jnp.dtype:
-    """Return the dtype of *module*'s first floating-point parameter.
-
-    For a linear layer that is its weight, also once a fine-tuning wrapper,
-    which has no ``weight`` of its own, holds the layer as its first field.
-    """
-    leaves = jax.tree_util.tree_leaves(module, is_leaf=is_quantized_weight)
-    matching = [
-        leaf
-        for leaf in leaves
-        if is_quantized_weight(leaf) or eqx.is_inexact_array(leaf)
-    ]
-    return logical_weight_dtype(matching[0])
-
-
-class BoxRelativeBias(eqx.Module):
-    """Per-head attention bias from each cell's offset to the box edges.
-
-    Offsets to the two edges along an axis go through a signed log scale and a
-    small network per axis; the bias of a cell is the sum of both axes.
-    """
-
-    embed_x: LinearStack
-    embed_y: LinearStack
-
-    def __init__(self, dim: int, num_heads: int, *, key: PRNGKeyArray):
-        key_x, key_y = jr.split(key)
-        self.embed_x = LinearStack(2, dim, num_heads, 2, key=key_x)
-        self.embed_y = LinearStack(2, dim, num_heads, 2, key=key_y)
-
-    def __call__(
-        self,
-        boxes: Float[Array, "queries 4"],
-        grid: int,
-        *,
-        key: PRNGKeyArray | None = None,
-        inference: bool = True,
-    ) -> Float[Array, "heads queries keys"]:
-        with jax.ensure_compile_time_eval():
-            cells = jnp.arange(grid, dtype=jnp.float32) / grid
-
-        def log_scaled(delta: jax.Array) -> jax.Array:
-            scaled = delta * _BOX_BIAS_SCALE
-            return jnp.sign(scaled) * jnp.log2(jnp.abs(scaled) + 1.0) / 3.0
-
-        boxes = boxes.astype(jnp.float32)
-        half = boxes[:, 2:] / 2.0
-        x_edges = jnp.stack(
-            (boxes[:, 0] - half[:, 0], boxes[:, 0] + half[:, 0]), axis=-1
-        )
-        y_edges = jnp.stack(
-            (boxes[:, 1] - half[:, 1], boxes[:, 1] + half[:, 1]), axis=-1
-        )
-        offsets_x = log_scaled(cells[None, :, None] - x_edges[:, None, :])
-        offsets_y = log_scaled(cells[None, :, None] - y_edges[:, None, :])
-        bias_x = self.embed_x(
-            offsets_x.astype(_parameter_dtype(self.embed_x.layers[0])),
-            key=site_key(key, 0, inference=inference),
-            inference=inference,
-        )
-        bias_y = self.embed_y(
-            offsets_y.astype(_parameter_dtype(self.embed_y.layers[0])),
-            key=site_key(key, 1, inference=inference),
-            inference=inference,
-        )
-        bias = bias_y[:, :, None, :] + bias_x[:, None, :, :]
-        queries, _, _, heads = bias.shape
-        return jnp.moveaxis(bias.reshape(queries, grid * grid, heads), -1, 0).astype(
-            jnp.float32
-        )
-
-
 class DecoderBlock(eqx.Module):
     """Post-norm DETR layer: self, prompt and image attention, then feed-forward."""
 
@@ -897,26 +817,6 @@ class DotProductScoring(eqx.Module):
         return jnp.clip(scores / scale, -_SCORE_CLAMP, _SCORE_CLAMP)
 
 
-class PixelStage(eqx.Module):
-    """3x3 convolution, group norm and ReLU."""
-
-    conv: eqx.nn.Conv2d
-    norm: eqx.nn.GroupNorm
-
-    def __init__(self, channels: int, *, key: PRNGKeyArray):
-        self.conv = eqx.nn.Conv2d(channels, channels, 3, padding=1, key=key)
-        self.norm = eqx.nn.GroupNorm(8, channels)
-
-    def __call__(self, x: Float[Array, "channels height width"]) -> jax.Array:
-        x = self.conv(x)
-        return jax.nn.relu(self.norm(x.astype(jnp.float32)).astype(x.dtype))
-
-
-def _upsample_nearest(x: Float[Array, "channels height width"]) -> jax.Array:
-    channels, height, width = x.shape
-    return jax.image.resize(x, (channels, 2 * height, 2 * width), method="nearest")
-
-
 class SegmentationHead(eqx.Module):
     """Pixel decoder over the fused memory, dotted with per-query mask embeddings.
 
@@ -963,8 +863,8 @@ class SegmentationHead(eqx.Module):
             inference=inference,
         )
         x = rearrange(attended, "(h w) c -> c h w", h=grid, w=grid)
-        x = self.stages[0](_upsample_nearest(x) + middle)
-        return self.stages[1](_upsample_nearest(x) + high)
+        x = self.stages[0](upsample_nearest(x) + middle)
+        return self.stages[1](upsample_nearest(x) + high)
 
     def _one_sided_input_children(self) -> tuple[str, ...]:
         # `instance_proj` reads the ReLU that ends the last pixel stage.

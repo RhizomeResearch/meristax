@@ -291,3 +291,32 @@ def init_weights[T](tree: T, weight_init: WeightInit, *, key: PRNGKeyArray) -> T
         return node
 
     return jax.tree.map(redraw, tree, is_leaf=_is_layer)
+
+
+def init_conv_transpose[C: eqx.nn.ConvTranspose](conv: C, *, key: PRNGKeyArray) -> C:
+    """Redraw a transposed convolution with PyTorch's default bound.
+
+    PyTorch stores the weight as ``(in, out / groups, *kernel)``
+    (``modules/conv.py`` lines 157-162) and reads ``fan_in`` from its second
+    axis (``init.py`` lines 352-360), so its default draws weight and bias from
+    ``uniform(-1/sqrt(out / groups * prod(kernel)), ...)`` (``modules/conv.py``
+    lines 178-187), where Equinox uses ``in / groups``.
+    """
+
+    fan_in = conv.out_channels // conv.groups * math.prod(conv.kernel_size)
+    bound = 1 / math.sqrt(fan_in)
+    key_weight, key_bias = jr.split(key)
+    weight = conv.weight
+    conv = eqx.tree_at(
+        lambda c: c.weight,
+        conv,
+        jr.uniform(key_weight, weight.shape, weight.dtype, -bound, bound),
+    )
+    if conv.bias is None:
+        return conv
+    bias = conv.bias
+    return eqx.tree_at(
+        lambda c: c.bias,
+        conv,
+        jr.uniform(key_bias, bias.shape, bias.dtype, -bound, bound),
+    )

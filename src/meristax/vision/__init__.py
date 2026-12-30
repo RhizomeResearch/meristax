@@ -11,6 +11,12 @@ import importlib
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from .image_preprocessing import (
+        ImagePreprocessingSpec,
+        ImageTransform,
+        PreparedImage,
+        get_image_preprocessing_spec,
+    )
     from .naflex import (
         NaFlexImage,
         NaFlexPreprocessingSpec,
@@ -21,9 +27,13 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "ImagePreprocessingSpec",
+    "ImageTransform",
     "NaFlexImage",
     "NaFlexPreprocessingSpec",
+    "PreparedImage",
     "collate_naflex",
+    "get_image_preprocessing_spec",
     "naflex_grid_size",
     "patchify_array",
     "preprocess_naflex",
@@ -31,6 +41,15 @@ __all__ = [
 
 
 def __getattr__(name: str):
+    if name in (
+        "ImagePreprocessingSpec",
+        "ImageTransform",
+        "PreparedImage",
+        "get_image_preprocessing_spec",
+    ):
+        return getattr(
+            importlib.import_module(".image_preprocessing", package=__name__), name
+        )
     if name in __all__:
         module = importlib.import_module(".naflex", package=__name__)
         return getattr(module, name)

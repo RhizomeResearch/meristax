@@ -60,7 +60,7 @@ only writer of `_hub_manifest.json`.
 - `[catalog.py:__all__]` (experimental): `MetadataStatus`, the frozen dataclasses `ModelInput`, `PretrainedWeights`,
   `ModelProvenance` and `ModelVariant` (each with `to_dict()`), `list_models(*, modality, family, pretrained)`,
   `model_info(key)` and `create_model(key, **kwargs)`. Variants come from the `_catalog_model_variants()` hooks of the
-  modules listed in `[catalog.py:_CATALOG_PROVIDERS]` (ViT, AST, TabPFN, T0).
+  modules listed in `[catalog.py:_CATALOG_PROVIDERS]` (ViT, LibreYOLO26, AST, TabPFN, T0).
 - `[serialization.py:save_model]`:
   `save_model(path, model, model_config, *, state=None, variant=None, provenance=None, input_spec=None, max_shard_bytes=DEFAULT_MAX_SHARD_BYTES) -> Path`
   writes a checkpoint directory at exactly `path`: `config.json`, `model.safetensors` (or `model-0000i-of-0000N` shards
@@ -292,14 +292,18 @@ only writer of `_hub_manifest.json`.
 
 ## Subdirectories & System Boundaries
 
+The JAX-free image and AST resolvers expose `rgb-v1` and `ast-v1` dictionaries for Xylax workers. Host contracts use
+`_preprocessing.py:fingerprint` for canonical JSON digests. Both packages remain independently installable. Run
+`pytest -n 0 tests/test_xylax_preprocessing.py` with Xylax's vision and acoustic extras to exercise the boundary.
+
 - core: [./core/EGM.md](./core/EGM.md) - shared layers with string-keyed registries (attention with XLA and opt-in cuDNN
   paths, rotary, FFNs, norms, drop-path, Mamba2), float32-safe softmax/cross-entropy, `inverse_sigmoid` and SSM kernels,
   PRNG mode helpers, the EMA update, `build_model_variant`, Deep Equilibrium layers, and parameter tags, field markers
   and masks.
 - vision: [./vision/EGM.md](./vision/EGM.md) - registered image architectures (ViT family with DINOv2/v3, SigLIP2, TIPS,
   EUPE, LingBot and ViT-5 presets supporting opt-in NaFlex variable-aspect patch sequences, ConvNeXt with
-  timm/DINOv3/EUPE presets, EoMT, PMT, SAM 3.1, and others), JAX-free NaFlex host preprocessing lazily re-exported from
-  the package root, vision layers and registries, query-segmentation training losses, image loading, segmentation
+  timm/DINOv3/EUPE presets, LibreYOLO26, EoMT, PMT, SAM 3.1, and others), JAX-free square image and NaFlex
+  preprocessing, vision layers and registries, detection and query-segmentation losses, image loading, box and mask
   post-processing, PMT checkpoints, and the `vision.ops` operations (`roi_align`, `grid_sample`, `resize_bilinear`,
   `resize_bilinear_antialias`).
 - language: [./language/EGM.md](./language/EGM.md) - `TextTransformerEncoder` with six named `tips_*_text` factories,
@@ -376,10 +380,12 @@ only writer of `_hub_manifest.json`.
 - Optional dependencies are imported lazily and raise `ImportError` that names the extra: `tokenizers`
   (`tokenizers>=1.0.0,<2`), `multimodal` (`meristax[tokenizers]`, Pillow), `extras` (Pillow, scikit-learn, matplotlib),
   `onnx` (`jax2onnx`, `onnx`, `onnx-ir` with CPU `onnxruntime` via jax2onnx), and `torch` (torch, timm).
-- Cross-device collectives: `vision/query_training` (`psum`, `pmin`) when an `axis_name` is given
-  (`[vision/query_training/_loss.py:reduce_query_losses]`), and PMT's `ReferenceBatchNorm` (`psum`) on every
-  non-inference call, over its `axis_name`, which defaults to `pmt_batch`
-  (`[vision/models/pmd.py:ReferenceBatchNorm.__call__]`).
+- Cross-device collectives run over named axes. With `axis_name`, `reduce_query_losses` uses `psum` and `pmin` and
+  `reduce_detection_losses` uses `psum`. During training, `ChannelBatchNorm` synchronizes moments with `psum` over
+  `"batch"` by default. Its PMT subclass `ReferenceBatchNorm` defaults to `"pmt_batch"`.
+  `[vision/query_training/_loss.py:reduce_query_losses]`,
+  `[vision/detection_training/losses.py:reduce_detection_losses]`, `[vision/layers/batch_norm.py:ChannelBatchNorm]`,
+  `[vision/models/pmd.py:ReferenceBatchNorm]`
 
 ## System Verification
 
