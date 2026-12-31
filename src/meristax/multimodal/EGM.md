@@ -12,8 +12,8 @@ initializing JAX, Equinox, or `meristax.multimodal.models`. Pure-JAX multimodal 
 
 - `EmbeddingGemma2PreprocessingSpec` \[preprocessing.py:EmbeddingGemma2PreprocessingSpec\]: frozen dataclass recording
   prompt-independent preprocessing invariants (tokenizer ID, special token IDs, NaFlex patch budgets
-  `(70, 140, 280, 560, 1120)`, STFT parameters, and video defaults) with `.to_dict()` (JSON primitives) and
-  `.fingerprint() -> "sha256:..."`.
+  `(70, 140, 280, 560, 1120)`, STFT parameters, and video defaults) with `.to_dict()` (JSON primitives), `.from_dict()`
+  (restores tuple fields) and `.fingerprint() -> "sha256:..."`.
 - `TASK_PROMPTS: Mapping[str, str]` \[preprocessing.py:TASK_PROMPTS\]: immutable mapping of the 20 official
   EmbeddingGemma 2 task prompt prefixes, paired with `format_query(text, task="Retrieval")` and
   `format_document(text, title=None)` [preprocessing.py:format_query, preprocessing.py:format_document].

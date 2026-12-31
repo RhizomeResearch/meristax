@@ -6,9 +6,9 @@ Repository-specific reference for `Meristax` (`meristax`, Python 3.12–3.14 mul
 
 - **Codebase map & invariants:** Read [src/meristax/EGM.md](src/meristax/EGM.md) for package topology (`core`, `vision`,
   `language`, `audio`, `multimodal`, `tabular`, `timeseries`, `training`, `quantize`, `onnx`, `conversion`), global
-  invariants, and links (directly or through each package's contract) to the other 30 per-directory `EGM.md` contracts.
-  Read the target directory's `EGM.md` (including its `## Verification` command) before modifying code in it. Note that
-  `models/` holds maintainer conversion and reference-generation scripts, not the installed package.
+  invariants, and links (directly or through each package's contract) to the per-directory `EGM.md` contracts. Read the
+  target directory's `EGM.md` (including its `## Verification` command) before modifying code in it. Note that `models/`
+  holds maintainer conversion and reference-generation scripts, not the installed package.
 - **Design specs & references:** Authoritative specs live under [docs/designs/SITEMAP.md](docs/designs/SITEMAP.md).
   Mutate existing `docs/designs/0X-*.md` specs in place when behavior evolves—changes to `docs/designs/` require prior
   approval. See [docs/dev/testing.md](docs/dev/testing.md) and [tests/data/README.md](tests/data/README.md) for test
@@ -98,16 +98,25 @@ devenv shell -- uv run pytest -q                                                
   compile with 1.x.
 - **Minimum dependencies:** Keep the `TEST_SHARD` matrix aligned with `tests/ci_shards.py`. Run each shard with
   `.venv-minimum/bin/python` directly. A project-level `uv run` can select the locked development dependencies instead.
-- **Unpublished sibling wheels:** The isolated distribution test starts outside the source checkout. Set `UV_FIND_LINKS`
-  to an absolute directory of candidate wheels **after** building them. Even `uv build` reads this directory before
-  creating its output directory. See the [isolated build instructions](docs/dev/testing.md#isolated-sibling-builds). The
-  editable dependency in `uv.lock` is unavailable there.
+- **Cross-library checks:** The lock resolves Lignax from PyPI. The required preprocessing job installs Xylax
+  separately. Use `XYLAX_REF` for branch candidates and run the
+  [offline comparisons](docs/dev/testing.md#xylax-preprocessing) with `-o addopts=""` after prefetching both AST
+  checkpoints. The default marker selection excludes encoder parity.
 - [Tooling and hardware qualification](docs/dev/environment.md) includes CUDA, xdist, ONNX compatibility, Hub
   publishing, large fixtures and checkpoint pitfalls. Read the relevant section before working on those surfaces.
+- **Release verification:** Run `env -u UV_PROJECT_ENVIRONMENT python tests/doctor/verify_release.py` in the development
+  shell. Otherwise the skill scanner can inspect devenv's packages instead of the isolated wheel.
+- **LibreYOLO26 parity:** Construct the upstream network from the checkpoint's nested `arch`. Use the top-level
+  checkpoint values for evaluation thresholds and quality exponents. In particular, the deployed OBB quality exponent
+  differs from the architecture default. Check preprocessing independently before comparing raw outputs. Resolve inputs
+  with `meristax.vision.get_image_preprocessing_spec(variant)`. The letterbox coordinate scale is the nominal ratio
+  before rounding the two raster dimensions.
 - **Executable docs:** Run `pytest -n 2 tests/test_docs_snippets.py tests/test_docs_links.py tests/test_examples.py`
   inside the development shell. Each public Python fence runs offline in page order. Use `docs-test:requires=<module>`
   for optional dependencies and exercise them in the strict CI job. Put external qualifications in `docs/dev/`. Use the
-  guide's `mx`-prefixed aliases. Check [developer verification](docs/dev/testing.md) for running live tests.
+  guide's `mx`-prefixed aliases. Check [developer verification](docs/dev/testing.md) for running live tests. Fragment
+  links from `docs/how-to/training/index.md` need an explicit `<a id="..."></a>` at the destination. The API reference
+  generator checks these separately from Markdown heading slugs.
 - **Integration:** Install the Auxinax wheel in an isolated environment to qualify the entire stack. A worker that
   replaces `PYTHONPATH` cannot see a sibling import override. Count only committed updates via `update_with_status(...)`
   and `status.update_applied`. A finite loss can have a nonfinite gradient.

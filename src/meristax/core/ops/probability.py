@@ -244,3 +244,14 @@ def softmax_cross_entropy_with_logit_targets(
     working = logits.astype(working_dtype)
     targets = jax.lax.stop_gradient(target_logits.astype(working_dtype))
     return _cross_entropy_with_logit_targets(working, targets).astype(dtype)
+
+
+def joint_logit(class_logit: jax.Array, presence_logit: jax.Array) -> jax.Array:
+    """Return the logit of ``sigmoid(class) * sigmoid(presence)`` in float32.
+
+    The product passes through :func:`inverse_sigmoid`, so the joint logit stays
+    within about +/- 6.9.
+    """
+    class_probability = jax.nn.sigmoid(class_logit.astype(jnp.float32))
+    presence_probability = jax.nn.sigmoid(presence_logit.astype(jnp.float32))
+    return inverse_sigmoid(class_probability * presence_probability)

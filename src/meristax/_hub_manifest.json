@@ -1279,6 +1279,396 @@
       "subfolder": null,
       "total_weight_bytes": 21986080
     },
+    "libreyolo26_l": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "437ab85355dff102ee32f9e64ca97ee8bb1702f19766f41ea1cef6a9d96caa33",
+        "model.safetensors": "48fef7fbccaf2476ab694fe48a2782e714c28251ec192494063bcd833d8cc57e"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-l",
+      "revision": "05d2da5872b5b5820b7ee887a6a8ae83b965ee88",
+      "subfolder": null,
+      "total_weight_bytes": 126201684
+    },
+    "libreyolo26_l_cls": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "59c71366c25e52f7980bacd45ea7d1b81890765fc9834cfb080c0a5bcb591c50",
+        "model.safetensors": "b88624afd180871e0dfb4cb66a5d090a9d944809bf9744c8469482a82f412113"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-l-cls",
+      "revision": "1f57443c5c8b24b6917841c120d06d73ffec0380",
+      "subfolder": null,
+      "total_weight_bytes": 62650568
+    },
+    "libreyolo26_l_obb": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "6e8da391a648e96b298e839d08e5d60ba11375409c44a50bcd5adff9d7f4fe41",
+        "model.safetensors": "6de1f7d47fc0cb451a3e282a51262cd62a6d31204a10c7b1bc8e1efc0c594d2d"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-l-obb",
+      "revision": "53649f5fbebee37595e61cf9095f747da2703e83",
+      "subfolder": null,
+      "total_weight_bytes": 129170028
+    },
+    "libreyolo26_l_obj365": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "cbdde521e7b08e7ec399e0922dfb9dcda6fd3088ac1250ffc678da5e2c6865eb",
+        "model.safetensors": "76e9ce5132b38cdb3bca616367c0d78fa081d7071700fc5d8c9c1bdb9c4c5a42"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-l-obj365",
+      "revision": "d44f2dbe19e063d441076ee414589c191b2d0b23",
+      "subfolder": null,
+      "total_weight_bytes": 127299528
+    },
+    "libreyolo26_l_pose": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "66caed2f04a04f99251fc2e707c52ca25603304e76b8c4634640414b86410d67",
+        "model.safetensors": "bbf3dd817da5a61d7ff48b7d5cd4aa4d1b85a8fd5d541d16b9208d4f76abbed5"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-l-pose",
+      "revision": "5c77f22867b83c62ee6dbe9f5b86f77e3a740090",
+      "subfolder": null,
+      "total_weight_bytes": 147077936
+    },
+    "libreyolo26_l_seg": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "03d18514718280255dd13bc1b46dd1eac84447508911a58243f2d68d92a31373",
+        "model.safetensors": "5f04c8e1508901b3b07c56d6a46caec0feaccb1116efdbe7d12ba5cf457c7732"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-l-seg",
+      "revision": "d428b05bfff1e8ff95199013ec0f3a65864b074d",
+      "subfolder": null,
+      "total_weight_bytes": 133383200
+    },
+    "libreyolo26_m": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "dbd687ef592a58fe64587a7ab591fcc4296f2c347f72d626e87559f58a5bd14a",
+        "model.safetensors": "46bb3340a517e90956e3c592c853ccd8e25d4064f2999608d5de56798c6474ef"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-m",
+      "revision": "fbd114152ec2455f76f2ddecbb14107b0581cdc5",
+      "subfolder": null,
+      "total_weight_bytes": 49860444
+    },
+    "libreyolo26_m_cls": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "e8dda762ac60d214a615781ee5748df80b8dba84011d735e2a08567f29dfca2f",
+        "model.safetensors": "c0261ad85f75646d3d28656ee56a9ce6e842da1ebd46de9abb006cea38573701"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-m-cls",
+      "revision": "66e3529d9471deb3fdeb2a24f43403d2c70bc6f5",
+      "subfolder": null,
+      "total_weight_bytes": 30404264
+    },
+    "libreyolo26_m_obb": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "0ae563505432336af7cc8ddc854ffabe4822497586f8987e16543fb7d6ad688d",
+        "model.safetensors": "f1842f9b7780685400beb2d8fa46682c331e460be19e574eb38e8a8b8038a24e"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-m-obb",
+      "revision": "1874ff08e7bbb98f2a5a0e272eb25959cb23ff10",
+      "subfolder": null,
+      "total_weight_bytes": 51354332
+    },
+    "libreyolo26_m_obj365": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "a9eac868ed065c1c0bab42b043ac613de5dbc60b5f74af274ab4b09035a6e0a6",
+        "model.safetensors": "e8a2e897f6bb6345d15ce6d3140dfff83efdc5715f8cdbc7abd61c6316a4548c"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-m-obj365",
+      "revision": "17123a788240ad3b908ac2666331c02cf838a237",
+      "subfolder": null,
+      "total_weight_bytes": 50529472
+    },
+    "libreyolo26_m_pose": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "51e9e4843efd4ee57b00b0589a3caece0e225cc362d470c7a3c6bd2169387ef4",
+        "model.safetensors": "ccd25b81a4a8d18a7aa1aab3dc166f79cbc9adae61738f1149f26221038cb32a"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-m-pose",
+      "revision": "c1cbff120daef12a20aada9bcc725e5067229dfa",
+      "subfolder": null,
+      "total_weight_bytes": 68213272
+    },
+    "libreyolo26_m_seg": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "9a2f100c0feb78250df3c534b9237ceaa7de977192f03367db46442581c4ec41",
+        "model.safetensors": "82bca77a475f828cd83853ad882b37208243a0eefab9dc74fb30af93bf88b82f"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-m-seg",
+      "revision": "308d0664ad582c06b339a23ad11f609d702d6d13",
+      "subfolder": null,
+      "total_weight_bytes": 54192168
+    },
+    "libreyolo26_n": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "3124e0662ccbc05cf9eb134b7f80356f8a4419aa6c4576083ef43d6358564ec3",
+        "model.safetensors": "90011278b7f9988b4d3762984b8b8fea226fda619be391b81efcd5a4a367a451"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-n",
+      "revision": "66a125afad15f081398f97a9c7cf6d570982c1a7",
+      "subfolder": null,
+      "total_weight_bytes": 13705004
+    },
+    "libreyolo26_n_cls": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "e6085726eeb3e42e1ddeed7e12777e428490eabf516c59f675e46b5c0dd17191",
+        "model.safetensors": "1e143bee318262aeb8f378f13d5af59c6617a406dc900f9e1b51e91e910dbebd"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-n-cls",
+      "revision": "5c2f5faa986facd31ddd9bb882ea675c50a8b9c6",
+      "subfolder": null,
+      "total_weight_bytes": 11568948
+    },
+    "libreyolo26_n_obb": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "66dac06f51295f4b5368e525379f364811012de4046764922f42fa91cdb28897",
+        "model.safetensors": "39e94f1e1010228e996405dbc8ff0c02402161edbfca9b6a4b976aa2e3f53996"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-n-obb",
+      "revision": "db5c9871f3388c1bfd97b608790a3e43127f140e",
+      "subfolder": null,
+      "total_weight_bytes": 14223732
+    },
+    "libreyolo26_n_obj365": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "1ea881619b47b8b532ffe370b668ced17a929c7d4760e87b14a4694a6b85e41f",
+        "model.safetensors": "feb25cd230e135759ce4f1800add2240cc01f4c9228806ad6d0772002b75f4a6"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-n-obj365",
+      "revision": "c8914c0f4c574118cf64cdf2dffa7f140273d27e",
+      "subfolder": null,
+      "total_weight_bytes": 14042280
+    },
+    "libreyolo26_n_pose": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "01427bad58f42ee10122ec005c9b54b4651338de743a9b6a1df790a98520ed8b",
+        "model.safetensors": "d8dc104da35725908cba181167c58902e2ee3663dc9dfd52747f59328d24d537"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-n-pose",
+      "revision": "6001c9955638891f97bc8fdffa0dfd42bac3f58d",
+      "subfolder": null,
+      "total_weight_bytes": 18168344
+    },
+    "libreyolo26_n_seg": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "2b7e83cdec3d6f810d500ebceb399163ec80ebd0b261043ce772f44878ff18d7",
+        "model.safetensors": "44542dc5e8f01b57f2eb89cb8e9c3fc5e8604a46d90140c9cbcd8156718b71f1"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-n-seg",
+      "revision": "aa47f0ec99eaf9aa69f26b276a77265432df44a4",
+      "subfolder": null,
+      "total_weight_bytes": 14695588
+    },
+    "libreyolo26_s": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "43d01058a974826de7421ec41a77be74c5b33c38fce19d3ef11907bab93ff8bd",
+        "model.safetensors": "c2cc93097a38b541ea48d97fcb49545f35a988612492122352e46d33b205b202"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-s",
+      "revision": "4d0ea5486466d74be3de20a259bb9fff49b2bc44",
+      "subfolder": null,
+      "total_weight_bytes": 37084972
+    },
+    "libreyolo26_s_cls": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "309a5c55f082ac57387807718c05f43ad4f4ba925cdf8821a7296c2a5ee63032",
+        "model.safetensors": "f5efb3fb9c296ad688fcddacc679169cec5dad289c925b258d60946b3064fc34"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-s-cls",
+      "revision": "04d8b84ea1e9d40e2ab65757f0161c10bc0b0c06",
+      "subfolder": null,
+      "total_weight_bytes": 12973904
+    },
+    "libreyolo26_s_obb": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "c39eefc963fb103c4c2e2c7c7255db8f23c080607c5817165f9ca791c8367310",
+        "model.safetensors": "26bfa4694f148a28c010575a3f92b20bfbe43c2760eac7ea5331bd03934e8daa"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-s-obb",
+      "revision": "2e30a583b9ca33b17feaf02321aaaf435b9018d9",
+      "subfolder": null,
+      "total_weight_bytes": 38296996
+    },
+    "libreyolo26_s_obj365": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "a7900b306a26767ec9d0a8e517d8b0a088e522224aa91fd5333208655269c79a",
+        "model.safetensors": "d6f1b6f5bc6547b4c6d91d6c75e13ba42a172b0b28828d9ecaa44111a1b7b3e2"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-s-obj365",
+      "revision": "05889e1470b198e15cf5480fd234beff1253f39c",
+      "subfolder": null,
+      "total_weight_bytes": 37535120
+    },
+    "libreyolo26_s_pose": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "f47fa511c474ca9fa34b7de4208cf79d64292c52f62eb7bf25d776593e23b4c3",
+        "model.safetensors": "2bfbfb6ded8fc7cf3ddf51a0e692e14616121cbc5b4d999d9cacd791ad6454b1"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-s-pose",
+      "revision": "7f335be0e6e0e80382a88ef0aeaa1ff434c1b058",
+      "subfolder": null,
+      "total_weight_bytes": 47952352
+    },
+    "libreyolo26_s_seg": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "31e1fe1de1556f9b0a7ea581958db165508f8d4e1e264b09b4c0702ad6d12998",
+        "model.safetensors": "d02e795c2944b97d98537b440ccbe917afdd10d61d32c5fcf915fa0c477b9814"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-s-seg",
+      "revision": "0a1bbfdd7fef9d74856f42831a02eff99d434408",
+      "subfolder": null,
+      "total_weight_bytes": 39393592
+    },
+    "libreyolo26_xl": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "2351bcf0ed7508c16dbdcde69b6acacd41b565aba864fbd64e4aeca28b378bbb",
+        "model.safetensors": "23cd286139e731ec26ced17edfd786aad1f5cc5f8a698f547ba74f41d5998054"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-xl",
+      "revision": "6617c3505f01ffa2e1055437acd880cbc740334a",
+      "subfolder": null,
+      "total_weight_bytes": 221726140
+    },
+    "libreyolo26_xl_cls": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "7971402cad16641a84c17e32abd30a674c9a0506f727bb31785fd65c50aad9c3",
+        "model.safetensors": "0a94f50429cb7a02c5f5f046c236190dccfeccd6408a118af334b9cae3f45931"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-xl-cls",
+      "revision": "e91f24566daf185e922f5369e3153ca13cb22450",
+      "subfolder": null,
+      "total_weight_bytes": 141970408
+    },
+    "libreyolo26_xl_obb": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "e57df58ab4230b848a81a115bbbd5d785eddb0bd41f6f4e27822a9f687df0b99",
+        "model.safetensors": "cbc7e691cfa08cef9a2257633b3a7a170ecf75ef331acec974e2b2154e7f1b64"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-xl-obb",
+      "revision": "21521412c5d416fd42f74411ea3da7aec47245bc",
+      "subfolder": null,
+      "total_weight_bytes": 224976620
+    },
+    "libreyolo26_xl_obj365": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "fb93476c94c5910e9309906a3fe0b523f65496a8a1fa3785919b16af6bfce18b",
+        "model.safetensors": "9c6c031a0f31cde4f001a893b1434d51fcd0772950882ea0b0f2d88055aeb1ba"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-xl-obj365",
+      "revision": "8e37e90dd86a835b6e0985a98179ca9f9614b46f",
+      "subfolder": null,
+      "total_weight_bytes": 222988128
+    },
+    "libreyolo26_xl_pose": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "238638c67df81e5a7591844710ffe1a58704d1e0d426f1bcd41e41d03f0f3e64",
+        "model.safetensors": "3c30f0f42fdabef2f42f18d80945b3d0eda53c1ef80748fe74d7b4955f18842b"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-xl-pose",
+      "revision": "c08a2073b0fb0f0642182fb8f53e6fa82e64811b",
+      "subfolder": null,
+      "total_weight_bytes": 242526680
+    },
+    "libreyolo26_xl_seg": {
+      "family": "libreyolo26",
+      "files": {
+        "config.json": "28d90956d4b08f2443dbd58e8d5500341e186afed36f03bc5a92249f16f20c96",
+        "model.safetensors": "20b1e48ab3dbf807ad0ad8ec6d631309ffc514da4cc173baee399b02284f2949"
+      },
+      "license": "apache-2.0",
+      "modality": "vision",
+      "repo_id": "RhizomeResearch/libreyolo26-xl-seg",
+      "revision": "103752165e3bc130c1c1fa3762033769c3c8bc33",
+      "subfolder": null,
+      "total_weight_bytes": 231093600
+    },
     "lingbot_vitb16": {
       "family": "lingbot",
       "files": {

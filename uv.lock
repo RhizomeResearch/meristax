@@ -8,12 +8,12 @@ resolution-markers = [
     "python_full_version == '3.13.*' and sys_platform == 'win32' and extra != 'extra-8-meristax-multimodal' and extra != 'extra-8-meristax-tokenizers' and extra == 'group-8-meristax-reference'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten' and extra != 'extra-8-meristax-multimodal' and extra != 'extra-8-meristax-tokenizers' and extra == 'group-8-meristax-reference'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'extra-8-meristax-multimodal' and extra != 'extra-8-meristax-tokenizers' and extra == 'group-8-meristax-reference'",
+    "python_full_version >= '3.13' and extra == 'extra-8-meristax-tokenizers' and extra != 'group-8-meristax-reference'",
+    "python_full_version >= '3.13' and extra != 'extra-8-meristax-tokenizers' and extra != 'group-8-meristax-reference'",
     "python_full_version < '3.13' and sys_platform == 'win32' and extra != 'extra-8-meristax-multimodal' and extra != 'extra-8-meristax-tokenizers' and extra == 'group-8-meristax-reference'",
     "python_full_version < '3.13' and sys_platform == 'emscripten' and extra != 'extra-8-meristax-multimodal' and extra != 'extra-8-meristax-tokenizers' and extra == 'group-8-meristax-reference'",
     "python_full_version < '3.13' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'extra-8-meristax-multimodal' and extra != 'extra-8-meristax-tokenizers' and extra == 'group-8-meristax-reference'",
-    "python_full_version >= '3.13' and extra == 'extra-8-meristax-tokenizers' and extra != 'group-8-meristax-reference'",
     "python_full_version < '3.13' and extra == 'extra-8-meristax-tokenizers' and extra != 'group-8-meristax-reference'",
-    "python_full_version >= '3.13' and extra != 'extra-8-meristax-tokenizers' and extra != 'group-8-meristax-reference'",
     "python_full_version < '3.13' and extra != 'extra-8-meristax-tokenizers' and extra != 'group-8-meristax-reference'",
 ]
 conflicts = [[
@@ -782,31 +782,14 @@ wheels = [
 [[package]]
 name = "lignax"
 version = "0.3.0"
-source = { editable = "../lignax" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jax" },
     { name = "ml-dtypes" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "jax", specifier = ">=0.11.2" },
-    { name = "ml-dtypes", specifier = ">=0.5.0" },
-    { name = "scipy", marker = "extra == 'milp'", specifier = ">=1.14.1" },
-]
-provides-extras = ["milp"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "coverage", extras = ["toml"], specifier = ">=7.6.0" },
-    { name = "mdformat", specifier = "==1.0.0" },
-    { name = "mdformat-footnote", specifier = "==0.1.3" },
-    { name = "mdformat-gfm", specifier = "==1.0.0" },
-    { name = "mdformat-myst", specifier = "==0.3.0" },
-    { name = "pre-commit", specifier = ">=4.5.1" },
-    { name = "pytest", specifier = ">=9.0.0" },
-    { name = "ruff", specifier = ">=0.17.6" },
-    { name = "ty", specifier = ">=1.3.0" },
+sdist = { url = "https://files.pythonhosted.org/packages/c4/c7/4f11fcd14ce8737155f8227a6426619a27870a14788fdea6b17a5556ca9b/lignax-0.3.0.tar.gz", hash = "sha256:dec1f85f45629279d2e04e592a94b9b753432dd5dbb31033b0f9b30d3038afe0", size = 217632, upload-time = "2026-12-19T14:20:05.673Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4e/54/5e89e0f6c714d6363b4e6ec77c9404c7ae57de72b235ce6e3f5f2a9d4454/lignax-0.3.0-py3-none-any.whl", hash = "sha256:3c7453c3323a9c17a88640cc2b9a077f2e0578f5dcf5f9355a09aba315cf86dd", size = 202802, upload-time = "2026-12-19T14:20:04.135Z" },
 ]
 
 [[package]]
@@ -1058,7 +1041,7 @@ wheels = [
 
 [[package]]
 name = "meristax"
-version = "3.0.0"
+version = "3.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "banax" },
@@ -1131,7 +1114,7 @@ requires-dist = [
     { name = "jax", specifier = ">=0.11.2" },
     { name = "jax2onnx", marker = "extra == 'onnx'", specifier = ">=0.19.0" },
     { name = "jaxlib", specifier = ">=0.11.2" },
-    { name = "lignax", editable = "../lignax" },
+    { name = "lignax", specifier = ">=0.3.0,<0.4.0" },
     { name = "loguru", specifier = ">=0.7.3" },
     { name = "matplotlib", marker = "extra == 'extras'", specifier = ">=3.10.1" },
     { name = "meristax", extras = ["tokenizers"], marker = "extra == 'multimodal'" },

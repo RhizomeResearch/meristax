@@ -97,6 +97,7 @@ def test_preprocessing_spec_fingerprint_and_task_prompts():
     as_dict = spec.to_dict()
     assert isinstance(as_dict["supported_soft_tokens"], list)
     assert as_dict["supported_soft_tokens"] == [70, 140, 280, 560, 1120]
+    assert type(spec).from_dict(as_dict) == spec
     fp = spec.fingerprint()
     assert fp.startswith("sha256:") and len(fp) == len("sha256:") + 64
     assert fp == EmbeddingGemma2PreprocessingSpec().fingerprint()

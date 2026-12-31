@@ -7,7 +7,12 @@ import jax.random as jr
 import numpy as np
 import pytest
 
-from meristax.vision.ops import grid_sample, resize_bilinear, roi_align
+from meristax.vision.ops import (
+    grid_sample,
+    resize_bilinear,
+    roi_align,
+    upsample_nearest,
+)
 
 KEY = jr.PRNGKey(0)
 
@@ -295,3 +300,12 @@ def test_bilinear_resize_matches_torch(
     np.testing.assert_allclose(
         np.asarray(output).ravel()[indices], values, rtol=1e-5, atol=1e-5
     )
+
+
+def test_upsample_nearest_replicates_each_pixel_in_both_spatial_axes():
+    pixels = jnp.arange(24, dtype=jnp.bfloat16).reshape(2, 2, 2, 3)
+    doubled = upsample_nearest(pixels)
+    assert doubled.dtype == pixels.dtype
+    for row in range(2):
+        for col in range(2):
+            np.testing.assert_array_equal(doubled[..., row::2, col::2], pixels)

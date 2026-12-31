@@ -3,6 +3,24 @@
 All notable changes to Meristax (formerly Equimo) are documented here. The library follows Semantic Versioning from
 version 2.0.0 onward.
 
+## [3.1.0] - Unreleased
+
+### Added
+
+- [LibreYOLO26](docs/how-to/detection.md) for object detection, instance segmentation, pose estimation, oriented boxes
+  and classification. All five sizes support pretrained inference and fine-tuning, including the five Objects365
+  detectors. The 30 checkpoints use the standard factories and strict weight verification.
+- A reusable HGNetV2 backbone, feature pyramids, detection geometry, suppression, mask restoration and training targets.
+  Inference uses stored BatchNorm statistics. Convert a model explicitly when fine-tuning should update those
+  statistics.
+- Serializable image and AST preprocessing settings for optional Xylax batch pipelines. NaFlex and EmbeddingGemma2 keep
+  their model-specific patch and token layouts.
+
+### Changed
+
+- SAM 3 uses shared packed attention and vision operations while preserving checkpoint paths.
+- The development lock resolves Lignax 0.3.0 from PyPI, so a standalone checkout can build and run the test suite.
+
 ## [3.0.0] - 2026-12-08
 
 ### Added

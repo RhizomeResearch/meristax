@@ -12,6 +12,7 @@ attnet = import_module("meristax.vision.models.attnet")
 convnext = import_module("meristax.vision.models.convnext")
 deq = import_module("meristax.vision.models.deq")
 iformer = import_module("meristax.vision.models.iformer")
+libreyolo26 = import_module("meristax.vision.models.libreyolo26")
 lowformer = import_module("meristax.vision.models.lowformer")
 mobilenet = import_module("meristax.vision.models.mobilenet")
 reduceformer = import_module("meristax.vision.models.reduceformer")
@@ -40,6 +41,7 @@ MODEL_VARIANT_REGISTRIES = (
     ModelVariantRegistryCase("convnext", convnext, convnext._CONVNEXT_REGISTRY),
     ModelVariantRegistryCase("deq", deq, deq._DEQ_REGISTRY),
     ModelVariantRegistryCase("iformer", iformer, iformer._IFORMER_REGISTRY),
+    ModelVariantRegistryCase("libreyolo26", libreyolo26, libreyolo26.VARIANTS),
     ModelVariantRegistryCase("lowformer", lowformer, lowformer._LOWFORMER_REGISTRY),
     ModelVariantRegistryCase("mobilenetv3", mobilenet, mobilenet._MOBILENET_REGISTRY),
     ModelVariantRegistryCase(

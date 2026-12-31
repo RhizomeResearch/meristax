@@ -1,9 +1,9 @@
 # Mixed Precision and Performance
 
-Meristax models run in whatever dtype their parameters and inputs have: modules never cast weights or inputs behind your
-back. This page shows how to run `bfloat16` inference, train with float32 master weights and `bfloat16` compute, build
-optimizer masks, keep an EMA copy, and use the GPU-specific knobs: TF32 control, the cuDNN fused-attention kernel, and
-gradient checkpointing. Read it before training or serving a model in reduced precision.
+Choose the model's compute dtype by casting its floating parameters and inputs together. This page shows how to run
+`bfloat16` inference, train with float32 master weights and `bfloat16` compute, build optimizer masks, keep an EMA copy,
+and use the GPU-specific knobs: TF32 control, the cuDNN fused-attention kernel, and gradient checkpointing. Read it
+before training or serving a model in reduced precision.
 
 ## Run Inference in `bfloat16`
 
@@ -53,6 +53,10 @@ Checkpoints load in the dtype they were saved in, so apply the same cast after l
 `dtype=jnp.bfloat16` to `from_pretrained` / pretrained factories). `save_model` stores the dtype as it is. Note that
 `EmbeddingGemma2` explicitly rejects `jnp.float16` weights and inputs with `ValueError` because its USM Conformer
 activations overflow `float16`; use `bfloat16` or `float32` instead.
+
+For [LibreYOLO26](../how-to/detection.md) with `bfloat16` parameters and inputs, raw heads and mask prototypes stay in
+`bfloat16`. Decoding computes class probabilities, box coordinates and scores in `float32`. Stateful BatchNorm keeps
+running moments in `float32`.
 
 ## Train with Float32 Master Weights
 

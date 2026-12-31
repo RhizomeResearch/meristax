@@ -10,6 +10,13 @@ index there.
 - Most model calls take one example. Map the model across images with `jax.vmap`. Check the modality contract before
   mapping T0 forecasts, TabPFN tables or fused multimodal inputs. For deterministic inference pass `inference=True` and
   `key=None` where supported. Stateful layers also need the matching model state.
+- For LibreYOLO26, use `meristax.vision.get_image_preprocessing_spec(variant).preprocess` on RGB images and
+  `model.predict` for inference. Filter dense outputs by `valid`. Fine-tune raw outputs with `inference=False` and
+  `detection_loss`. Convert with `with_batch_norm_state` before building the plan only when updating running statistics.
+  Follow the [detection guide](https://docs.rhizome-labs.com/libraries/meristax/how-to/detection.md).
+- Pass the image or AST spec's `to_dict()` to the corresponding Xylax builder for batched inputs. Use
+  `DetectionTargets.from_instances` for dense labels. The AST checkpoint frontend differs from the original training
+  recipe.
 - Use `meristax.training.prepare_training` for fresh or adapted models. Install heads and adapters first. Inspect the
   report and optimize only `plan.trainable`. A stopped gradient alone leaves weights exposed to decay. Pass the frozen
   partition into compiled steps, outside donation. Rebuild the plan after replacing a head or changing quantizer roles.

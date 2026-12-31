@@ -10,13 +10,17 @@ from einops import rearrange
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
 from meristax.core._prng import split_optional_key
-from meristax.core.layers.attention import CrossAttention
-from meristax.core.layers.ffn import LinearStack, Mlp
-from meristax.core.layers.norm import LayerNorm2d, layer_norm
+from meristax.core.layers.ffn import LinearStack
+from meristax.core.layers.norm import LayerNorm2d
 from meristax.core.parameters import buffer
-from meristax.vision.layers.convolution import upsample_twofold
-from meristax.vision.layers.posemb import dense_fourier_encoding, fourier_encoding
-from meristax.vision.models.sam3._reference_init import conv_transpose, trunc_normal
+from meristax.vision.layers.posemb import (
+    ImagePositionEncoding,
+    dense_fourier_encoding,
+    fourier_encoding,
+)
+from meristax.vision.layers.segmentation import MaskUpsampler
+from meristax.vision.layers.transformer import TwoWayTransformer
+from meristax.vision.models.sam3._reference_init import trunc_normal
 from meristax.vision.models.sam3.encoder import ImageFeatures
 
 _STABILITY_OFFSET = 0.05
@@ -124,22 +128,6 @@ class MultiplexOutput(eqx.Module):
     mask_tokens: Float[Array, "slots masks dim"]
 
 
-class ImagePositionEncoding(eqx.Module):
-    """Fourier position encoding of the tracker's feature grid."""
-
-    fourier_matrix: Float[Array, "2 fourier"] = buffer()
-    grid: int = eqx.field(static=True)
-    image_size: int = eqx.field(static=True)
-
-    def __init__(self, dim: int, grid: int, image_size: int, *, key: PRNGKeyArray):
-        self.fourier_matrix = jr.normal(key, (2, dim // 2))
-        self.grid = grid
-        self.image_size = image_size
-
-    def __call__(self, dtype: jnp.dtype) -> Float[Array, "dim grid grid"]:
-        return dense_fourier_encoding(self.fourier_matrix, self.grid, dtype)
-
-
 class PromptEncoder(eqx.Module):
     """Encode points, boxes and low-resolution masks as decoder prompts."""
 
@@ -232,216 +220,6 @@ class PromptEncoder(eqx.Module):
             prompt.has_mask, self._downscale_mask(prompt.mask_input), no_mask
         )
         return tokens, valid, dense
-
-
-class TwoWayBlock(eqx.Module):
-    """Post-norm block updating prompt tokens from the image and back.
-
-    Position encodings go on the queries and the keys of each attention. The
-    first block's self-attention takes no position encoding and adds no residual.
-    """
-
-    attn: CrossAttention
-    norm1: eqx.nn.LayerNorm
-    cross_attn: tuple[CrossAttention, CrossAttention]
-    norm2: eqx.nn.LayerNorm
-    mlp: Mlp
-    norm3: eqx.nn.LayerNorm
-    norm4: eqx.nn.LayerNorm
-    use_token_position: bool = eqx.field(static=True)
-
-    def __init__(
-        self,
-        dim: int,
-        num_heads: int,
-        ffn_features: int,
-        *,
-        key: PRNGKeyArray,
-        use_token_position: bool,
-    ):
-        key_attn, key_to_image, key_to_token, key_mlp = jr.split(key, 4)
-        self.attn = CrossAttention(dim, num_heads, key=key_attn)
-        self.norm1 = eqx.nn.LayerNorm(dim)
-        self.cross_attn = (
-            CrossAttention(dim, num_heads, internal_dim=dim // 2, key=key_to_image),
-            CrossAttention(dim, num_heads, internal_dim=dim // 2, key=key_to_token),
-        )
-        self.norm2 = eqx.nn.LayerNorm(dim)
-        self.mlp = Mlp(dim, hidden_dim=ffn_features, act_layer="relu", key=key_mlp)
-        self.norm3 = eqx.nn.LayerNorm(dim)
-        self.norm4 = eqx.nn.LayerNorm(dim)
-        self.use_token_position = use_token_position
-
-    def __call__(
-        self,
-        tokens: Float[Array, "tokens dim"],
-        image: Float[Array, "keys dim"],
-        token_pos: Float[Array, "tokens dim"],
-        image_pos: Float[Array, "keys dim"],
-        valid: Bool[Array, " tokens"],
-        *,
-        key: PRNGKeyArray | None = None,
-        inference: bool = True,
-    ) -> tuple[Float[Array, "tokens dim"], Float[Array, "keys dim"]]:
-        key_attn, key_to_image, key_to_token, key_mlp = split_optional_key(
-            key, 4, inference=inference
-        )
-        if self.use_token_position:
-            positioned = tokens + token_pos
-            tokens = layer_norm(
-                self.norm1,
-                tokens
-                + self.attn(
-                    positioned,
-                    positioned,
-                    values=tokens,
-                    key_mask=valid,
-                    key=key_attn,
-                    inference=inference,
-                ),
-            )
-        else:
-            tokens = layer_norm(
-                self.norm1,
-                self.attn(
-                    tokens, tokens, key_mask=valid, key=key_attn, inference=inference
-                ),
-            )
-        token_to_image, image_to_token = self.cross_attn
-        tokens = layer_norm(
-            self.norm2,
-            tokens
-            + token_to_image(
-                tokens + token_pos,
-                image + image_pos,
-                values=image,
-                key=key_to_image,
-                inference=inference,
-            ),
-        )
-        tokens = layer_norm(
-            self.norm3, tokens + self.mlp(tokens, key_mlp, inference=inference)
-        )
-        attended = image_to_token(
-            image + image_pos,
-            tokens + token_pos,
-            values=tokens,
-            key_mask=valid,
-            key=key_to_token,
-            inference=inference,
-        )
-        return tokens, layer_norm(self.norm4, image + attended)
-
-
-class TwoWayTransformer(eqx.Module):
-    """Transformer shared by the interactive and multiplex mask decoders."""
-
-    blocks: tuple[TwoWayBlock, ...]
-    cross_attn: CrossAttention
-    norm: eqx.nn.LayerNorm
-
-    def __init__(
-        self,
-        dim: int,
-        num_heads: int,
-        ffn_features: int,
-        depth: int,
-        *,
-        key: PRNGKeyArray,
-    ):
-        key_blocks, key_final = jr.split(key)
-        self.blocks = tuple(
-            TwoWayBlock(
-                dim,
-                num_heads,
-                ffn_features,
-                use_token_position=index > 0,
-                key=block_key,
-            )
-            for index, block_key in enumerate(jr.split(key_blocks, depth))
-        )
-        self.cross_attn = CrossAttention(
-            dim, num_heads, internal_dim=dim // 2, key=key_final
-        )
-        self.norm = eqx.nn.LayerNorm(dim)
-
-    def __call__(
-        self,
-        tokens: Float[Array, "tokens dim"],
-        image: Float[Array, "keys dim"],
-        image_pos: Float[Array, "keys dim"],
-        valid: Bool[Array, " tokens"],
-        *,
-        key: PRNGKeyArray | None = None,
-        inference: bool = True,
-    ) -> tuple[Float[Array, "tokens dim"], Float[Array, "keys dim"]]:
-        """Return the updated tokens and image; the input tokens are the positions."""
-        key_final, *block_keys = split_optional_key(
-            key, len(self.blocks) + 1, inference=inference
-        )
-        token_pos = tokens
-        for block, block_key in zip(self.blocks, block_keys):
-            tokens, image = block(
-                tokens,
-                image,
-                token_pos,
-                image_pos,
-                valid,
-                key=block_key,
-                inference=inference,
-            )
-        attended = self.cross_attn(
-            tokens + token_pos,
-            image + image_pos,
-            values=image,
-            key=key_final,
-            inference=inference,
-        )
-        return layer_norm(self.norm, tokens + attended), image
-
-
-class MaskUpsampler(eqx.Module):
-    """Upsample decoder features fourfold, fusing the two high-resolution levels."""
-
-    conv_s0: eqx.nn.Conv2d
-    conv_s1: eqx.nn.Conv2d
-    deconvs: tuple[eqx.nn.ConvTranspose2d, eqx.nn.ConvTranspose2d]
-    norm: LayerNorm2d
-
-    def __init__(self, dim: int, *, key: PRNGKeyArray):
-        key_s0, key_s1, key_d0, key_d1 = jr.split(key, 4)
-        self.conv_s0 = eqx.nn.Conv2d(dim, dim // 8, 1, key=key_s0)
-        self.conv_s1 = eqx.nn.Conv2d(dim, dim // 4, 1, key=key_s1)
-        self.deconvs = (
-            conv_transpose(
-                eqx.nn.ConvTranspose2d(dim, dim // 4, 2, stride=2, key=key_d0),
-                key=key_d0,
-            ),
-            conv_transpose(
-                eqx.nn.ConvTranspose2d(dim // 4, dim // 8, 2, stride=2, key=key_d1),
-                key=key_d1,
-            ),
-        )
-        self.norm = LayerNorm2d(dim // 4)
-
-    def project(
-        self, high_res: tuple[jax.Array, jax.Array]
-    ) -> tuple[jax.Array, jax.Array]:
-        """Project the two high-resolution levels to the upsampler's widths."""
-        high, middle = high_res
-        return self.conv_s0(high), self.conv_s1(middle)
-
-    def __call__(
-        self,
-        image: Float[Array, "dim grid grid"],
-        high_res: tuple[jax.Array, jax.Array],
-    ) -> Float[Array, "pixel height width"]:
-        """Upsample ``image``, adding levels already passed through :meth:`project`."""
-        high, middle = high_res
-        x = upsample_twofold(self.deconvs[0], image) + middle
-        x = jax.nn.gelu(self.norm(x), approximate=False)
-        x = upsample_twofold(self.deconvs[1], x) + high
-        return jax.nn.gelu(x, approximate=False)
 
 
 class MaskDecoder(eqx.Module):

@@ -4,7 +4,8 @@ Meristax has two query-based segmentation heads for Vision Transformer backbones
 into the last blocks of the encoder, and PMT, a trainable plain mask decoder on a frozen encoder. Both predict a set of
 query masks with class scores, which `meristax.vision.segmentation` turns into semantic maps, panoptic segments and
 instance masks. This page covers inference and post-processing; for training see the links at the end. For promptable
-and open-vocabulary segmentation, see [SAM 3.1](sam3.md).
+and open-vocabulary segmentation, see [SAM 3.1](sam3.md). For instance masks from a detector, see
+[LibreYOLO26](detection.md).
 
 ## Query predictions
 

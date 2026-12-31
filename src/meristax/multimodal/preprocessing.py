@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import hashlib
 import itertools
-import json
 import math
 import os
 from collections.abc import Mapping, Sequence
@@ -18,6 +16,7 @@ import ml_dtypes
 import numpy as np
 import numpy.typing as npt
 
+from meristax._preprocessing import fingerprint
 from meristax.audio.io import (
     decode_pcm16_wav,
     mono_float32,
@@ -104,11 +103,15 @@ class EmbeddingGemma2PreprocessingSpec:
         payload["supported_soft_tokens"] = list(self.supported_soft_tokens)
         return payload
 
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> EmbeddingGemma2PreprocessingSpec:
+        fields = dict(payload)
+        if "supported_soft_tokens" in fields:
+            fields["supported_soft_tokens"] = tuple(fields["supported_soft_tokens"])
+        return cls(**fields)
+
     def fingerprint(self) -> str:
-        encoded = json.dumps(
-            self.to_dict(), sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
-        return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+        return fingerprint(self.to_dict())
 
 
 _DEFAULT_SPEC = EmbeddingGemma2PreprocessingSpec()

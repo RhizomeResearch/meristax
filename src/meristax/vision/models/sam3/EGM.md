@@ -53,7 +53,8 @@ Meristax's license.
   `memory_attention(x, x_pos, memory_image, memory, memory_image_pos, *, num_spatial_keys, key_lengths)`, and
   `mask_decoder(image, image_pos, high_res, slot_valid) -> MultiplexOutput`, where `high_res` already went through
   `mask_decoder.upsampler.project`. `[tracker.py:Sam3Tracker]`, `[tracker.py:MemoryEncoder]`,
-  `[tracker.py:MemoryAttention]`, `[interactive.py:ImagePositionEncoding]`, `[interactive.py:MultiplexMaskDecoder]`
+  `[tracker.py:MemoryAttention]`, `[../../layers/posemb.py:ImagePositionEncoding]`,
+  `[interactive.py:MultiplexMaskDecoder]`
 - Experimental tracking steps on `Sam3`:
   `propagate(state, features, frame_index, key=None, inference=True, *, num_frames=None) -> TrackOutput`,
   `associate(detections, tracks, state) -> Association` and `commit(state, features, tracks, plan) -> TrackerState`.
@@ -97,10 +98,10 @@ Meristax's license.
   `[video.py:AssociationPolicy]`, `[video.py:TrackedObject]`, `[video.py:AssociationPolicy.reserve_object_id]`,
   `[video.py:AssociationPolicy.remove_object]`, `[video.py:AssociationPolicy.live_objects]`,
   `[video.py:Sam3VideoTracker._render]`
-- Building blocks not in their module's `__all__`, reached through the fields of `Sam3`: `GeometryBlock`, `FusionBlock`,
-  `FusionEncoder`, `BoxRelativeBias`, `ConceptDecoder`, `DotProductScoring`, `PixelStage`, `SegmentationHead`
-  (`detector.py`); `PyramidLevel`, `FeaturePyramid`, `TriNeck` (`encoder.py`); `TwoWayBlock`, `MaskUpsampler`,
-  `MaskDecoder`, `InteractiveHead` (`interactive.py`).
+- [Vision layers](../../layers/EGM.md) supply `ViTDetBlock`, `PyramidLevel`, `FeaturePyramid`, `BoxRelativeBias`,
+  `PixelStage`, `TwoWayBlock`, `TwoWayTransformer`, `ImagePositionEncoding` and `MaskUpsampler`. The SAM 3.1 modules
+  compose these in `TriNeck` and `ViTDetTrunk` (`encoder.py`), `ConceptDecoder` and `SegmentationHead` (`detector.py`),
+  and the single and multiplex mask decoders (`interactive.py`).
 - `SegmentationHead._one_sided_input_children()` returns `("instance_proj",)`: that projection reads the ReLU ending the
   last `PixelStage`, so `meristax.quantize.activation_plan(asymmetry="auto")` gives it an unsigned quantizer.
   `[detector.py:SegmentationHead]`
@@ -155,10 +156,11 @@ for the published configuration in bfloat16 (`G = 72`, `S = 16`, `dim = 256`, ab
   children; a block with two cross-attentions holds them in a tuple named `cross_attn`. Both parents carry the
   `attention` tags, so `attention.proj` selects cross-attention projections too. Attention blocks sit in lists named
   `blocks`, and the parts trained by head-only fine-tuning sit under `detector.head`. `[detector.py:DetectorHead]`,
-  `[encoder.py:ViTDetBlock]`, `[interactive.py:TwoWayTransformer]`, `[../../../core/tags.py:_add_attention_tags]`
+  `[../../layers/transformer.py:ViTDetBlock]`, `[../../layers/transformer.py:TwoWayTransformer]`,
+  `[../../../core/tags.py:_add_attention_tags]`
 - The trunk's position table covers one window and is tiled at run time; `img_size` must divide into patches and then
   windows. Each `ViTDetBlock` partitions its own windows, so the blocks stay one flat list. `[encoder.py:ViTDetTrunk]`,
-  `[encoder.py:ViTDetBlock]`
+  `[../../layers/transformer.py:ViTDetBlock]`
 - `dim` must be divisible by 8, or building the detector raises `ValueError`. `[detector.py:ConceptDetector]`
 - RoPE tables are computed while tracing and rotate width before height, by exchanging `VisionRoPE`'s grid axes.
   `[../../layers/posemb.py:VisionRoPE.width_first_factors]`
@@ -176,10 +178,11 @@ for the published configuration in bfloat16 (`G = 72`, `S = 16`, `dim = 256`, ab
   `TriNeck` pyramids, the geometry-encoder blocks and the memory-fuser blocks are each built from one key and start
   identical. Fusion-encoder, decoder and memory-attention blocks draw their own matrices but share the first block's 1-D
   leaves (`share_vectors`), because `TransformerWrapper` redraws only parameters with more than one dimension. Every
-  other layer keeps the Equinox default, which equals PyTorch's. `xavier_uniform` comes from
-  `meristax.core.layers.weight_init`. `[_reference_init.py]`, `[encoder.py:ViTDetBlock]`, `[encoder.py:TriNeck]`,
-  `[detector.py:GeometryEncoder]`, `[detector.py:FusionEncoder]`, `[detector.py:ConceptDecoder]`,
-  `[tracker.py:MemoryEncoder]`, `[tracker.py:MemoryAttention]`, `[tracker.py:Sam3Tracker]`
+  other layer keeps the Equinox default, which equals PyTorch's. `xavier_uniform` and `init_conv_transpose` come from
+  `meristax.core.layers.weight_init`. `[_reference_init.py]`, `[../../layers/transformer.py:ViTDetBlock]`,
+  `[encoder.py:TriNeck]`, `[detector.py:GeometryEncoder]`, `[detector.py:FusionEncoder]`,
+  `[detector.py:ConceptDecoder]`, `[tracker.py:MemoryEncoder]`, `[tracker.py:MemoryAttention]`,
+  `[tracker.py:Sam3Tracker]`
 - Prompt tokens out of use are masked from attention, so their contents have no effect on the output: padded exemplars,
   padded points and the box corners when there is no box. The appended padding point takes part, and an empty prompt
   also encodes one padding point in the first slot. `[interactive.py:PromptEncoder]`, `[detector.py:GeometryEncoder]`
@@ -189,8 +192,8 @@ for the published configuration in bfloat16 (`G = 72`, `S = 16`, `dim = 256`, ab
   `[../../../core/layers/norm.py:layer_norm]`, `[detector.py:DecoderBlock]`,
   `[../../../core/layers/attention.py:_fused_attention]`
 - The joint logit is `inverse_sigmoid(sigmoid(class) * sigmoid(presence))`; `inverse_sigmoid` clamps to 1e-3, so it
-  stays within about +/-6.9. `decode_concepts` does not apply presence again. `[detector.py:joint_logit]`,
-  `[decoding.py:decode_concepts]`
+  stays within about +/-6.9. `decode_concepts` does not apply presence again.
+  `[../../../core/ops/probability.py:joint_logit]`, `[decoding.py:decode_concepts]`
 - Mask selection counts point labels including the two box corners: with at most one and no mask prompt, the best of the
   three multimask outputs by predicted IoU; otherwise the single-mask output unless its stability score is below 0.98.
   `[interactive.py:_select_mask]`
@@ -202,7 +205,7 @@ for the published configuration in bfloat16 (`G = 72`, `S = 16`, `dim = 256`, ab
   keys. RoPE repeats per memory frame and leaves pointers unrotated. Without cuDNN, queries run in blocks of 1,024,
   because float32 logits against every key would not fit in memory. The attention's `act_quant` is forwarded to
   `chunked_attention`, and the cuDNN path raises `ValueError` while it is active. `[tracker.py:MemoryAttention]`,
-  `[tracker.py:_memory_key_rotary]`, `[tracker.py:_chunked_attention]`, `[tracker.py:_attend_packed_memory]`
+  `[tracker.py:_memory_key_rotary]`, `[../../../core/layers/attention.py:CrossAttention.attend_packed]`
 - Every endpoint that takes `key` and `inference` (`features`, `encode_image`, `detect`, `predict_interactive`,
   `propagate`, `commit`) hands them to every `CrossAttention`, core `Mlp`, memory-fuser `ConvNeXtBlock`, and linear
   called on vectors (through `_apply_linear` with distinct sites, as in `GeometryEncoder`, `DotProductScoring`,
@@ -213,7 +216,7 @@ for the published configuration in bfloat16 (`G = 72`, `S = 16`, `dim = 256`, ab
   `[tracker.py:Sam3Tracker.propagate]`
 - Where SAM 3 vmaps, each slice folds its index into the key with `fold_in_for_mode`, so training draws dropout per
   ViTDet window, per decoder layer for scoring, per tracker bucket in `propagate` and memory encoding, and per input
-  mask in `commit`. `[encoder.py:ViTDetBlock.__call__]`, `[detector.py:ConceptDetector.__call__]`,
+  mask in `commit`. `[../../layers/transformer.py:ViTDetBlock.__call__]`, `[detector.py:ConceptDetector.__call__]`,
   `[tracker.py:Sam3Tracker.propagate]`, `[tracker.py:Sam3Tracker._encode_memories]`,
   `[tracker.py:Sam3Tracker._input_mask_outputs]`
 - Every core `LinearStack` head receives its own key and the mode, which reach its layers at sites `0..n-1`, so LoRA and
@@ -224,7 +227,7 @@ for the published configuration in bfloat16 (`G = 72`, `S = 16`, `dim = 256`, ab
   compute dtype of the first parameter of each embedding's first layer (`_parameter_dtype`, which inspects
   `QArray`/`FakeQuantized` logical compute dtypes and unwraps `_is_resolution_wrapper` / PEFT wrappers).
   `[../../../core/layers/ffn.py:LinearStack.__call__]`, `[detector.py:_parameter_dtype]`,
-  `[detector.py:BoxRelativeBias.__call__]`
+  `[../../layers/posemb.py:BoxRelativeBias.__call__]`
 - `Sam3Tracker.commit_point_object` and `commit_point_step` take no key and always run in inference, as helpers for the
   video predictor's point tracks, so wrapper dropout is skipped there. `Sam3.associate` has no layers.
   `[tracker.py:Sam3Tracker.commit_point_object]`, `[tracker.py:Sam3Tracker.commit_point_step]`
@@ -302,7 +305,8 @@ for the published configuration in bfloat16 (`G = 72`, `S = 16`, `dim = 256`, ab
   a missing checkpoint fail; the video tests also need the pinned video fixture from
   `RhizomeResearch/meristax-test-fixtures`. Locally, the placeholder-token test also needs the `tokenizers` extra
   (`uv sync --extra tokenizers`) or it skips. Memory attention chunking delegates to
-  `meristax.core.layers.attention.chunked_attention` via `[tracker.py:_chunked_attention]`. On CPU the file peaks at
-  about 14 GiB RSS, and the two 48-frame video tests dominate the run time (each took 50 to 70 minutes on a loaded
-  8-core machine).
-- cuDNN attention needs a CUDA machine; see "Environment and Commands" in `AGENTS.md` for running the GPU-only tests.
+  `meristax.core.layers.attention.chunked_attention` via `CrossAttention.attend_packed`. On CPU the file peaks at about
+  14 GiB RSS, and the two 48-frame video tests dominate the run time (each took 50 to 70 minutes on a loaded 8-core
+  machine).
+- For cuDNN and packed attention checks on CUDA, follow the
+  [GPU qualification](../../../../../docs/dev/qualification/sam3.md#gpu-checks).

@@ -44,7 +44,7 @@ for its building blocks; shared layers live in `meristax.core`.
 | Namespace                | Contents                                                                                          |
 | ------------------------ | ------------------------------------------------------------------------------------------------- |
 | `meristax.core`          | Shared layers and registries, float32-safe ops, Deep Equilibrium layers, EMA, parameter masks     |
-| `meristax.vision`        | Vision models (`meristax.vision.models`), vision layers, image loading, segmentation utilities    |
+| `meristax.vision`        | Vision models (`meristax.vision.models`), layers, image preparation, detection and segmentation   |
 | `meristax.language`      | Text encoders, the causal text transformer, and tokenizers                                        |
 | `meristax.audio`         | Audio Spectrogram Transformer, audio layers, and pure-NumPy waveform preprocessing                |
 | `meristax.multimodal`    | Fused multimodal architectures (`EmbeddingGemma2`) and JAX-free host preprocessing                |
@@ -196,13 +196,14 @@ print(cost_analysis(model, image))  # {'memory_mib': ..., 'gflops': ..., 'mparam
 
 ## Discover Models
 
-The experimental `meristax.catalog` describes model variants without building them: input contracts, checkpoint
-identifiers, and provenance. It covers one representative model per modality today.
+The experimental `meristax.catalog` describes input contracts, checkpoint identifiers and provenance without building
+models. It covers all 30 LibreYOLO26 checkpoints and representative ViT, AST, TabPFN and T0 variants.
 
 ```python
 from meristax.catalog import list_models, model_info
 
 print([info.key for info in list_models()])
+print([info.variant for info in list_models(family="libreyolo26")])
 info = model_info("vision/dinov2_vits14_reg")
 print(info.constructor, info.inputs[0].shape)
 ```
@@ -211,9 +212,9 @@ See [pretrained models](reference/pretrained.md#experimental-model-catalog) for 
 
 ## Where Next
 
-- Models by modality: [vision](how-to/vision.md), [segmentation](how-to/segmentation.md), [SAM 3.1](how-to/sam3.md),
-  [language](how-to/language.md), [audio](how-to/audio.md), [tabular](how-to/tabular.md),
-  [time series](how-to/timeseries.md).
+- Models by modality: [vision](how-to/vision.md), [object detection](how-to/detection.md),
+  [segmentation](how-to/segmentation.md), [SAM 3.1](how-to/sam3.md), [language](how-to/language.md),
+  [audio](how-to/audio.md), [tabular](how-to/tabular.md), [time series](how-to/timeseries.md).
 - [Pretrained models](reference/pretrained.md): identifiers, factories, licenses, and the download cache.
 - [Fine-tuning](how-to/training/index.md): trainability plans, PEFT, heads, and optimizer integration.
 - [Checkpoints](how-to/checkpoints.md): saving and loading your own models.

@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import math
 import wave
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
 from os import PathLike
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any, Self
 
 import numpy as np
+
+from meristax._preprocessing import fingerprint
 
 __all__ = [
     "AudioPreprocessingSpec",
@@ -65,6 +69,19 @@ class AudioPreprocessingSpec:
     crop_policy: str
     padding_policy: str
     padding_value: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"schema": "ast-v1", **asdict(self)}
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> Self:
+        fields = dict(payload)
+        if fields.pop("schema", None) != "ast-v1":
+            raise ValueError("Expected ast-v1 preprocessing specification.")
+        return cls(**fields)
+
+    def fingerprint(self) -> str:
+        return fingerprint(self.to_dict())
 
     def __post_init__(self) -> None:
         if not self.variant or not self.checkpoint or not self.checkpoint_revision:

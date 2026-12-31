@@ -12,6 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
 EXTRAS = {
+    "training/libreyolo26.py": "auxinax",
     "training/quantized_recovery.py": "auxinax",
     "training/quantized_classifier.py": "auxinax",
     "training/quantized_retrieval.py": "auxinax",

@@ -4,6 +4,7 @@
 
 - [Vision](vision.md) covers image encoders, feature extraction and patch masking. Use [segmentation](segmentation.md)
   for semantic or panoptic outputs and [SAM 3.1](sam3.md) for prompts and tracking.
+- [Object detection](detection.md) covers LibreYOLO26 inference and fine-tuning across five tasks.
 - [Language](language.md) covers tokenization and text features. [Audio](audio.md) covers waveform and spectrogram
   inputs.
 - [Multimodal](multimodal.md) covers fused towers, host preprocessing and collation.

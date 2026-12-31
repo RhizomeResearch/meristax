@@ -82,7 +82,6 @@ from meristax.vision.layers.patch import ConvPatchEmbed, SEPatchMerging
 from meristax.vision.layers.squeeze_excite import SEModule
 from meristax.vision.models import VisionTransformer
 from meristax.vision.models.sam3.detector import SegmentationHead
-from meristax.vision.models.sam3.tracker import _attend_packed_memory
 
 
 def _dyn_q() -> lignax.DynamicQuantizer:
@@ -1078,20 +1077,22 @@ def test_audio_attention_position_table_is_a_quantized_product_operand():
     )
 
 
-def test_sam3_packed_memory_attention_applies_the_attention_quantizers():
+def test_packed_cross_attention_applies_the_attention_quantizers():
     attention = CrossAttention(16, 2, key=jr.PRNGKey(90))
     k_query, k_key, k_value = jr.split(jr.PRNGKey(91), 3)
     arguments = (
         jr.normal(k_query, (5, 16)),
         jr.normal(k_key, (7, 16)),
         jr.normal(k_value, (7, 16)),
-        make_1d_rotary_factors(5, 8, theta=10000.0),
-        make_1d_rotary_factors(7, 8, theta=10000.0),
         jnp.asarray(6),
     )
-    float_out = _attend_packed_memory(attention, *arguments, key=None, inference=True)
+    rotary = {
+        "rotary": make_1d_rotary_factors(5, 8, theta=10000.0),
+        "key_rotary": make_1d_rotary_factors(7, 8, theta=10000.0),
+    }
+    float_out = attention.attend_packed(*arguments, chunk_size=3, **rotary)
     zero_values = _with_act_quant(attention, AttentionActQuant(v=_Zero()))
-    out = _attend_packed_memory(zero_values, *arguments, key=None, inference=True)
+    out = zero_values.attend_packed(*arguments, chunk_size=3, **rotary)
     # With the values zeroed only the output projection of zeros is left.
     expected = jax.vmap(attention.proj)(jnp.zeros((5, attention.internal_dim)))
     assert not jnp.allclose(float_out, expected, atol=1e-3)

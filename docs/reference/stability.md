@@ -63,7 +63,7 @@ documents (`meristax.training.bundle` and `meristax.training.calibration`, versi
 tensor file. Readers validate the documents and every `safetensors` header against `CheckpointLimits` and the template
 before reading any tensor. Saves are byte-identical for the same model, metadata, and Meristax/JAX/Equinox versions.
 
-Meristax 3.0 reads only this format. The `.tar.lz4` archives of Equimo 2.x and earlier Meristax versions, including the
+Meristax 3.x reads only this format. The `.tar.lz4` archives of Equimo 2.x and earlier Meristax versions, including the
 schema-less Equimo 2.0-alpha archives and the pre-2.8 layouts that stored computed tables, are outside this contract,
 and so are Equimo v1 archives and the removed v1 `load_model` API. The published checkpoints were converted to the
 current format, without the older stored values (pre-2.8 computed tables and TabPFN's always-zero norm bias), and each

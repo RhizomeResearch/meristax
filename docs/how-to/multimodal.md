@@ -300,12 +300,7 @@ from meristax.multimodal import EmbeddingGemma2PreprocessingSpec
 expected_spec = EmbeddingGemma2PreprocessingSpec()
 # Round-trip the JSON payload stored in text/config.json["input_spec"] and verify exact parity:
 checkpoint_input_spec = json.loads(json.dumps(expected_spec.to_dict()))
-loaded_spec = EmbeddingGemma2PreprocessingSpec(
-    **{
-        **checkpoint_input_spec,
-        "supported_soft_tokens": tuple(checkpoint_input_spec["supported_soft_tokens"]),
-    }
-)
+loaded_spec = EmbeddingGemma2PreprocessingSpec.from_dict(checkpoint_input_spec)
 assert loaded_spec.fingerprint() == expected_spec.fingerprint()
 print(expected_spec.supported_soft_tokens)  # (70, 140, 280, 560, 1120)
 print(expected_spec.fingerprint())  # sha256:... (prompt-independent parity contract for xylax/Grain)
@@ -335,12 +330,7 @@ class EmbeddingGemma2HostWorker:
 
     def __init__(self, checkpoint_input_spec: dict, *, tokenizer=None):
         local_spec = EmbeddingGemma2PreprocessingSpec()
-        remote_spec = EmbeddingGemma2PreprocessingSpec(
-            **{
-                **checkpoint_input_spec,
-                "supported_soft_tokens": tuple(checkpoint_input_spec["supported_soft_tokens"]),
-            }
-        )
+        remote_spec = EmbeddingGemma2PreprocessingSpec.from_dict(checkpoint_input_spec)
         if remote_spec.fingerprint() != local_spec.fingerprint():
             raise ValueError("Worker preprocessing spec does not match checkpoint input_spec.")
         self.tokenizer = tokenizer

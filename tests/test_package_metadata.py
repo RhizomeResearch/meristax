@@ -4,6 +4,8 @@ from pathlib import Path
 
 from packaging.specifiers import SpecifierSet
 
+import meristax
+
 PYTHON_CLASSIFIER_PREFIX = "Programming Language :: Python :: "
 SUPPORTED_PYTHON_VERSIONS = {"3.12", "3.13", "3.14"}
 
@@ -38,8 +40,7 @@ def test_stable_release_metadata_and_documents_are_present():
     pyproject = tomllib.loads((root / "pyproject.toml").read_text())["project"]
     package_metadata = importlib.metadata.metadata("meristax")
 
-    assert pyproject["version"] == "3.0.0"
-    assert package_metadata["Version"] == "3.0.0"
+    assert pyproject["version"] == package_metadata["Version"] == meristax.__version__
     assert package_metadata["License-Expression"] == "MIT AND Apache-2.0"
     assert "Development Status :: 5 - Production/Stable" in pyproject["classifiers"]
     assert "Development Status :: 5 - Production/Stable" in package_metadata.get_all(
@@ -59,6 +60,7 @@ def test_stable_release_metadata_and_documents_are_present():
         "LICENSES/pretrained/dinov2-Apache-2.0.txt",
         "LICENSES/pretrained/dinov3-License.md",
         "LICENSES/pretrained/eupe-FAIR-Noncommercial-Research-License.md",
+        "LICENSES/pretrained/libreyolo26-Apache-2.0.txt",
         "LICENSES/pretrained/sam-License.md",
         "LICENSES/pretrained/siglip2-Apache-2.0.txt",
         "LICENSES/pretrained/t0-alpha-Apache-2.0.txt",
@@ -75,6 +77,9 @@ def test_stable_release_metadata_and_documents_are_present():
     readme = (root / "README.md").read_text()
     assert "[Checkpoint compatibility](docs/reference/compatibility.md)" in readme
     changelog = (root / "CHANGELOG.md").read_text()
+    assert f"## [{meristax.__version__}]" in changelog
+    index = (root / "docs/index.md").read_text()
+    assert index.startswith(f"# Meristax {meristax.__version__} Documentation")
     assert "### Equimo 2 compatibility" in changelog
     assert "[Meristax compatibility](docs/reference/compatibility.md)" in changelog
     assert "[stability policy](docs/reference/stability.md)" in readme

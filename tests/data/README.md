@@ -35,6 +35,10 @@ The reference group covers the tracked generators' published dependencies (`tran
 Face access terms and authenticating with `hf auth login` or `HF_TOKEN`. TIPS and EUPE still require their separately
 cloned upstream source trees; local paths must never be written into the provenance file.
 
+For the six LibreYOLO26 references use the [pinned source and weight files](../../docs/dev/qualification/libreyolo26.md)
+and the per-entry generator environment. The fixtures store raw tensors flattened in the upstream model's output order.
+The generator promotes both inputs and the reference network to float64 to isolate parameter conversion errors.
+
 ## Generate and review
 
 Never generate directly into `tests/data`. Use the exact command recorded for the fixture, replacing documented

@@ -102,6 +102,7 @@ def test_reference_matrix_tracks_every_available_pretrained_path_fixture():
         "dinov3",
         "embeddinggemma2",
         "eupe",
+        "libreyolo26",
         "sam31",
         "siglip2",
         "t0",

@@ -1,16 +1,24 @@
 __all__ = [
+    "CSPPAFPN",
     "MMSA",
     "SHMA",
     "SHSA",
+    "SPPF",
     "SQA",
     # Attention
     "Attention",
     "AttentionBlock",
+    "AuxiliaryHead",
+    "BatchNormCall",
     # Generic Layers
     "BlockChunk",
+    "BoxRelativeBias",
+    "CSPStage",
+    "ChannelBatchNorm",
     # Positional Embeddings
     "CompositeVisionRoPE",
     "ConvAttention",
+    "ConvBatchNorm",
     # Downsampler
     "ConvNeXtDownsampler",
     "ConvNeXtStem",
@@ -27,9 +35,12 @@ __all__ = [
     "DyT",
     # Squeeze-and-Excitation
     "EffectiveSEModule",
+    "FeaturePyramid",
+    "FrozenBatchNorm",
     "HATBlock",
     # Wavelet
     "HWDConv",
+    "ImagePositionEncoding",
     "LayerNorm2d",
     "LayerScale",
     "LearnedPosEmbed",
@@ -38,16 +49,21 @@ __all__ = [
     "LowFormerBlock",
     # Mixer
     "Mamba2Mixer",
+    "MaskUpsampler",
     "MllaBlock",
     "Mlp",
     "PWSEDownsampler",
+    "PartialAttention",
     "PartialFormerBlock",
     "PatchEmbedding",
     "PatchMerging",
+    "PixelStage",
     "PosCNN",
     "PosCNN2D",
     "PosEmbMLPSwinv1D",
     "PosEmbMLPSwinv2D",
+    "PrototypeHead",
+    "PyramidLevel",
     "RFAttention",
     "RFAttentionBlock",
     "RMSNorm2d",
@@ -57,12 +73,19 @@ __all__ = [
     "SEModule",
     "SEPatchMerging",
     "SHMABlock",
+    "SeparableConv",
+    "SkeletonAttention",
     "SwiGlu",
     "SwiGluFused",
+    "TwoWayBlock",
+    "TwoWayTransformer",
+    "ViTDetBlock",
     "VisionRoPE",
     "WeightNormLinear",
     "WindowedAttention",
     "WindowedSequence",
+    "freeze_batch_norm",
+    "fuse_batch_norm",
     # Activation
     "get_act",
     "get_attn",
@@ -77,6 +100,7 @@ __all__ = [
     "get_posemb",
     "get_se",
     "get_wavelet",
+    "make_conv3x3",
     "register_act",
     "register_attn",
     "register_attn_block",
@@ -89,6 +113,7 @@ __all__ = [
     "register_posemb",
     "register_se",
     "register_wavelet",
+    "with_batch_norm_state",
 ]
 
 from meristax.core.layers.activation import get_act, register_act
@@ -136,15 +161,28 @@ from .attention import (
     LinearAttention,
     LowFormerBlock,
     MllaBlock,
+    PartialAttention,
     PartialFormerBlock,
     RFAttention,
     RFAttentionBlock,
     SHMABlock,
+    SkeletonAttention,
     WindowedAttention,
     get_attn,
     get_attn_block,
     register_attn,
     register_attn_block,
+)
+from .batch_norm import (
+    BatchNormCall,
+    ChannelBatchNorm,
+    ConvBatchNorm,
+    FrozenBatchNorm,
+    SeparableConv,
+    freeze_batch_norm,
+    fuse_batch_norm,
+    make_conv3x3,
+    with_batch_norm_state,
 )
 from .downsample import (
     ConvNeXtDownsampler,
@@ -163,8 +201,10 @@ from .patch import (
     register_patch,
 )
 from .posemb import (
+    BoxRelativeBias,
     CompositeVisionRoPE,
     DinoRoPE,
+    ImagePositionEncoding,
     LearnedPosEmbed,
     PosCNN,
     PosCNN2D,
@@ -175,11 +215,14 @@ from .posemb import (
     get_posemb,
     register_posemb,
 )
+from .pyramid import CSPPAFPN, SPPF, CSPStage, FeaturePyramid, PyramidLevel
 from .registry import get_layer
+from .segmentation import AuxiliaryHead, MaskUpsampler, PixelStage, PrototypeHead
 from .squeeze_excite import (
     EffectiveSEModule,
     SEModule,
     get_se,
     register_se,
 )
+from .transformer import TwoWayBlock, TwoWayTransformer, ViTDetBlock
 from .wavelet import HWDConv, get_wavelet, register_wavelet

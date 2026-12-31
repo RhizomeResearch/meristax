@@ -6,4 +6,6 @@
   validation.
 - [Accelerator qualification](gpu-workloads.md) and [benchmark commands](qualification/benchmarks.md) contain hardware
   and checkpoint prerequisites.
+- [LibreYOLO26 qualification](qualification/libreyolo26.md) covers conversion, upstream parity and prediction
+  benchmarks.
 - [Development environment](environment.md) records numerical, packaging and contributor tooling pitfalls.

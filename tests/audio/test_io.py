@@ -38,6 +38,10 @@ def test_checkpoint_specs_are_immutable_and_complete():
         "f826b80d28226b62986cc218e5cec390b1096902"
     )
     assert type(AUDIOSPEC)(**asdict(AUDIOSPEC)) == AUDIOSPEC
+    assert type(AUDIOSPEC).from_dict(AUDIOSPEC.to_dict()) == AUDIOSPEC
+    assert AUDIOSPEC.fingerprint() != SPEECHSPEC.fingerprint()
+    with pytest.raises(ValueError, match="ast-v1"):
+        type(AUDIOSPEC).from_dict(SPEECHSPEC.to_dict() | {"schema": "other"})
     with pytest.raises(FrozenInstanceError):
         AUDIOSPEC.max_frames = 10
 

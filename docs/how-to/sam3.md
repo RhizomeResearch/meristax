@@ -105,6 +105,20 @@ prediction. `mask_logits` holds the single-mask output first and the three multi
 label (counting a box's two corners) and no mask input, `selected` is the best multimask output by predicted IoU;
 otherwise it is the single-mask output unless its stability score is below 0.98.
 
+## Reuse the encoder and decoder layers
+
+For a custom image encoder, import `ViTDetBlock` and `FeaturePyramid` from `meristax.vision.layers`. Use a square
+feature grid with `window_size=0` for global attention or a window size that divides the grid. The
+[feature pyramid example](detection.md#reuse-the-feature-pyramid) shows how to produce three scales from one map.
+
+For interactive segmentation, `TwoWayTransformer` updates prompt and image tokens using a boolean prompt validity mask.
+Run `MaskUpsampler.project` on the two high-resolution feature maps once per image and reuse the projections across
+prompts.
+
+For a variable number of memory tokens, `meristax.core.layers.CrossAttention.attend_packed` takes projected queries and
+keys, unprojected values and the valid key count. Put valid keys first. The XLA implementation processes `chunk_size`
+queries at a time to bound memory use. The cuDNN implementation consumes the count directly.
+
 ## Low precision and memory
 
 The examples above load the models in bfloat16 and cast the image to match, the supported mode on a GPU. Float32 at 1008

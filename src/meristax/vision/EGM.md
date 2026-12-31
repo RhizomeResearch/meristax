@@ -2,25 +2,35 @@
 
 ## Overview
 
-The vision modality of Meristax: registered image models, vision-specific layers, query-segmentation training utilities,
-JAX-free NaFlex host preprocessing, and top-level helpers for image loading, segmentation post-processing, and bounded
-PMT checkpoints. `__init__.py` lazily re-exports the JAX-free NaFlex host helpers from sibling `naflex.py` through
-module `__getattr__` so data-loading workers (`xylax`, Grain) can import `meristax.vision` or `meristax.vision.naflex`
-without initializing JAX or Equinox; import subpackages explicitly (`meristax.vision.models`, `meristax.vision.layers`,
-`meristax.vision.query_training`) or the top-level modules below, including the sampling operations in
-`meristax.vision.ops`.
+The vision modality contains registered image models, vision-specific layers, detection and query-segmentation training
+utilities, image loading, post-processing and bounded PMT checkpoints. `__init__.py` lazily re-exports the host helpers
+from `image_preprocessing.py` and `naflex.py` so data-loading workers can prepare images without initializing JAX or
+Equinox. Import the model, layer, training and post-processing subpackages explicitly.
 
 ## Interface
 
 ### Subpackages
 
+- [`detection`](./detection/EGM.md) provides box geometry, NMS, mask reconstruction and coordinate restoration.
+- [`detection_training`](./detection_training/EGM.md) provides padded targets, task-aligned matching and losses.
 - [`layers`](./layers/EGM.md): attention, convolution, patch, downsampling, positional-embedding,
-  squeeze-and-excitation, and wavelet layers with name-keyed registries and the cross-registry resolver `get_layer`.
+  squeeze-and-excitation, transformer, feature pyramid, segmentation and wavelet layers. Registered families share the
+  cross-registry resolver `get_layer`.
 - [`models`](./models/EGM.md): registered architectures (`vit`, `convnext`, `deq`, `eomt`, `pmt`, `fastervit`,
-  `iformer`, `lowformer`, `mlla`, `vssd`, `attnet`, `mobilenetv3`, `partialformer`, `reduceformer`, `shvit`, `sam3`) and
-  named preset factories, auto-exported through each module's `__all__`.
+  `iformer`, `lowformer`, `mlla`, `vssd`, `attnet`, `mobilenetv3`, `partialformer`, `reduceformer`, `shvit`, `sam3`,
+  `libreyolo26`) and named preset factories, auto-exported through each module's `__all__`.
 - [`query_training`](./query_training/EGM.md): JAX-native query matching, point sampling, and Mask2Former-style
   segmentation losses for EoMT and PMT outputs.
+
+### Image preprocessing (`image_preprocessing.py`)
+
+- `get_image_preprocessing_spec(variant)` uses the JAX-free `_libreyolo26.py` inventory shared with the factories.
+  `ImagePreprocessingSpec(size, task, num_classes)` supports `to_dict`, `from_dict` and `fingerprint` for `rgb-v1`.
+  `preprocess(image, *, dtype=np.float32)` takes nonempty HWC uint8 RGB input and returns
+  `PreparedImage(pixels, transform)` with CHW pixels and `ImageTransform(original_size, scale, padding)`.
+  `original_size` uses height, width order. `padding` uses x, y order and stores negative crop offsets for
+  classification. Only classification needs Pillow from `meristax[extras]`. `ImageTransform.from_geometry` reads one
+  Xylax evaluation letterbox record using the nominal isotropic scale.
 
 ### NaFlex host preprocessing (`naflex.py`, lazily re-exported by `__init__.py`)
 
@@ -51,15 +61,21 @@ without initializing JAX or Equinox; import subpackages explicitly (`meristax.vi
 
 ### Sampling operations (`ops.py`)
 
+- `upsample_nearest(x)` repeats the final two axes twofold, preserving leading dimensions and dtype.
+  `[ops.py:upsample_nearest]`
+
 - `roi_align(features (C, H, W), boxes (N, 4), output_size, spatial_scale=1.0, sampling_ratio=-1, aligned=False) -> (N, C, out_h, out_w)`:
   `torchvision.ops.roi_align`'s CUDA kernel for one image, with `(x1, y1, x2, y2)` boxes multiplied by `spatial_scale`;
   samples outside the map read the border pixel. `[ops.py:roi_align]`
+
 - `resize_bilinear(x (..., H, W), size) -> (..., out_h, out_w)`: float32 resize that matches
   `torch.nn.functional.interpolate(mode="bilinear", align_corners=False)` on CUDA, including its float32 sample
   positions. `[ops.py:resize_bilinear]`
+
 - `resize_bilinear_antialias(x (..., H, W), size) -> (..., out_h, out_w)`: float32 resize that matches
   `torch.nn.functional.interpolate(mode="bilinear", align_corners=False, antialias=True)`: each axis uses a triangle
   filter widened by its downscale factor, and upscaling is plain bilinear. `[ops.py:resize_bilinear_antialias]`
+
 - `grid_sample(features (C, H, W), points (N, 2)) -> (N, C)`: `torch.nn.functional.grid_sample` with bilinear
   interpolation, `align_corners=False` and zero padding, for `(x, y)` points in `[-1, 1]`. `[ops.py:grid_sample]`
 
@@ -118,13 +134,14 @@ without initializing JAX or Equinox; import subpackages explicitly (`meristax.vi
 
 ## Invariants
 
-- Importing `meristax.vision` or `meristax.vision.naflex` never imports `jax`, `equinox`, `huggingface_hub`, `lignax`,
-  `torch`, `tensorflow`, or `meristax.vision.models` (`[__init__.py:__getattr__]`). `preprocess_naflex` lazily imports
-  Pillow, raising `ImportError` naming the `extras` extra when absent, and rejects float arrays, CHW arrays, mismatched
-  `mean`/`std`, non-positive `std`, invalid `resampling`, and non-floating `dtype` (`[naflex.py:preprocess_naflex]`,
-  `[naflex.py:_require_pillow]`). `NaFlexPreprocessingSpec.from_dict` rejects unknown and missing required fields, and
-  `collate_naflex` rejects empty inputs, non-`NaFlexImage` items, mismatched patch shapes or dtypes, and `max_patches`
-  below the longest item (`[naflex.py:NaFlexPreprocessingSpec.from_dict]`, `[naflex.py:collate_naflex]`).
+- Importing `meristax.vision`, `meristax.vision.image_preprocessing` or `meristax.vision.naflex` never imports `jax`,
+  `equinox`, `huggingface_hub`, `lignax`, `torch`, `tensorflow`, or `meristax.vision.models`
+  (`[__init__.py:__getattr__]`). `preprocess_naflex` lazily imports Pillow, raising `ImportError` naming the `extras`
+  extra when absent, and rejects float arrays, CHW arrays, mismatched `mean`/`std`, non-positive `std`, invalid
+  `resampling`, and non-floating `dtype` (`[naflex.py:preprocess_naflex]`, `[naflex.py:_require_pillow]`).
+  `NaFlexPreprocessingSpec.from_dict` rejects unknown and missing required fields, and `collate_naflex` rejects empty
+  inputs, non-`NaFlexImage` items, mismatched patch shapes or dtypes, and `max_patches` below the longest item
+  (`[naflex.py:NaFlexPreprocessingSpec.from_dict]`, `[naflex.py:collate_naflex]`).
 - `load_image` raises `ValueError` when only one of `mean` / `std` is given, and requires Pillow, raising an
   `ImportError` naming the `extras` extra when it is missing. `[io.py:load_image]`
 - `roi_align` with `sampling_ratio <= 0` takes `ceil(roi_size / output_size)` samples per bin and axis, evaluated
@@ -186,6 +203,7 @@ without initializing JAX or Equinox; import subpackages explicitly (`meristax.vi
 
 ## Verification
 
+- `devenv shell -- uv run pytest tests/vision/test_detection.py tests/vision/test_libreyolo26.py tests/multimodal/test_import_firewall.py -n 0 -q`
 - Run:
   `devenv shell -- uv run pytest tests/vision/test_io.py tests/vision/test_naflex.py tests/vision/test_ops.py tests/vision/test_eomt.py tests/vision/test_pmt.py tests/vision/test_query_training.py tests/vision/test_models.py tests/vision/test_attention.py tests/vision/test_convolution.py tests/vision/test_segmentation.py tests/vision/test_sam3_tiny_reference.py::test_antialiased_resize_matches_torch tests/test_optional_dependencies.py::test_load_image_missing_pillow_names_extras_extra tests/test_optional_dependencies.py::test_vision_preprocess_naflex_missing_pillow_names_extras_extra tests/multimodal/test_import_firewall.py -q`
 - `tests/vision/test_sam3_tiny_reference.py::test_antialiased_resize_matches_torch` is the only test of

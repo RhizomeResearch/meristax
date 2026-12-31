@@ -1,6 +1,7 @@
-"""Check documentation impact and qualify a built skill before publishing the wheel."""
+"""Check documentation impact, source archive headers and packaged skills before release."""
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -39,6 +40,22 @@ def check_impact(paths: list[str], description: str) -> None:
         )
 
 
+def check_sdist(path: pathlib.Path, skill: str, expected: bytes) -> None:
+    with tarfile.open(path, "r:gz") as archive, gzip.open(path) as headers:
+        # tarfile normalizes GNU and POSIX entries. Check the original magic
+        # and version on both the optional extended header and the member.
+        for member in archive:
+            header = member.offset_data - tarfile.BLOCKSIZE
+            for offset in sorted({member.offset, header}):
+                headers.seek(offset + 257)
+                if headers.read(8) != tarfile.POSIX_MAGIC:
+                    raise SystemExit(f"{path}: non-PAX tar header for {member.name!r}")
+
+        source = archive.extractfile(skill)
+        if source is None or source.read() != expected:
+            raise SystemExit(f"{path}: packaged skill differs from source")
+
+
 def check_wheel(path: pathlib.Path, skill: str, expected: bytes) -> None:
     with zipfile.ZipFile(path) as wheel:
         files = [
@@ -58,10 +75,7 @@ def verify(dist: pathlib.Path, work: pathlib.Path) -> None:
     (wheel,) = dist.glob("*.whl")
     (sdist,) = dist.glob("*.tar.gz")
     check_wheel(wheel, skill, expected)
-    with tarfile.open(sdist) as archive:
-        source = archive.extractfile(f"{name}-{version}/src/{skill}")
-        if source is None or source.read() != expected:
-            raise SystemExit(f"{sdist}: packaged skill differs from source")
+    check_sdist(sdist, f"{name}-{version}/src/{skill}", expected)
 
     subprocess.run(
         ["uv", "build", "--no-sources", "--wheel", "--out-dir", work, sdist],

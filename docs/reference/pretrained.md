@@ -31,7 +31,7 @@ checkpoint is matched against the model, unless the changed leaves are a head an
 built or anything is downloaded:
 
 ```text
-ValueError: Pretrained weights for 'convnext_tiny' are not published in this release of Meristax 3.0.0. ...
+ValueError: Pretrained weights for 'convnext_tiny' are not published in this release of Meristax 3.1.0. ...
 ```
 
 Every pretrained factory also takes the loading options of `load_weights` ([checkpoints](../how-to/checkpoints.md)):
@@ -46,9 +46,9 @@ factory to keep training defaults for layers that read their own `inference` fie
 [getting-started guide](../getting-started.md#load-pretrained-weights) explains how this interacts with the `inference`
 call argument.
 
-The modality guides show each family in use: [vision](../how-to/vision.md), [SAM 3.1](../how-to/sam3.md),
-[language](../how-to/language.md), [audio](../how-to/audio.md), [multimodal](../how-to/multimodal.md),
-[tabular](../how-to/tabular.md), [time series](../how-to/timeseries.md).
+The modality guides show each family in use: [vision](../how-to/vision.md), [object detection](../how-to/detection.md),
+[SAM 3.1](../how-to/sam3.md), [language](../how-to/language.md), [audio](../how-to/audio.md),
+[multimodal](../how-to/multimodal.md), [tabular](../how-to/tabular.md), [time series](../how-to/timeseries.md).
 
 ## Checkpoint Identifiers
 
@@ -66,6 +66,20 @@ the vision tower and optionally the audio tower. See [multimodal inputs and prom
 | `embeddinggemma2_audio_tower`  | `audio/`  | `"audio"`  |
 
 For the families below, each identifier names a factory in the namespace given above its table.
+
+### LibreYOLO26
+
+Vision, `meristax.vision.models` (`LibreYOLO26`). [Upstream](https://github.com/LibreYOLO/libreyolo26) ·
+[Apache 2.0](../../LICENSES/pretrained/libreyolo26-Apache-2.0.txt) · [Inference and fine-tuning](../how-to/detection.md)
+
+| Task           | N                                                                                     | S                                                                                     | M                                                                                     | L                                                                                     | XL                                                                                      |
+| -------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Detection      | [`libreyolo26_n`](https://huggingface.co/RhizomeResearch/libreyolo26-n)               | [`libreyolo26_s`](https://huggingface.co/RhizomeResearch/libreyolo26-s)               | [`libreyolo26_m`](https://huggingface.co/RhizomeResearch/libreyolo26-m)               | [`libreyolo26_l`](https://huggingface.co/RhizomeResearch/libreyolo26-l)               | [`libreyolo26_xl`](https://huggingface.co/RhizomeResearch/libreyolo26-xl)               |
+| Instance masks | [`libreyolo26_n_seg`](https://huggingface.co/RhizomeResearch/libreyolo26-n-seg)       | [`libreyolo26_s_seg`](https://huggingface.co/RhizomeResearch/libreyolo26-s-seg)       | [`libreyolo26_m_seg`](https://huggingface.co/RhizomeResearch/libreyolo26-m-seg)       | [`libreyolo26_l_seg`](https://huggingface.co/RhizomeResearch/libreyolo26-l-seg)       | [`libreyolo26_xl_seg`](https://huggingface.co/RhizomeResearch/libreyolo26-xl-seg)       |
+| Human pose     | [`libreyolo26_n_pose`](https://huggingface.co/RhizomeResearch/libreyolo26-n-pose)     | [`libreyolo26_s_pose`](https://huggingface.co/RhizomeResearch/libreyolo26-s-pose)     | [`libreyolo26_m_pose`](https://huggingface.co/RhizomeResearch/libreyolo26-m-pose)     | [`libreyolo26_l_pose`](https://huggingface.co/RhizomeResearch/libreyolo26-l-pose)     | [`libreyolo26_xl_pose`](https://huggingface.co/RhizomeResearch/libreyolo26-xl-pose)     |
+| Oriented boxes | [`libreyolo26_n_obb`](https://huggingface.co/RhizomeResearch/libreyolo26-n-obb)       | [`libreyolo26_s_obb`](https://huggingface.co/RhizomeResearch/libreyolo26-s-obb)       | [`libreyolo26_m_obb`](https://huggingface.co/RhizomeResearch/libreyolo26-m-obb)       | [`libreyolo26_l_obb`](https://huggingface.co/RhizomeResearch/libreyolo26-l-obb)       | [`libreyolo26_xl_obb`](https://huggingface.co/RhizomeResearch/libreyolo26-xl-obb)       |
+| Classification | [`libreyolo26_n_cls`](https://huggingface.co/RhizomeResearch/libreyolo26-n-cls)       | [`libreyolo26_s_cls`](https://huggingface.co/RhizomeResearch/libreyolo26-s-cls)       | [`libreyolo26_m_cls`](https://huggingface.co/RhizomeResearch/libreyolo26-m-cls)       | [`libreyolo26_l_cls`](https://huggingface.co/RhizomeResearch/libreyolo26-l-cls)       | [`libreyolo26_xl_cls`](https://huggingface.co/RhizomeResearch/libreyolo26-xl-cls)       |
+| Objects365     | [`libreyolo26_n_obj365`](https://huggingface.co/RhizomeResearch/libreyolo26-n-obj365) | [`libreyolo26_s_obj365`](https://huggingface.co/RhizomeResearch/libreyolo26-s-obj365) | [`libreyolo26_m_obj365`](https://huggingface.co/RhizomeResearch/libreyolo26-m-obj365) | [`libreyolo26_l_obj365`](https://huggingface.co/RhizomeResearch/libreyolo26-l-obj365) | [`libreyolo26_xl_obj365`](https://huggingface.co/RhizomeResearch/libreyolo26-xl-obj365) |
 
 ### DINOv2
 
@@ -344,7 +358,7 @@ model = create_model(info.key, img_size=56, depths=[1])  # random init, with ove
 and returns `ModelVariant` descriptors in key order. `model_info(key)` raises `ValueError` with suggestions for an
 unknown key. Descriptors are frozen dataclasses with a JSON-serializable `to_dict()`.
 
-The catalog API and its coverage are experimental: it covers one representative model per modality. The
+The catalog API and its coverage are experimental: it includes the full LibreYOLO26 family. The
 [catalog decision record](model-catalog.md) explains the design. Catalog-covered pretrained identifiers:
 
 <!-- model-catalog:begin -->
@@ -353,6 +367,36 @@ The catalog API and its coverage are experimental: it covers one representative 
 - `tabpfn_v3_classifier_default`
 - `t0_alpha`
 - `dinov2_vits14_reg`
+- `libreyolo26_l`
+- `libreyolo26_l_cls`
+- `libreyolo26_l_obb`
+- `libreyolo26_l_obj365`
+- `libreyolo26_l_pose`
+- `libreyolo26_l_seg`
+- `libreyolo26_m`
+- `libreyolo26_m_cls`
+- `libreyolo26_m_obb`
+- `libreyolo26_m_obj365`
+- `libreyolo26_m_pose`
+- `libreyolo26_m_seg`
+- `libreyolo26_n`
+- `libreyolo26_n_cls`
+- `libreyolo26_n_obb`
+- `libreyolo26_n_obj365`
+- `libreyolo26_n_pose`
+- `libreyolo26_n_seg`
+- `libreyolo26_s`
+- `libreyolo26_s_cls`
+- `libreyolo26_s_obb`
+- `libreyolo26_s_obj365`
+- `libreyolo26_s_pose`
+- `libreyolo26_s_seg`
+- `libreyolo26_xl`
+- `libreyolo26_xl_cls`
+- `libreyolo26_xl_obb`
+- `libreyolo26_xl_obj365`
+- `libreyolo26_xl_pose`
+- `libreyolo26_xl_seg`
 
 <!-- model-catalog:end -->
 

@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 
 if TYPE_CHECKING:
     from meristax.serialization import from_pretrained, from_pretrained_with_state

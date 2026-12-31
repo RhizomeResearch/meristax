@@ -312,12 +312,12 @@ def test_manifest_pins_every_variant_in_its_published_repository():
     } == expected_tokenizers
 
 
-def test_repositories_publish_each_of_the_139_variants_once():
+def test_repositories_publish_each_of_the_169_variants_once():
     repositories = CATALOG.repositories.values()
     variants = [v for r in repositories for v in r.components.values()]
 
-    assert len(CATALOG.repositories) == 130
-    assert len(variants) == len(set(variants)) == 139
+    assert len(CATALOG.repositories) == 160
+    assert len(variants) == len(set(variants)) == 169
     assert {r.name for r in repositories if None not in r.components} == {
         "embeddinggemma-2",
         "sam3.1",
@@ -539,7 +539,11 @@ def test_model_card_states_license_source_usage_and_validation(staging, name):
         if not repository.composite_factory:
             assert f"{target} = {variant}(pretrained=True)" in snippet
     if family.usage:
-        assert snippet.endswith(family.usage.strip())
+        assert snippet.endswith(
+            family.usage.strip().replace(
+                "%variant", next(iter(repository.components.values()))
+            )
+        )
     if family.license_note:
         assert family.license_note in card.text
     assert (
@@ -1007,3 +1011,112 @@ def test_embeddinggemma2_publishes_all_towers_and_tokenizer_together(
         "`embeddinggemma2_text` in `text/`, `embeddinggemma2_vision_tower` in `vision/`, "
         "and `embeddinggemma2_audio_tower` in `audio/`"
     ) in upload.card
+
+
+def test_cli_upload_verifies_remote_revision_and_uses_private_environment(
+    monkeypatch, tmp_path
+):
+    source = tmp_path / "weights"
+    source.write_bytes(b"tensor")
+    repository = CATALOG.repositories["libreyolo26-n"]
+    upload = hub_publish.Upload(
+        repository, "test/model", {"weights": source, "README.md": b"card"}, {}, "card"
+    )
+    digests = {
+        name: hashlib.sha256(data).hexdigest()
+        for name, data in (("weights", b"tensor"), ("README.md", b"card"))
+    }
+
+    def invoke(args, *, check, env):
+        assert args[:3] == ["hf", "upload", "test/model"]
+        assert check and env["HF_TOKEN"] == "verified-private-credential"
+        assert env["HF_TOKEN"] not in " ".join(args)
+        folder = Path(args[3])
+        assert (folder / "weights").read_bytes() == b"tensor"
+        assert (folder / "README.md").read_bytes() == b"card"
+
+    monkeypatch.setattr(hub_publish.subprocess, "run", invoke)
+
+    def download(repo_id, name, *, repo_type, revision):
+        assert (repo_id, name, repo_type, revision) == (
+            "test/model",
+            "README.md",
+            "model",
+            REVISION,
+        )
+        path = tmp_path / name
+        path.write_bytes(b"card")
+        return str(path)
+
+    lfs = SimpleNamespace(sha256=digests["weights"])
+    info = SimpleNamespace(
+        sha=REVISION,
+        siblings=[
+            SimpleNamespace(rfilename="weights", lfs=lfs),
+            SimpleNamespace(rfilename="README.md", lfs=None),
+        ],
+    )
+    api = SimpleNamespace(
+        token="verified-private-credential",
+        repo_info=lambda *args, **kwargs: info,
+        hf_hub_download=download,
+    )
+    assert hub_publish._cli_commit(api, upload, digests) == REVISION
+    lfs.sha256 = "0" * 64
+    with pytest.raises(hub_publish.PublishError, match="Digest mismatch"):
+        hub_publish._cli_commit(api, upload, digests)
+
+
+def test_card_update_requires_pinned_weights_and_commits_only_readme(
+    tmp_path, monkeypatch
+):
+    weights = b"checkpoint"
+    files = {"README.md": b"new card", "model.safetensors": weights}
+    pin = hub_publish.Pin({"repo_id": "test/model"}, ("model.safetensors",))
+    upload = hub_publish.Upload(
+        CATALOG.repositories["libreyolo26-n"],
+        "test/model",
+        files,
+        {("models", "variant"): pin},
+        "new card",
+    )
+    entry = pin.pinned({"model.safetensors": hashlib.sha256(weights).hexdigest()}) | {
+        "revision": REVISION
+    }
+    manifest = {"models": {"variant": entry.copy()}}
+    calls = []
+
+    def commit(repo_id, *, operations, parent_commit, commit_message):
+        calls.append((repo_id, [op.path_in_repo for op in operations], parent_commit))
+        return SimpleNamespace(oid="f" * 40)
+
+    def info(repo_id, *, revision, **kwargs):
+        return SimpleNamespace(
+            sha=revision,
+            siblings=[
+                SimpleNamespace(
+                    rfilename=f,
+                    lfs=SimpleNamespace(sha256=hashlib.sha256(data).hexdigest()),
+                )
+                for f, data in files.items()
+            ],
+        )
+
+    api = SimpleNamespace(create_commit=commit, repo_info=info)
+    monkeypatch.setattr(hub_publish, "MANIFEST", tmp_path / "manifest.json")
+
+    def update():
+        hub_publish.publish(
+            upload, manifest, api=api, private=False, force=False, cards_only=True
+        )
+
+    files["model.safetensors"] = b"changed"
+    with pytest.raises(hub_publish.PublishError, match="identical pinned"):
+        update()
+    assert not calls
+    files["model.safetensors"] = weights
+    update()
+    assert calls == [("test/model", ["README.md"], REVISION)]
+    assert hub_publish.read_manifest()["models"]["variant"] == entry | {
+        "revision": "f" * 40
+    }

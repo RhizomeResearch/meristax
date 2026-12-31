@@ -9,6 +9,7 @@ import jax.random as jr
 import numpy as np
 import pytest
 
+from meristax.vision.layers import CSPPAFPN, FeaturePyramid
 from meristax.vision.layers.convolution import (
     C3,
     UIB,
@@ -316,3 +317,15 @@ def test_atconv_accepts_maps_smaller_than_kernel_area(height, width):
 
     assert out.shape == x.shape
     assert jnp.all(jnp.isfinite(out))
+
+
+def test_pyramids_compose_on_rectangular_grids_from_high_to_low_resolution():
+    image_key, pyramid_key, neck_key = jr.split(KEY, 3)
+    pyramid = FeaturePyramid(16, 8, key=pyramid_key)
+    neck = CSPPAFPN((8, 8, 8), (4, 8, 16), 1, pan_attention=True, key=neck_key)
+    image = jr.normal(image_key, (16, 2, 3))
+    features = pyramid(image)
+    assert [x.shape for x in features] == [(8, 8, 12), (8, 4, 6), (8, 2, 3)]
+    outputs = eqx.filter_jit(neck)(features)
+    assert [x.shape for x in outputs] == [(4, 8, 12), (8, 4, 6), (16, 2, 3)]
+    assert all(jnp.isfinite(x).all() for x in outputs)

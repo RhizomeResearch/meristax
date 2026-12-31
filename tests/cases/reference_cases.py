@@ -14,6 +14,7 @@ import meristax.audio.models as audio_models
 import meristax.tabular.models as tabular_models
 import meristax.training as mxt
 import meristax.vision.models as vision_models
+from meristax.core.ops import joint_logit
 from meristax.language import sam31_text
 from meristax.multimodal import EmbeddingGemma2Input
 from meristax.multimodal.models import embeddinggemma2
@@ -24,7 +25,6 @@ from meristax.vision.models.sam3 import (
     InteractivePrompt,
     sam31_multiplex,
 )
-from meristax.vision.models.sam3.detector import joint_logit
 
 
 @dataclass(frozen=True)
@@ -350,7 +350,36 @@ def _tabpfn(conversion_path, identifier, factory):
     )
 
 
+def _libreyolo26(task):
+    name = "libreyolo26_n" + ("" if task == "det" else "_" + task)
+
+    def evaluate(reference):
+        model = getattr(vision_models, name)(pretrained=True, verify="strict")
+        with jax.enable_x64():
+            model = jax.tree.map(
+                lambda x: x.astype(jnp.float64) if eqx.is_inexact_array(x) else x, model
+            )
+            raw = eqx.filter_jit(lambda m, x: m(x))(model, reference["pixels"])
+            # Match the order of the upstream forward_raw tuple.
+            levels = (
+                (raw,)
+                if task == "cls"
+                else (
+                    *raw.distances,
+                    *raw.classes,
+                    *raw.extras,
+                    *raw.visibility,
+                    *(() if raw.prototypes is None else (raw.prototypes,)),
+                    *raw.quality,
+                )
+            )
+            return {"raw": np.concatenate([np.asarray(x).ravel() for x in levels])}
+
+    return ReferenceCase("libreyolo26", task, name, f"{name}_reference.npz", evaluate)
+
+
 REFERENCE_CASES = (
+    *(_libreyolo26(task) for task in ("det", "seg", "pose", "obb", "cls", "obj365")),
     _convnext("convnext_atto", vision_models.convnext_atto),
     _convnext("convnext_zepto_rms_ols", vision_models.convnext_zepto_rms_ols),
     _convnext("convnextv2_atto", vision_models.convnextv2_atto),

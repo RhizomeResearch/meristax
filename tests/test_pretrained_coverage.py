@@ -59,6 +59,10 @@ def test_every_pretrained_family_and_converter_path_has_a_representative_case():
         ("embeddinggemma2", "huggingface-multimodal"),
         ("eupe", "vit"),
         ("eupe", "convnext"),
+        *(
+            ("libreyolo26", task)
+            for task in ("det", "seg", "pose", "obb", "cls", "obj365")
+        ),
         ("lingbot", "author-checkpoint"),
         ("sam31", "vision"),
         ("sam31", "text"),

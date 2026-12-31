@@ -34,6 +34,7 @@ from meristax.core.layers.mamba import Mamba2Mixer
 from meristax.core.layers.norm import LayerScale, get_norm, maybe_layer_scale
 from meristax.core.ops._norm import l2_norm
 from meristax.utils import nearest_power_of_2_divisor
+from meristax.vision.layers.batch_norm import BatchNormCall, ConvBatchNorm
 from meristax.vision.layers.convolution import (
     DoubleConvBlock,
     MBConv,
@@ -2462,3 +2463,92 @@ class LowFormerBlock(eqx.Module):
 
 
 _ATTN_REGISTRY["mamba2mixer"] = Mamba2Mixer
+
+
+class PartialAttention(eqx.Module):
+    """Attend over half the channels using four heads, with a depthwise position projection."""
+
+    in_proj: ConvBatchNorm
+    pos_embed: ConvBatchNorm
+    qkv_proj: ConvBatchNorm
+    attn_proj: ConvBatchNorm
+    mlp: tuple[ConvBatchNorm, ConvBatchNorm]
+    out_proj: ConvBatchNorm
+    key_size: int = eqx.field(static=True)
+
+    def __init__(self, channels: int, *, key: PRNGKeyArray):
+        if channels % 8:
+            raise ValueError("PartialAttention requires channels divisible by eight.")
+        keys = iter(jr.split(key, 7))
+        half = channels // 2
+        self.key_size = max(16, 16 * ((half // 8 + 15) // 16))
+        self.in_proj = ConvBatchNorm(channels, channels, key=next(keys))
+        self.pos_embed = ConvBatchNorm(
+            half, half, 3, groups=half, act="identity", key=next(keys)
+        )
+        self.qkv_proj = ConvBatchNorm(
+            half, half + 8 * self.key_size, act="identity", key=next(keys)
+        )
+        self.attn_proj = ConvBatchNorm(half, half, act="identity", key=next(keys))
+        self.mlp = (
+            ConvBatchNorm(half, channels, key=next(keys)),
+            ConvBatchNorm(channels, half, act="identity", key=next(keys)),
+        )
+        self.out_proj = ConvBatchNorm(channels, channels, key=next(keys))
+
+    def __call__(self, x: jax.Array, call: BatchNormCall | None = None) -> jax.Array:
+        left, y = jnp.split(self.in_proj(x, call), 2)
+        y = y + self.pos_embed(y, call)
+        qkv = self.qkv_proj(y, call).reshape(4, -1, y.shape[1] * y.shape[2])
+        k = self.key_size
+        query, key, value = jnp.split(qkv, (k, 2 * k), axis=1)
+        logits = jnp.matmul(
+            query.swapaxes(1, 2),
+            key,
+            preferred_element_type=jnp.result_type(query, jnp.float32),
+        )
+        attn = jax.nn.softmax(logits * k**-0.5, axis=-1)
+        z = jnp.matmul(value, attn.swapaxes(1, 2)).reshape(y.shape).astype(y.dtype)
+        y = y + self.attn_proj(z, call)
+        y = y + self.mlp[1](self.mlp[0](y, call), call)
+        return self.out_proj(jnp.concatenate((left, y)), call)
+
+
+class SkeletonAttention(eqx.Module):
+    """Gated, squared-ReLU attention over the penultimate keypoint axis."""
+
+    uv: eqx.nn.Linear
+    o: eqx.nn.Linear
+    norm_g: jax.Array
+    gamma_q: jax.Array
+    gamma_k: jax.Array
+    beta_q: jax.Array
+    beta_k: jax.Array
+    res_scale: jax.Array
+
+    def __init__(self, dim: int, num_keypoints: int, *, key: PRNGKeyArray):
+        a, b, c, d = jr.split(key, 4)
+        self.uv = eqx.nn.Linear(dim, 5 * dim, use_bias=False, key=a)
+        self.o = eqx.nn.Linear(2 * dim, dim, use_bias=False, key=b)
+        self.norm_g = jnp.ones(1)
+        self.gamma_q = jnp.ones(dim)
+        self.gamma_k = jnp.ones(dim)
+        self.beta_q = 0.02 * jr.normal(c, (num_keypoints, dim))
+        self.beta_k = 0.02 * jr.normal(d, (num_keypoints, dim))
+        self.res_scale = jnp.ones(dim)
+
+    def __call__(
+        self, x: Float[Array, "... keypoints dim"]
+    ) -> Float[Array, "... keypoints dim"]:
+        d = x.shape[-1]
+        x = x.astype(jnp.float32)
+        rms = jnp.sqrt(jnp.maximum(jnp.mean(x * x, -1, keepdims=True), 1e-5))
+        u, v, base = jnp.split(
+            jax.nn.silu((x / rms * self.norm_g) @ self.uv.weight.T),
+            (2 * d, 4 * d),
+            axis=-1,
+        )
+        q = base * self.gamma_q + self.beta_q
+        k = base * self.gamma_k + self.beta_k
+        weights = jax.nn.relu((q @ k.swapaxes(-2, -1)) * d**-0.5) ** 2
+        return x * self.res_scale + (u * (weights @ v)) @ self.o.weight.T

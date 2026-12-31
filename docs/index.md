@@ -1,4 +1,4 @@
-# Meristax 3.0.0 Documentation
+# Meristax 3.1.0 Documentation
 
 Meristax implements recent vision, language, audio, multimodal, tabular, and time-series architectures in JAX and
 Equinox, ships converted pretrained weights for many of them, and provides model-side training plans that work on any
@@ -25,16 +25,17 @@ scripts.
 
 ## Models by Modality
 
-| Guide                                  | Covers                                                                                                                                                   |
-| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Vision](how-to/vision.md)             | ViT backbones (DINOv2, DINOv3, SigLIP2, TIPS, EUPE, LingBot, ViT-5) with opt-in NaFlex, ConvNeXt, efficient backbones, DEQ, feature endpoints, image ops |
-| [Segmentation](how-to/segmentation.md) | EoMT and PMT mask transformers, semantic and panoptic post-processing                                                                                    |
-| [SAM 3.1](how-to/sam3.md)              | Concept and box-exemplar segmentation, interactive prompts, video tracking                                                                               |
-| [Language](how-to/language.md)         | Text encoders, the causal text transformer, SentencePiece and CLIP tokenizers, TIPS zero-shot classification                                             |
-| [Audio](how-to/audio.md)               | Audio Spectrogram Transformer and pure-NumPy checkpoint-pinned waveform preprocessing                                                                    |
-| [Multimodal](how-to/multimodal.md)     | EmbeddingGemma 2 (text, NaFlex images/video, audio), selective modality loading, dataset examples, multi-tower fine-tuning                               |
-| [Tabular](how-to/tabular.md)           | TabPFN-3 in-context classification and regression                                                                                                        |
-| [Time series](how-to/timeseries.md)    | T0 quantile forecasting with `predict()` and the raw patch-transformer contract (experimental)                                                           |
+| Guide                                   | Covers                                                                                                                                                   |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Vision](how-to/vision.md)              | ViT backbones (DINOv2, DINOv3, SigLIP2, TIPS, EUPE, LingBot, ViT-5) with opt-in NaFlex, ConvNeXt, efficient backbones, DEQ, feature endpoints, image ops |
+| [Object detection](how-to/detection.md) | LibreYOLO26 detection, instance masks, human pose, rotated boxes, classification and fine-tuning                                                         |
+| [Segmentation](how-to/segmentation.md)  | EoMT and PMT mask transformers, semantic and panoptic post-processing                                                                                    |
+| [SAM 3.1](how-to/sam3.md)               | Concept and box-exemplar segmentation, interactive prompts, video tracking                                                                               |
+| [Language](how-to/language.md)          | Text encoders, the causal text transformer, SentencePiece and CLIP tokenizers, TIPS zero-shot classification                                             |
+| [Audio](how-to/audio.md)                | Audio Spectrogram Transformer and pure-NumPy checkpoint-pinned waveform preprocessing                                                                    |
+| [Multimodal](how-to/multimodal.md)      | EmbeddingGemma 2 (text, NaFlex images/video, audio), selective modality loading, dataset examples, multi-tower fine-tuning                               |
+| [Tabular](how-to/tabular.md)            | TabPFN-3 in-context classification and regression                                                                                                        |
+| [Time series](how-to/timeseries.md)     | T0 quantile forecasting with `predict()` and the raw patch-transformer contract (experimental)                                                           |
 
 ## Training
 

@@ -3,8 +3,9 @@
 `meristax.vision.models` holds image classifiers and feature backbones: Vision Transformers with pretrained DINOv2,
 DINOv3, SigLIP2, TIPS, EUPE and LingBot-Vision weights, ConvNeXt V1/V2 with timm, DINOv3 and EUPE weights, a set of
 efficient hybrid architectures without weights, and a Deep Equilibrium model. This page covers the shared input
-contract, the feature endpoints, each family's factories, and the image utilities around them. For segmentation heads
-see [Segmentation](segmentation.md), for SAM 3.1 see [SAM 3.1](sam3.md), and for every pretrained identifier see
+contract, the feature endpoints, each family's factories, and the image utilities around them. For LibreYOLO26 and its
+built-in image preprocessing, see [Object detection](detection.md). For segmentation heads see
+[Segmentation](segmentation.md), for SAM 3.1 see [SAM 3.1](sam3.md), and for every pretrained identifier see
 [Pretrained models](../reference/pretrained.md).
 
 ## Input contract and endpoints
@@ -14,8 +15,8 @@ Every vision model processes one unbatched, channel-first float image `[C, H, W]
 time to preserve arbitrary aspect ratios inside fixed-shape JAX/XLA batches without altering checkpoints or the default
 `(C, H, W)` contract (see [Variable-aspect NaFlex inputs](#variable-aspect-naflex-inputs-vision-transformers)). Pass the
 Python value `inference=True` to disable dropout and drop-path; the call then needs no PRNG key. Training calls
-(`inference=False`) need `key=`. Meristax does not preprocess images: resize and normalize them with the statistics of
-the checkpoint you load.
+(`inference=False`) need `key=`. For the backbones below, resize and normalize them with the statistics of the
+checkpoint you load.
 
 ```python
 import equinox as eqx
@@ -89,6 +90,14 @@ described in [Feature specifications](../concepts/feature-specs.md).
 
 Other architectures expose the same `__call__`, `features` and `intermediate_features` names, but their feature shapes
 follow the architecture: ConvNeXt and the other convolutional backbones return a dense `(dim, h, w)` map.
+
+## HGNetV2 features
+
+[LibreYOLO26](detection.md) exposes its backbone through `features` and `intermediate_features`. To use HGNetV2 on its
+own, construct `mxvm.HGNetV2("b0", key=key)` with a fresh JAX key. Available sizes are `b0`, `b1`, `b2`, `b4` and `b5`.
+The four stages have strides 4, 8, 16 and 32. The `channels` tuple gives their output widths. Calling the standalone
+backbone returns the final CHW map. For pretrained features, use the task factory so the stem and input preprocessing
+match the checkpoint.
 
 ## Vision Transformer families
 

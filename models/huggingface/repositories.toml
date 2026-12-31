@@ -16,6 +16,7 @@
 # family's.
 
 [collections]
+"Vision — LibreYOLO26" = "LibreYOLO26 detection, segmentation, pose, oriented boxes and classification in Meristax."
 "Multimodal — EmbeddingGemma 2" = "EmbeddingGemma 2 for text, images, audio and video in Meristax (JAX/Equinox)."
 "Vision — DINOv2 & DINOv3" = "Self-supervised DINOv2 and DINOv3 vision backbones, converted for Meristax (JAX/Equinox)."
 "Vision — SigLIP 2 & TIPS" = "SigLIP 2 image encoders and TIPS image-text encoders, converted for Meristax (JAX/Equinox)."
@@ -1165,3 +1166,273 @@ base_model = "google/tipsv1-s14"
 family = "tips"
 components = { vision = "tips_vitso400m14_hr", text = "tips_vitso400m14_hr_text" }
 base_model = "google/tipsv1-so400m14"
+
+[families.libreyolo26]
+name = "LibreYOLO26"
+description = '''LibreYOLO26 pairs an HGNetv2 backbone with a task-specific head. Dense tasks use a CSP-PAFPN neck and per-class NMS. The family includes COCO detection, instance segmentation and pose, DOTA oriented detection, ImageNet classification and Objects365 pretraining. This conversion preserves unfused batch statistics and trainable auxiliary branches. Use Meristax with LibreYOLO26 support. The validation record in config.json includes double-precision raw head replay and float32 differences alongside PyTorch's own fusion drift.'''
+source = "https://github.com/LibreYOLO/libreyolo26"
+paper = "https://doi.org/10.5281/zenodo.25725781"
+citation = '''@software{libreyolo26,
+  author = {Ceccon, Xuban},
+  title = {LibreYOLO26},
+  year = {2026},
+  doi = {10.5281/zenodo.25725781}
+}'''
+license = "apache-2.0"
+license_title = "Apache 2.0"
+license_file = "libreyolo26-Apache-2.0.txt"
+license_url = "https://github.com/LibreYOLO/libreyolo26/blob/main/LICENSE"
+notice = '''
+LibreYOLO26
+Copyright (c) 2026 Xuban Ceccon
+
+This product includes software from the projects below.
+
+D-FINE
+  https://github.com/Peterande/D-FINE
+  Copyright (c) 2024 The D-FINE Authors. Apache License, Version 2.0.
+  Used: the weights dfine_{s,m,l,x}_obj365.pth, where the training of the
+  detection backbones starts.
+
+PaddleClas
+  https://github.com/PaddlePaddle/PaddleClas
+  Copyright (c) PaddlePaddle Authors. Apache License, Version 2.0.
+  The original authors of HGNetv2 and its ImageNet weights.
+
+timm
+  https://github.com/huggingface/pytorch-image-models
+  Copyright 2019 Ross Wightman. Apache License, Version 2.0.
+  The PyTorch version of HGNetv2 that our code loads, with the converted
+  weights. Also used in src/ly26/attention.py, adapted from levit.py (Copyright (c) 2015-present
+  Facebook, Inc.) and twins.py (Copyright (c) 2021 Meituan).
+
+LibreYOLO
+  https://github.com/LibreYOLO/libreyolo
+  Copyright (c) 2024 Libre YOLO Contributors. MIT License, below.
+  Used in src/ly26/core.py: recomputing batch normalization statistics,
+  ported from libreyolo/training/precise_bn.py (commit 0a16e550).
+
+OpenMMLab MMDetection and MMRotate
+  https://github.com/open-mmlab/mmdetection
+  https://github.com/open-mmlab/mmrotate
+  Copyright (c) OpenMMLab. Apache License, Version 2.0.
+  Used in src/ly26/boxes.py: the grid of cells, and the steps between
+  distances and boxes.
+
+TensorFlow TPU models
+  https://github.com/tensorflow/tpu/tree/master/models/official/detection
+  Copyright 2019 The TensorFlow Authors. Apache License, Version 2.0.
+  Used in src/ly26/augment.py (copy_paste): how objects are chosen and
+  how hidden ones are handled, changed to work on outlines with numpy and OpenCV.
+
+OpenMMLab MMPose (RTMO)
+  https://github.com/open-mmlab/mmpose
+  Copyright (c) OpenMMLab. Apache License, Version 2.0.
+  Used in src/ly26/tasks/pose.py (FusedSkeletonGAU, DynamicCoordinateClassifier,
+  MLECCLoss, FocalHeatmapLoss): Dynamic Coordinate Classification (DCC) head and
+  training losses, adapted for single-stage TensorRT-fusable keypoint estimation.
+
+Muon
+  https://github.com/KellerJordan/Muon
+  Copyright (c) 2024 Keller Jordan. MIT License, below.
+  Used in src/ly26/core.py and src/ly26/tasks/train_cls.py (MuAdamW): the
+  orthogonalized update, changed to run in batches and combined with AdamW.
+
+Photo in assets/source/img/gug_base.jpg: taken by the maintainer.
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+'''
+pipeline_tag = "object-detection"
+tags = ["libreyolo26", "yolo", "computer-vision"]
+collection = "Vision — LibreYOLO26"
+usage = '''
+# rgb is an HWC uint8 RGB array.
+from meristax.vision import get_image_preprocessing_spec
+
+spec = get_image_preprocessing_spec("%variant")
+image = spec.preprocess(rgb)
+predictions = model.predict(image.pixels)
+'''
+
+[repositories.libreyolo26-n]
+family = "libreyolo26"
+variant = "libreyolo26_n"
+base_model = "LibreYOLO/LibreYOLO26n"
+
+[repositories.libreyolo26-n-cls]
+family = "libreyolo26"
+variant = "libreyolo26_n_cls"
+base_model = "LibreYOLO/LibreYOLO26n-cls"
+pipeline_tag = "image-classification"
+
+[repositories.libreyolo26-n-pose]
+family = "libreyolo26"
+variant = "libreyolo26_n_pose"
+base_model = "LibreYOLO/LibreYOLO26n-pose"
+pipeline_tag = "keypoint-detection"
+
+[repositories.libreyolo26-n-seg]
+family = "libreyolo26"
+variant = "libreyolo26_n_seg"
+base_model = "LibreYOLO/LibreYOLO26n-seg"
+pipeline_tag = "image-segmentation"
+
+[repositories.libreyolo26-n-obb]
+family = "libreyolo26"
+variant = "libreyolo26_n_obb"
+base_model = "LibreYOLO/LibreYOLO26n-obb"
+
+[repositories.libreyolo26-n-obj365]
+family = "libreyolo26"
+variant = "libreyolo26_n_obj365"
+base_model = "LibreYOLO/LibreYOLO26n-obj365"
+
+[repositories.libreyolo26-s]
+family = "libreyolo26"
+variant = "libreyolo26_s"
+base_model = "LibreYOLO/LibreYOLO26s"
+
+[repositories.libreyolo26-s-cls]
+family = "libreyolo26"
+variant = "libreyolo26_s_cls"
+base_model = "LibreYOLO/LibreYOLO26s-cls"
+pipeline_tag = "image-classification"
+
+[repositories.libreyolo26-s-pose]
+family = "libreyolo26"
+variant = "libreyolo26_s_pose"
+base_model = "LibreYOLO/LibreYOLO26s-pose"
+pipeline_tag = "keypoint-detection"
+
+[repositories.libreyolo26-s-seg]
+family = "libreyolo26"
+variant = "libreyolo26_s_seg"
+base_model = "LibreYOLO/LibreYOLO26s-seg"
+pipeline_tag = "image-segmentation"
+
+[repositories.libreyolo26-s-obb]
+family = "libreyolo26"
+variant = "libreyolo26_s_obb"
+base_model = "LibreYOLO/LibreYOLO26s-obb"
+
+[repositories.libreyolo26-s-obj365]
+family = "libreyolo26"
+variant = "libreyolo26_s_obj365"
+base_model = "LibreYOLO/LibreYOLO26s-obj365"
+
+[repositories.libreyolo26-m]
+family = "libreyolo26"
+variant = "libreyolo26_m"
+base_model = "LibreYOLO/LibreYOLO26m"
+
+[repositories.libreyolo26-m-cls]
+family = "libreyolo26"
+variant = "libreyolo26_m_cls"
+base_model = "LibreYOLO/LibreYOLO26m-cls"
+pipeline_tag = "image-classification"
+
+[repositories.libreyolo26-m-pose]
+family = "libreyolo26"
+variant = "libreyolo26_m_pose"
+base_model = "LibreYOLO/LibreYOLO26m-pose"
+pipeline_tag = "keypoint-detection"
+
+[repositories.libreyolo26-m-seg]
+family = "libreyolo26"
+variant = "libreyolo26_m_seg"
+base_model = "LibreYOLO/LibreYOLO26m-seg"
+pipeline_tag = "image-segmentation"
+
+[repositories.libreyolo26-m-obb]
+family = "libreyolo26"
+variant = "libreyolo26_m_obb"
+base_model = "LibreYOLO/LibreYOLO26m-obb"
+
+[repositories.libreyolo26-m-obj365]
+family = "libreyolo26"
+variant = "libreyolo26_m_obj365"
+base_model = "LibreYOLO/LibreYOLO26m-obj365"
+
+[repositories.libreyolo26-l]
+family = "libreyolo26"
+variant = "libreyolo26_l"
+base_model = "LibreYOLO/LibreYOLO26l"
+
+[repositories.libreyolo26-l-cls]
+family = "libreyolo26"
+variant = "libreyolo26_l_cls"
+base_model = "LibreYOLO/LibreYOLO26l-cls"
+pipeline_tag = "image-classification"
+
+[repositories.libreyolo26-l-pose]
+family = "libreyolo26"
+variant = "libreyolo26_l_pose"
+base_model = "LibreYOLO/LibreYOLO26l-pose"
+pipeline_tag = "keypoint-detection"
+
+[repositories.libreyolo26-l-seg]
+family = "libreyolo26"
+variant = "libreyolo26_l_seg"
+base_model = "LibreYOLO/LibreYOLO26l-seg"
+pipeline_tag = "image-segmentation"
+
+[repositories.libreyolo26-l-obb]
+family = "libreyolo26"
+variant = "libreyolo26_l_obb"
+base_model = "LibreYOLO/LibreYOLO26l-obb"
+
+[repositories.libreyolo26-l-obj365]
+family = "libreyolo26"
+variant = "libreyolo26_l_obj365"
+base_model = "LibreYOLO/LibreYOLO26l-obj365"
+
+[repositories.libreyolo26-xl]
+family = "libreyolo26"
+variant = "libreyolo26_xl"
+base_model = "LibreYOLO/LibreYOLO26xl"
+
+[repositories.libreyolo26-xl-cls]
+family = "libreyolo26"
+variant = "libreyolo26_xl_cls"
+base_model = "LibreYOLO/LibreYOLO26xl-cls"
+pipeline_tag = "image-classification"
+
+[repositories.libreyolo26-xl-pose]
+family = "libreyolo26"
+variant = "libreyolo26_xl_pose"
+base_model = "LibreYOLO/LibreYOLO26xl-pose"
+pipeline_tag = "keypoint-detection"
+
+[repositories.libreyolo26-xl-seg]
+family = "libreyolo26"
+variant = "libreyolo26_xl_seg"
+base_model = "LibreYOLO/LibreYOLO26xl-seg"
+pipeline_tag = "image-segmentation"
+
+[repositories.libreyolo26-xl-obb]
+family = "libreyolo26"
+variant = "libreyolo26_xl_obb"
+base_model = "LibreYOLO/LibreYOLO26xl-obb"
+
+[repositories.libreyolo26-xl-obj365]
+family = "libreyolo26"
+variant = "libreyolo26_xl_obj365"
+base_model = "LibreYOLO/LibreYOLO26xl-obj365"

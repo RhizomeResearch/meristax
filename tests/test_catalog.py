@@ -60,11 +60,19 @@ def validate_descriptor(descriptor: ModelVariant) -> None:
 
 ROOT = Path(__file__).parents[1]
 PRETRAINED_DOCS = ROOT / "docs" / "reference" / "pretrained.md"
+YOLO_KEYS = tuple(
+    sorted(
+        f"vision/libreyolo26_{size}{suffix}"
+        for size in ("n", "s", "m", "l", "xl")
+        for suffix in ("", "_seg", "_pose", "_obb", "_cls", "_obj365")
+    )
+)
 EXPECTED_KEYS = (
     "audio/ast_base_patch16_audioset_10_10_0_4593",
     "tabular/tabpfn_v3_classifier_default",
     "timeseries/t0_alpha",
     "vision/dinov2_vits14_reg",
+    *YOLO_KEYS,
 )
 
 
@@ -92,6 +100,7 @@ def test_catalog_is_deterministic_and_filterable():
     assert list_models(pretrained=False) == ()
     assert tuple(item.key for item in list_models(modality="VISION")) == (
         "vision/dinov2_vits14_reg",
+        *YOLO_KEYS,
     )
     assert tuple(item.key for item in list_models(family="ast")) == (
         "audio/ast_base_patch16_audioset_10_10_0_4593",
@@ -107,8 +116,10 @@ def test_representative_descriptors_are_complete_and_serializable():
         "vision": "vit",
     }
     for descriptor in list_models():
-        assert (
-            descriptor.model_registry_key == expected_registry_keys[descriptor.modality]
+        assert descriptor.model_registry_key == (
+            "libreyolo26"
+            if descriptor.key in YOLO_KEYS
+            else expected_registry_keys[descriptor.modality]
         )
         assert dict(descriptor.field_status) == {
             "inputs": "complete",

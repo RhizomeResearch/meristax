@@ -7,7 +7,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-from jaxtyping import Array, Float, PRNGKeyArray
+from jaxtyping import Array, Float, Int, PRNGKeyArray
 
 from meristax.core._prng import split_for_mode
 from meristax.core.layers._apply import _apply_linear, _apply_module_last_dim
@@ -895,13 +895,13 @@ class CrossAttention(eqx.Module):
         inference: bool = True,
     ) -> Float[Array, "query dim"]:
         mode = {"key": key, "inference": inference}
-        q = self._heads(self.q, x, site=0, **mode)
-        k = self._heads(self.k, context, site=1, **mode)
-        v = self._heads(self.v, context if values is None else values, site=2, **mode)
-        if rotary is not None:
-            q = apply_rotary(q, rotary)
-        if key_rotary is not None:
-            k = apply_rotary(k, key_rotary)
+        q = self._split_heads(_apply_linear(self.q, x, site=0, **mode), rotary)
+        k = self._split_heads(
+            _apply_linear(self.k, context, site=1, **mode), key_rotary
+        )
+        v = self._split_heads(
+            _apply_linear(self.v, context if values is None else values, site=2, **mode)
+        )
 
         allowed = None
         if key_mask is not None:
@@ -926,24 +926,58 @@ class CrossAttention(eqx.Module):
                 act_quant=self.act_quant,
             )
 
-        out = jnp.swapaxes(out, 0, 1).reshape(x.shape[0], self.internal_dim)
-        return _apply_linear(self.proj, out, key=key, inference=inference, site=3)
+        return self._project_output(out, **mode)
 
-    def _heads(
+    def attend_packed(
         self,
-        linear: eqx.nn.Linear,
-        tokens: jax.Array,
+        queries: Float[Array, "query internal_dim"],
+        keys: Float[Array, "key internal_dim"],
+        values: Float[Array, "key kv_dim"],
+        key_length: Int[Array, ""],
         *,
-        key: PRNGKeyArray | None,
-        inference: bool,
-        site: int,
+        chunk_size: int,
+        rotary: RotaryFactors | None = None,
+        key_rotary: RotaryFactors | None = None,
+        key: PRNGKeyArray | None = None,
+        inference: bool = True,
+    ) -> Float[Array, "query dim"]:
+        """Attend to the first ``key_length`` pairs using preprojected queries and keys.
+
+        Supply values before projection. XLA chunks queries to bound the logits
+        allocation. cuDNN takes the valid key count directly. The projection
+        sites and rotary convention match :meth:`__call__`.
+        """
+        mode = {"key": key, "inference": inference}
+        q = self._split_heads(queries, rotary)
+        k = self._split_heads(keys, key_rotary)
+        v = self._split_heads(_apply_linear(self.v, values, site=2, **mode))
+        if self.implementation == "cudnn":
+            _check_cudnn_act_quant(self.act_quant)
+            out = _fused_attention(q, k, v, key_value_seq_lengths=key_length)
+        else:
+            out = chunked_attention(
+                q,
+                k,
+                v,
+                allowed=(jnp.arange(keys.shape[0]) < key_length)[None, None, :],
+                chunk_size=chunk_size,
+                inference=inference,
+                act_quant=self.act_quant,
+            )
+        return self._project_output(out, **mode)
+
+    def _split_heads(
+        self, projected: jax.Array, rotary: RotaryFactors | None = None
     ) -> jax.Array:
-        """Project ``(seq, features)`` tokens to ``(heads, seq, head_dim)``."""
-        projected = _apply_linear(
-            linear, tokens, key=key, inference=inference, site=site
-        )
-        projected = projected.reshape(tokens.shape[0], self.num_heads, self.head_dim)
-        return jnp.swapaxes(projected, 0, 1)
+        heads = projected.reshape(projected.shape[0], self.num_heads, self.head_dim)
+        heads = jnp.swapaxes(heads, 0, 1)
+        return heads if rotary is None else apply_rotary(heads, rotary)
+
+    def _project_output(
+        self, out: jax.Array, *, key: PRNGKeyArray | None, inference: bool
+    ) -> jax.Array:
+        out = jnp.swapaxes(out, 0, 1).reshape(out.shape[1], self.internal_dim)
+        return _apply_linear(self.proj, out, key=key, inference=inference, site=3)
 
 
 @register_attn_block()

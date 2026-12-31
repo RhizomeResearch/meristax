@@ -8,8 +8,6 @@ variable-aspect patch sequences without initialising an accelerator runtime.
 from __future__ import annotations
 
 import dataclasses
-import hashlib
-import json
 import math
 import os
 from collections.abc import Mapping, Sequence
@@ -19,6 +17,8 @@ from typing import Any, Literal, NamedTuple
 import ml_dtypes
 import numpy as np
 import numpy.typing as npt
+
+from meristax._preprocessing import fingerprint
 
 __all__ = [
     "NaFlexImage",
@@ -197,10 +197,7 @@ class NaFlexPreprocessingSpec:
         )
 
     def fingerprint(self) -> str:
-        encoded = json.dumps(
-            self.to_dict(), sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
-        return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+        return fingerprint(self.to_dict())
 
     def preprocess(
         self,

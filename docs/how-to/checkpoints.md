@@ -160,6 +160,10 @@ norm, norm_state = load_weights(norm, path=norm_path, state=norm_state)
 returns `(model, state)`; a stateful checkpoint loaded without `state=` raises `ValueError` unless `ignore_state=True`.
 `state=` must be an `eqx.nn.State`, as `eqx.nn.make_with_state` returns.
 
+[LibreYOLO26](detection.md#libreyolo26-training) factories store running statistics in the model. If you converted it
+with `with_batch_norm_state`, call `freeze_batch_norm(model, state)` to bind the updated statistics back into the
+factory layout before saving for `from_pretrained`.
+
 ## Inspect a Checkpoint
 
 `inspect_checkpoint(path, *, model=None, state=None, expected_model_config=None, limits=None)` validates a local
