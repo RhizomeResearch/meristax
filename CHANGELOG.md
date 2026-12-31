@@ -3,7 +3,7 @@
 All notable changes to Meristax (formerly Equimo) are documented here. The library follows Semantic Versioning from
 version 2.0.0 onward.
 
-## [3.1.0] - Unreleased
+## [3.1.0] - 2026-12-31
 
 ### Added
 
