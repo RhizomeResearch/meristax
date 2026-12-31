@@ -272,6 +272,7 @@ uv lock --check
 uv sync --locked --python 3.12 --group dev
 uv build --no-sources
 uv run --locked python -m pytest -n 0 tests/test_distribution.py
+env -u UV_PROJECT_ENVIRONMENT python tests/doctor/verify_release.py
 ```
 
 ## Explicit reference gaps

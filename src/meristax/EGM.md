@@ -393,7 +393,8 @@ cached AST weights on JAX 0.11.2 and 0.12.1. Packed token layouts stay in Merist
 - The wheel carries inline types (`py.typed`) and the [Meristax skill](.agents/skills/meristax/SKILL.md). Keep EGM files
   in the source tree only. After `uv build --clear --no-sources`, use `uv run pytest -n 0 -q tests/test_distribution.py`
   to check the installed [API map](../../docs/reference/api/index.md) and consumer types outside this tree. The
-  standalone build and lock resolve Lignax from PyPI.
+  standalone build and lock resolve Lignax from PyPI. The [release verifier](../../tests/doctor/verify_release.py)
+  checks PAX tar headers before rebuilding the wheel from the source distribution.
 - Run: `devenv shell -- uv run pytest -q`
 - Focused root-module tests:
   `devenv shell -- uv run pytest tests/test_serialization.py tests/test_stateful_serialization.py tests/test_hub_manifest.py tests/test_registry.py tests/test_checkpoint_expectations.py tests/test_checkpoint_signature_stability.py tests/test_catalog.py tests/test_pretrained_coverage.py -q`
