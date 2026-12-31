@@ -286,6 +286,7 @@ verify:release:
       fi
       cat > dist/qualify.yml <<EOF
       starter:
+        rules: [{when: on_success}]
         variables:
           AUXINAX_REF: "$peer_commit"
           CANDIDATE_LIBRARY: "meristax"
