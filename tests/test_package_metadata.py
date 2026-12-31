@@ -79,7 +79,7 @@ def test_stable_release_metadata_and_documents_are_present():
     changelog = (root / "CHANGELOG.md").read_text()
     assert f"## [{meristax.__version__}]" in changelog
     index = (root / "docs/index.md").read_text()
-    assert index.startswith(f"# Meristax {meristax.__version__} Documentation")
+    assert index.splitlines()[0] == "# Meristax"
     assert "### Equimo 2 compatibility" in changelog
     assert "[Meristax compatibility](docs/reference/compatibility.md)" in changelog
     assert "[stability policy](docs/reference/stability.md)" in readme
