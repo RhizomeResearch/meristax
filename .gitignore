@@ -271,3 +271,5 @@ devenv.local.nix
 
 # Local issue drafts
 .rhizome/issues/
+
+artifact-staging/
